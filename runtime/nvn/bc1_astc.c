@@ -128,7 +128,101 @@ static void one(const uint8_t *in, uint8_t *out) {
     memcpy(out, b.w, 16);
 }
 
-void bc1_to_astc(const uint8_t *bc1, uint8_t *astc, uint64_t n) {
+static uint64_t rbit64(uint64_t v) {
+#if defined(__aarch64__)
+    __asm__("rbit %0, %1" : "=r"(v) : "r"(v));
+    return v;
+#else
+    v = (v >> 1 & 0x5555555555555555ull) | (v & 0x5555555555555555ull) << 1;
+    v = (v >> 2 & 0x3333333333333333ull) | (v & 0x3333333333333333ull) << 2;
+    v = (v >> 4 & 0x0F0F0F0F0F0F0F0Full) | (v & 0x0F0F0F0F0F0F0F0Full) << 4;
+    return __builtin_bswap64(v);
+#endif
+}
+
+// one() without its bit-at-a-time put(): the same 128 bits for the blocks without transparent texels (all but a few),
+// built a word at a time. The menus' close reloads the world's textures, and on a Mali every BC1 one comes through
+// here on the render thread: one() took ~75% of an 820 ms hitch closing TOTK's inventory (Find X8, simpleperf,
+// 2026-11-18). Checked bit for bit against one() (tests/test_bc1_astc_fast.c).
+static void one_fast(const uint8_t *in, uint8_t *out) {
+    uint32_t c0 = in[0] | in[1] << 8, c1 = in[2] | in[3] << 8;
+    uint32_t idx = in[4] | in[5] << 8 | in[6] << 16 | (uint32_t)in[7] << 24;
+    bool four = c0 > c1;
+    // (3 colours: an index 3 is a transparent texel - one()'s dual-plane block)
+    int e0[3], e1[3];
+    expand565(c0, e0);
+    expand565(c1, e1);
+    if (!four && ((idx & idx >> 1) & 0x55555555u)) {
+        // Dual plane (one()'s else): 7-bit RGBA endpoints from bit 17 (a0 z0 a1 z1 a2 z2, alpha 0 and 127), 32 trits
+        // (RGB and alpha weights interleaved): 6 groups of 5 in 8 bits and one of 2 in 4 - 52 bits - and the second
+        // plane's component (alpha: 3) in the 2 bits below them
+        int q0[3], q1[3], u0 = 0, u1 = 0;
+        for (int c = 0; c < 3; c++) {
+            q0[c] = q7(e0[c]), q1[c] = q7(e1[c]);
+            u0 += unq7(q0[c]), u1 += unq7(q1[c]);
+        }
+        bool swap = u1 < u0;
+        const int *a = swap ? q1 : q0, *z = swap ? q0 : q1;
+        uint64_t ep = (uint64_t)a[0] | (uint64_t)z[0] << 7 | (uint64_t)a[1] << 14 | (uint64_t)z[1] << 21 |
+                      (uint64_t)a[2] << 28 | (uint64_t)z[2] << 35 | 127ull << 49;
+        static const uint8_t map3[3] = {0, 2, 1};
+        int clear_q = u0 <= u1 ? 0 : 2;
+        uint8_t w[32];
+        for (int i = 0; i < 16; i++) {
+            int k = idx >> 2 * i & 3;
+            int q = k == 3 ? clear_q : map3[k];
+            w[2 * i] = (uint8_t)(swap ? 2 - q : q);
+            w[2 * i + 1] = k == 3 ? 0 : 2;
+        }
+        uint64_t seq = 0;
+        for (int g = 0; g < 30; g += 5) {
+            int t = w[g] + 3 * (w[g + 1] + 3 * (w[g + 2] + 3 * (w[g + 3] + 3 * w[g + 4])));
+            seq |= (uint64_t)g_trit_code[t] << (g / 5 * 8);
+        }
+        seq |= (uint64_t)(g_trit_code[w[30] + 3 * w[31]] & 15) << 48;
+        uint64_t lo = 0x451u | 12u << 13 | ep << 17;
+        uint64_t hi = ep >> 47 | 3ull << 10 | rbit64(seq);
+        memcpy(out, &lo, 8);
+        memcpy(out + 8, &hi, 8);
+        return;
+    }
+    bool swap = e1[0] + e1[1] + e1[2] < e0[0] + e0[1] + e0[2];
+    const int *a = swap ? e1 : e0, *z = swap ? e0 : e1;
+    uint64_t ep = (uint64_t)a[0] | (uint64_t)z[0] << 8 | (uint64_t)a[1] << 16 | (uint64_t)z[1] << 24 |
+                  (uint64_t)a[2] << 32 | (uint64_t)z[2] << 40;
+    uint64_t seq;  // (the weights' integer sequence, LSB first, put_weights' s)
+    if (four) {
+        // index -> weight 0, 3, 1, 2: low bit b0 ^ b1, high bit b0; mirrored (3 - q): both bits flipped
+        uint32_t lo = (idx ^ idx >> 1) & 0x55555555u, hi = (idx & 0x55555555u) << 1;
+        uint32_t q = lo | hi;
+        seq = swap ? (uint32_t)~q : q;
+    } else {
+        // index -> weight 0, 2, 1 (trits), 5 to a group of 8 bits, the last (one weight) in 2
+        static const uint8_t map3[4] = {0, 2, 1, 0};
+        uint8_t w[16];
+        for (int i = 0; i < 16; i++) {
+            int q = map3[idx >> 2 * i & 3];
+            w[i] = (uint8_t)(swap ? 2 - q : q);
+        }
+        seq = 0;
+        for (int g = 0; g < 15; g += 5) {
+            int t = w[g] + 3 * (w[g + 1] + 3 * (w[g + 2] + 3 * (w[g + 3] + 3 * w[g + 4])));
+            seq |= (uint64_t)g_trit_code[t] << (g / 5 * 8);
+        }
+        seq |= (uint64_t)(g_trit_code[w[15]] & 3) << 24;
+    }
+    uint64_t lo = (four ? 0x42u : 0x51u) | 8u << 13 | ep << 17;
+    uint64_t hi = ep >> 47 | rbit64(seq);
+    memcpy(out, &lo, 8);
+    memcpy(out + 8, &hi, 8);
+}
+
+void bc1_to_astc_ref(const uint8_t *bc1, uint8_t *astc, uint64_t n) {
     pthread_once(&g_trits_once, trits_init);
     for (uint64_t i = 0; i < n; i++) one(bc1 + 8 * i, astc + 16 * i);
+}
+
+void bc1_to_astc(const uint8_t *bc1, uint8_t *astc, uint64_t n) {
+    pthread_once(&g_trits_once, trits_init);
+    for (uint64_t i = 0; i < n; i++) one_fast(bc1 + 8 * i, astc + 16 * i);
 }

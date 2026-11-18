@@ -7,3 +7,6 @@
 // ASTC's interpolation rounding, a step or two of 255); a transparent texel of the 3-colour mode keeps alpha 0, its
 // colour the darker endpoint's instead of black
 void bc1_to_astc(const uint8_t *bc1, uint8_t *astc, uint64_t n);
+
+// (the bit-at-a-time encoder bc1_to_astc replaced: kept for the tests)
+void bc1_to_astc_ref(const uint8_t *bc1, uint8_t *astc, uint64_t n);
