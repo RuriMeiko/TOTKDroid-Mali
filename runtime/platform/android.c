@@ -841,6 +841,7 @@ void plat_terminate(void) { _exit(0); }
 static pthread_mutex_t g_ds_lock = PTHREAD_MUTEX_INITIALIZER;
 static PlatDeviceStats g_ds = {.batt_temp_c = -1, .batt_pct = -1, .thermal = -1, .headroom = -1};
 static atomic_int g_headroom_milli;
+static atomic_int g_batt_deci_c;
 
 JNIEXPORT void JNICALL Java_com_totkrecompandroid_TOTKRecompAndroidActivity_nativeDeviceStats(JNIEnv *env, jclass cls, jfloat batt_temp_c,
                                                                             jfloat batt_pct, jfloat watts, jint thermal,
@@ -854,8 +855,39 @@ JNIEXPORT void JNICALL Java_com_totkrecompandroid_TOTKRecompAndroidActivity_nati
     g_ds.headroom = headroom;
     pthread_mutex_unlock(&g_ds_lock);
     atomic_store_explicit(&g_headroom_milli, headroom >= 0.0f ? (int)(headroom * 1000.0f) : 0, memory_order_relaxed);
+    atomic_store_explicit(&g_batt_deci_c, batt_temp_c > 0.0f ? (int)(batt_temp_c * 10.0f + 0.5f) : 0, memory_order_relaxed);
     extern void framepace_thermal_sample(int thermal, float headroom);  // (hle/framepace.c: 30 fps while hot)
     framepace_thermal_sample(thermal, headroom);
+}
+
+// Battery temp in tenths of deg C (prefers Java BatteryManager telemetry; rate-limited /sys fallback if needed).
+// Caller holds adpf_lock.
+static int read_batt_deci_c(void) {
+    int bt = atomic_load_explicit(&g_batt_deci_c, memory_order_relaxed);
+    if (bt > 0) return bt;
+    static int sys_probe;  // 0 untried, 1 ok, -1 denied
+    static uint64_t next_sys_ns;
+    static int cached_sys;
+    if (sys_probe < 0) return 0;
+    uint64_t now = plat_now_ns();
+    if (now >= next_sys_ns) {
+        next_sys_ns = now + 2000000000ull;
+        FILE *f = fopen("/sys/class/power_supply/battery/temp", "re");
+        if (!f) {
+            if (errno == EACCES || errno == ENOENT || errno == EPERM) sys_probe = -1;
+            return cached_sys;
+        }
+        long v = 0;
+        if (fscanf(f, "%ld", &v) == 1 && v > 0) {
+            if (v > 1000) v /= 100;  // normalize millidegrees if ever reported
+            if (v > 0 && v < 1000) {
+                cached_sys = (int)v;
+                sys_probe = 1;
+            }
+        }
+        fclose(f);
+    }
+    return cached_sys;
 }
 
 static uint64_t read_u64(const char *path) {
@@ -1504,8 +1536,10 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
 
     // Target duration adjustment: default 0% margin on heterogeneous SoCs (20% elsewhere); LARECOMP_ADPF_MARGIN=n,
     // LARECOMP_ADPF_TARGET_US=n. Clamped to actual g_settings.fps_mode (25 ms for 40 fps, 33.3 ms for 30 fps).
-    // LARECOMP_ADPF_THERMAL=2 (default): progressive headroom floor (25 ms -> 27.5 ms @ >=0.36 -> 30 ms @ >=0.48 -> 33.3 ms @ tl>=2).
+    // LARECOMP_ADPF_THERMAL=2 (default): progressive headroom & battery-temp floor for non-AC protection
+    // (25 ms -> 27.5 ms @ hr>=0.34/bat>=36.2C -> 30 ms @ hr>=0.45/bat>=37.5C -> 33.3 ms @ hr>=0.58/bat>=38.3C/tl>=2).
     static int target_override_us = -1, margin_pct = -1, max_extra = -1, split_extra = -1, adpf_therm = -1;
+    static int batt_warm_dc = -1, batt_hot_dc = -1, batt_crit_dc = -1;
     if (target_override_us < 0) {
         pthread_once(&g_topo_once, topo_init);
         const char *to = getenv("LARECOMP_ADPF_TARGET_US");
@@ -1519,6 +1553,12 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         split_extra = getenv("LARECOMP_ADPF_SPLIT_EXTRA") && atoi(getenv("LARECOMP_ADPF_SPLIT_EXTRA")) != 0;
         const char *at = getenv("LARECOMP_ADPF_THERMAL");
         adpf_therm = at && *at ? atoi(at) : 2;
+        const char *bw = getenv("LARECOMP_ADPF_BATT_WARM_DC");
+        const char *bh = getenv("LARECOMP_ADPF_BATT_HOT_DC");
+        const char *bc = getenv("LARECOMP_ADPF_BATT_CRIT_DC");
+        batt_warm_dc = bw && *bw ? atoi(bw) : 362;
+        batt_hot_dc  = bh && *bh ? atoi(bh) : 375;
+        batt_crit_dc = bc && *bc ? atoi(bc) : 383;
     }
     if (!target_override_us) {
         int fm = __atomic_load_n(&g_settings.fps_mode, __ATOMIC_RELAXED);
@@ -1530,13 +1570,14 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         extern int framepace_thermal_level(void);
         int tl = framepace_thermal_level();
         int hm = adpf_therm >= 2 ? atomic_load_explicit(&g_headroom_milli, memory_order_relaxed) : 0;
-        if (tl >= 2) {
+        int bt = adpf_therm >= 2 ? read_batt_deci_c() : 0;
+        if (tl >= 2 || (adpf_therm >= 2 && (hm >= 580 || (bt > 0 && bt >= batt_crit_dc)))) {
             eff_margin = 0;
             if (target_ns < 33333333ull) target_ns = 33333333ull;
-        } else if (adpf_therm >= 2 && hm >= 480) {
+        } else if (adpf_therm >= 2 && (hm >= 450 || (bt > 0 && bt >= batt_hot_dc))) {
             eff_margin = 0;
             if (target_ns < 30000000ull) target_ns = 30000000ull;
-        } else if (tl == 1 || (adpf_therm >= 2 && hm >= 360)) {
+        } else if (tl == 1 || (adpf_therm >= 2 && (hm >= 340 || (bt > 0 && bt >= batt_warm_dc)))) {
             eff_margin = 0;
             uint64_t warm_ns = adpf_therm >= 2 ? 27500000ull : 20000000ull;
             if (target_ns < warm_ns) target_ns = warm_ns;
