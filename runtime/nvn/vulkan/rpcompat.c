@@ -65,9 +65,9 @@ static VkRenderPass make_rp(const RpKey *k) {
     VkSubpassDescription sp = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = k->ncolor,
                                .pColorAttachments = cr, .pDepthStencilAttachment = &dr};
     if (vk_roaa_on()) {
-        if (g_vk.roaa_color) sp.flags |= VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT;
-        if (g_vk.roaa_depth) sp.flags |= VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_DEPTH_ACCESS_BIT_EXT;
-        if (g_vk.roaa_stencil) sp.flags |= VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_STENCIL_ACCESS_BIT_EXT;
+        if (g_vk.roaa_color && k->ncolor) sp.flags |= VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT;
+        if (g_vk.roaa_depth && k->depth) sp.flags |= VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_DEPTH_ACCESS_BIT_EXT;
+        if (g_vk.roaa_stencil && k->stencil) sp.flags |= VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_STENCIL_ACCESS_BIT_EXT;
     }
     // (a barrier inside the pass needs one: the attachments' writes to the fragment work after them, per region)
     const VkPipelineStageFlags fb_stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
@@ -253,12 +253,19 @@ void vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkF
         views[nv++] = a->imageView;
     }
     uint32_t w = ri->renderArea.offset.x + ri->renderArea.extent.width, h = ri->renderArea.offset.y + ri->renderArea.extent.height;
+    if (!cb || !w || !h) { begun = false; return; }
+    if (begun) {
+        static int nested_warn;
+        if (nested_warn++ < 8) LOG("[vk] rpcompat: ending nested active render pass before vk_begin_rendering\n");
+        vkCmdEndRenderPass(cb);
+        begun = false;
+    }
     pthread_mutex_lock(&lock);
     VkRenderPass rp = get_rp(&k);
     VkFramebuffer fb = rp ? get_fb(rp, views, nv, w, h) : VK_NULL_HANDLE;
     pthread_mutex_unlock(&lock);
     begun = fb != VK_NULL_HANDLE;
-    if (!fb) return;  // (logged: the draws until vk_end_rendering are recorded outside a pass, and fail)
+    if (!rp || !fb) { begun = false; return; }  // (logged: the draws until vk_end_rendering are recorded outside a pass, and fail)
     VkRenderPassBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb,
                                 .renderArea = ri->renderArea, .clearValueCount = nv, .pClearValues = clears};
     vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);

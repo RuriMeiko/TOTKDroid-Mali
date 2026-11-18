@@ -1686,7 +1686,7 @@ bool rt_fps60(void) {
 // plain play (the user's cave save, 2026-10-31), which had held a Frame rate 60 game at 30 there for good.
 // LARECOMP_CUTSCENE_FPS30=0: off (cutscenes at the chosen rate). LARECOMP_LOG_CUTSCENE=1: each mark's calls every 2 s.
 static _Atomic uint64_t cutscene_ns;
-static _Atomic uint32_t cutscene_hits[4], cutscene_frame_hits[4], cutscene_streak;
+static _Atomic uint32_t cutscene_hits[4], cutscene_frame_hits[4], cutscene_streak, cutscene_last_mask;
 void rt_cutscene_tick(int which) {
     static _Atomic uint8_t seen[4];
     if (which < 0 || which >= 4) return;
@@ -1713,6 +1713,7 @@ bool rt_movie_playing(void) {
 void rt_cutscene_done(void) {
     atomic_store_explicit(&cutscene_frame_hits[3], 0, memory_order_relaxed);
     atomic_store_explicit(&cutscene_streak, 0, memory_order_relaxed);
+    atomic_store_explicit(&cutscene_last_mask, 0, memory_order_relaxed);
     atomic_store_explicit(&cutscene_ns, 0, memory_order_relaxed);
     static _Atomic uint32_t n;
     uint32_t k = atomic_fetch_add_explicit(&n, 1, memory_order_relaxed);
@@ -1728,8 +1729,9 @@ static void rt_cutscene_present(void) {  // (each present: the marks of the fram
     if (log < 0) log = getenv("LARECOMP_LOG_CUTSCENE") != NULL;
     if (mask) {
         uint32_t s = atomic_fetch_add_explicit(&cutscene_streak, 1, memory_order_relaxed) + 1;
-        if (s >= 3) atomic_store_explicit(&cutscene_ns, plat_now_ns(), memory_order_relaxed);
-        if (log && s == 3)
+        atomic_store_explicit(&cutscene_last_mask, mask, memory_order_relaxed);
+        if (s >= 8) atomic_store_explicit(&cutscene_ns, plat_now_ns(), memory_order_relaxed);
+        if (log && s == 8)
             LOG("[totk] cutscene active: mask=%#x marks=[%u %u %u %u]\n", mask, c[0], c[1], c[2], c[3]);
     } else {
         atomic_store_explicit(&cutscene_streak, 0, memory_order_relaxed);
@@ -1747,10 +1749,19 @@ static void rt_cutscene_present(void) {  // (each present: the marks of the fram
 static bool rt_cutscene(void) {
     static int on = -1;
     if (on < 0) on = !getenv("LARECOMP_CUTSCENE_FPS30") || atoi(getenv("LARECOMP_CUTSCENE_FPS30"));
+    extern bool widescreen_world_play(void);
     uint64_t t = atomic_load_explicit(&cutscene_ns, memory_order_relaxed);
-    bool now = on && t && plat_now_ns() - t < 200000000ull;
+    bool world_hud = widescreen_world_play() && !rt_movie_playing();
+    bool now = on && t && !world_hud && plat_now_ns() - t < 200000000ull;
     static bool last;
-    if (now != last) LOG("[totk] %s\n", (last = now) ? "cutscene: presents held at 30 fps" : "cutscene over");
+    if (now != last) {
+        if ((last = now))
+            LOG("[totk] cutscene: presents held at 30 fps (mask %#x, streak %u)\n",
+                atomic_load_explicit(&cutscene_last_mask, memory_order_relaxed),
+                atomic_load_explicit(&cutscene_streak, memory_order_relaxed));
+        else
+            LOG("[totk] cutscene over\n");
+    }
     return now;
 }
 // ... and the frame controller's own pick is 2 then (tools/patches.py, main+0x2db238): some of a cutscene's animation

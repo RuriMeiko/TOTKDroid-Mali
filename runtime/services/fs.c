@@ -427,11 +427,13 @@ static ssize_t romfs_read(int fd, uint8_t *dst, uint64_t size, uint64_t off) {
                 if (ov[i].fd < 0) ov[i].fd = open(ov[i].path, O_RDONLY);
                 r = in < ov[i].size ? pread(ov[i].fd, dst + done, n < ov[i].size - in ? n : ov[i].size - in, (off_t)in) : 0;
             }
+            if (r < 0 && errno == EFAULT) return -1;
             if (r < 0) r = 0;
             if ((uint64_t)r < n) memset(dst + done + r, 0, n - r);
         } else {
             if (o + n > ov[0].start) n = ov[0].start - o;
             ssize_t r = img_pread(fd, dst + done, n, (off_t)o);
+            if (r < 0 && errno == EFAULT) return -1;
             if (r < 0) r = 0;
             if ((uint64_t)r < n) memset(dst + done + r, 0, n - r);
             // overlay the patched tables (file meta, and with added files: header, dir meta, file hash)
@@ -480,6 +482,34 @@ uint8_t *fs_romfs_read(const char *path, size_t *size) {
 // ------------------------------------------------------------------ IStorage (raw RomFS image)
 typedef struct { int fd; uint64_t size; bool plain; RomImage *img; } Storage;  // plain: no mod overlay; img: the game's or the DLC's
 
+// Bounce-buffer pread/romfs_read fallback if a concurrent render-thread mprotect(PROT_READ) re-arms a page
+// between plat_write_prepare() and the syscall (Linux pread may return a short count or -1 EFAULT).
+static ssize_t fs_read_guest_loop(int fd, uint64_t dst, uint64_t size, uint64_t off, bool is_romfs) {
+    if (!size) return 0;
+    plat_write_prepare(dst, size);
+    ssize_t n = is_romfs ? romfs_read(fd, (uint8_t *)(uintptr_t)dst, size, off)
+                         : pread(fd, (void *)(uintptr_t)dst, (size_t)size, (off_t)off);
+    if (n == (ssize_t)size) return n;
+    if (n < 0 && errno != EFAULT && errno != EINTR) return n;
+    uint64_t done = n > 0 ? (uint64_t)n : 0;
+    size_t cap = (size - done) < (1u << 20) ? (size_t)(size - done) : (1u << 20);
+    uint8_t *tmp = malloc(cap);
+    if (!tmp) return n;
+    while (done < size) {
+        size_t chunk = (size - done) < cap ? (size_t)(size - done) : cap;
+        ssize_t r = is_romfs ? romfs_read(fd, tmp, chunk, off + done)
+                             : pread(fd, tmp, chunk, (off_t)(off + done));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        plat_write_prepare(dst + done, (uint64_t)r);
+        memcpy((void *)(uintptr_t)(dst + done), tmp, (size_t)r);
+        done += (uint64_t)r;
+        if ((size_t)r < chunk) break;
+    }
+    free(tmp);
+    return (done > 0 || n >= 0) ? (ssize_t)done : -1;
+}
+
 static void storage(Service *s, IpcReq *req, IpcResp *resp) {
     Storage *st = s->state;
     if (st->img) R = st->img;  // (this thread's image: the reads and GetSize below)
@@ -489,8 +519,7 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
         IpcBuf *b = out_buf(req, 0);
         if (!b) { resp->result = MAKE_RESULT(2, 6001); break; }
         if (size > b->size) size = b->size;
-        plat_write_prepare(b->addr, size);  // (pread into pages write tracking made read-only: EFAULT)
-        ssize_t n = romfs_read(st->fd, (uint8_t *)(uintptr_t)b->addr, size, off);
+        ssize_t n = fs_read_guest_loop(st->fd, b->addr, size, off, true);
         if (n < 0) LOG("[fs] storage read failed at %llx: %s\n", off, strerror(errno));
         if (st->plain || R->dlc) break;
         {
@@ -590,8 +619,7 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         int64_t off = IN(int64_t, 8), size = IN(int64_t, 16);
         IpcBuf *b = out_buf(req, 0);
         if ((uint64_t)size > b->size) size = (int64_t)b->size;
-        plat_write_prepare(b->addr, size);
-        ssize_t n = pread(f->fd, (void *)(uintptr_t)b->addr, (size_t)size, off);
+        ssize_t n = fs_read_guest_loop(f->fd, b->addr, (uint64_t)size, (uint64_t)off, false);
         if (strstr(f->path, "savedata")) {
             LOG("[save] read %s off %lld size %lld -> guest %llx\n", f->path, (long long)off, (long long)size, (unsigned long long)b->addr);
         }
