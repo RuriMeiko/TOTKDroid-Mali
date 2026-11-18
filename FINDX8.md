@@ -296,3 +296,18 @@ ADB_MODE=local RESTORE_SAFE=1 SECS=360 COOL_SKIN=37.5 COOL_CPU=65 SHOT_TS="15 85
 # 6. Khôi phục save gốc nếu dừng giữa chừng
 ADB_MODE=local bash android/autotest_ssh.sh --restore-safe
 ```
+
+## 13. Wave 16 (Claude, 2026-11-18 tối, ở nhà không máy lạnh, USB local)
+
+Kiểm chứng trên máy (screenrecord + simpleperf + PNG lossless), mọi số đo dưới đây đều đo thật:
+
+| Vấn đề | Nguyên nhân (đo được) | Sửa | Kết quả |
+|---|---|---|---|
+| Nháy địa hình khi đóng kho đồ | Frame đầu sau menu bỏ ~2600 draw (pipeline đang build) → chỉ còn địa hình xa; frame đó bị giữ 820 ms do `bc1_to_astc` (75% thời gian khựng, simpleperf) chạy từng bit trên render thread | `70cb5d2` bc1_to_astc word-at-a-time (10–12×, bit-exact x86 + trên máy, `tests/test_bc1_astc_fast.c`); `8b46d0e` chờ pipeline 3 frame đầu sau menu (`LARECOMP_MENU_CLOSE_WAIT`) | Khựng 820 → 123 ms; frame thiếu vật thể bị loại |
+| `LARECOMP_MENU_CLOSE_FIX` (W15 Gemini) | — | giữ nguyên | A/B screenrecord: không có tác dụng (0,97 s vs 0,82 s) |
+| Hạt/đốm màu ở kho đồ | `output = auto` (1080 dòng scale lên 1256). Không phải sync_lag, không phải tối ưu W14, không phải bc1 (đã A/B từng cái) | `8d5890f` migration `.findx8_output_v3` → `output = screen` | 294–664 px đốm/frame → **0** |
+
+- Bench `w16d_home_360s` (không máy lạnh, BAT khởi điểm 39,9 °C, mặc định icon-tap): **fps mean 39,1 / median 39,6 / worst2s 34,8**, max_ms 90, SKIN peak 44,7 °C (giảm dần về 39,5), crash 0. (W14 phòng lạnh: 38,3 / 39,6 / 19,2.)
+- Bẫy đo: `framepace_in_menu()` chỉ có cho BOTW 1.8.2 → luôn false ở TOTK; burst menu giờ theo phím PLUS/B. MENU_SHOT_DIR encode PNG ~300 ms/frame (game khựng, replay lệch) → quay lỗi bằng `adb shell screenrecord` (`android/autotest_abrec.sh`), profile bằng `android/autotest_perfrec.sh` (simpleperf `--app`). Đừng pipe autotest vào `tail` (logcat nền giữ pipe).
+- Còn lại: trace replay hầu như không xoay camera → chưa đo tụt FPS theo góc camera (user báo). Cần trace có xoay camera 360° ở cảnh rộng + simpleperf/GPU counters ở góc tệ.
+- Lib: `android/out/libmain-w16d.so` (đang chạy trên máy). Bản W14 Gemini giữ ở `~/TOTKDroid_KEEP_w14_gemini/` + tag `w14-gemini-sharp-smooth`.
