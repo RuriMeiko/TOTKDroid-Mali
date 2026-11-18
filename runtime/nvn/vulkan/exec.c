@@ -48,7 +48,7 @@ static int prof = -1;
 static uint64_t prof_dsw, prof_cbuf, prof_set_hits, prof_set_miss;  // (sets: driver writes, cbuf copies, set cache)
 static uint64_t prof_exec, prof_draw, prof_sets, prof_vtx, prof_submit, prof_pre, prof_key, prof_dyn, prof_tex, prof_up, prof_gpu;
 static VkQueryPool prof_qp;
-static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) never reset: hitch log
+static uint64_t cum_exec, cum_wait, cum_draws, cum_submits, g_cum_dispatches;  // (profiling) never reset: hitch log
 #ifdef __ANDROID__
 uint64_t vk_cum_wait_ns(void) { return cum_wait; }  // (the performance overlay: time spent waiting on the GPU)
 #endif
@@ -2545,6 +2545,30 @@ static int rt_kind(uint32_t f);
 // keeps the title screen and loading screens - no scene - at 16:9
 static volatile uint64_t g_scene_frame;
 uint64_t vk_scene_frame(void) { return g_scene_frame; }
+static _Atomic uint64_t g_world_frame, g_menu_close_warm_until;
+static uint64_t g_scene_base_draws, g_scene_base_disp, g_menu_close_sync_until;
+uint64_t vk_world_frame(void) { return atomic_load_explicit(&g_world_frame, memory_order_relaxed); }
+static bool menu_close_fix_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_MENU_CLOSE_FIX");
+        on = e ? atoi(e) != 0 : 1;
+    }
+    return on != 0;
+}
+bool vk_menu_close_warm_active(void) {
+    if (!menu_close_fix_on()) return false;
+    uint64_t until = atomic_load_explicit(&g_menu_close_warm_until, memory_order_relaxed);
+    return until && renderer_present_count() <= until;
+}
+static void note_world_activity(void) {
+    if (!g_scene_frame) return;
+    if (cum_draws - g_scene_base_draws >= 500 && g_cum_dispatches > g_scene_base_disp) {
+        uint64_t f = renderer_present_count();
+        if (g_scene_frame == f && atomic_load_explicit(&g_world_frame, memory_order_relaxed) != f)
+            atomic_store_explicit(&g_world_frame, f, memory_order_relaxed);
+    }
+}
 
 static VkRect2D scissor_rect(void);
 // No submissions in the middle of a frame (LARECOMP_VK_CHUNK_US, LARECOMP_VK_SPLIT_US) while a menu is up (inventory, map,
@@ -2568,8 +2592,18 @@ static void begin_pass(void) {
         static uint32_t last_w, last_h;
         static int log_scene = -1;
         if (log_scene < 0) log_scene = getenv("LARECOMP_LOG_SCENE") ? atoi(getenv("LARECOMP_LOG_SCENE")) : 0;
-        bool first = g_scene_frame != renderer_present_count();
-        g_scene_frame = renderer_present_count();
+        uint64_t cur = renderer_present_count();
+        bool first = g_scene_frame != cur;
+        g_scene_frame = cur;
+        if (first) {
+            g_scene_base_draws = cum_draws;
+            g_scene_base_disp = g_cum_dispatches;
+            uint64_t wf = atomic_load_explicit(&g_world_frame, memory_order_relaxed);
+            if (wf && cur > wf + 5) {
+                atomic_store_explicit(&g_menu_close_warm_until, cur + 30, memory_order_relaxed);
+                g_menu_close_sync_until = cur + 2;
+            }
+        }
         {   // (LARECOMP_LOG_SCENE=2: also the viewport the game draws its scene at, when it changes - its dynamic
             // resolution renders into part of its fixed targets)
             static float last_vw, last_vh;
@@ -2631,6 +2665,8 @@ static void begin_pass(void) {
         narrow_pb = e ? atoi(e) : (g_vk.props.vendorID == 0x13B5 ? 1 : 0);
     }
     extern int vk_ab(const char *what);
+    bool mc_warm = vk_menu_close_warm_active();
+    if (mc_warm && renderer_present_count() <= g_menu_close_sync_until) gpu_nonraster_pending = true;
     if (!no_barrier && AB("nobarrier") != 1) {  // passes, copies and dispatches see each other's results
         if (!narrow_pb) {
             rpFullBarrier(cb);
@@ -2657,7 +2693,7 @@ static void begin_pass(void) {
             VkPipelineStageFlags2 ds =
                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
                 VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-            if (narrow_pb >= 2) ds |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+            if (narrow_pb >= 2 || mc_warm) ds |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
             const VkAccessFlags2 da =
                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
                 VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
@@ -5141,7 +5177,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
 #ifdef __ANDROID__
     VkBuffer ub = VK_NULL_HANDLE;
     VkDeviceSize uo = 0;
-    if (ucache_lookup(r.addr, size, &ub, &uo)) return ubo_span((VkSpan){ub, uo, NULL}, size);
+    if (!dk && ucache_lookup(r.addr, size, &ub, &uo)) return ubo_span((VkSpan){ub, uo, NULL}, size);
 #endif
     return ubo_span(guest_copy(r.addr, size, GC_UBO), size);
 }
@@ -7625,9 +7661,10 @@ static bool ucache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
         const char *e = getenv("LARECOMP_VK_UBO_CACHE");
         on = e ? atoi(e) != 0 : 0;
         const char *em = getenv("LARECOMP_VK_UBO_CACHE_MIN");
-        min_sz = em && atol(em) > 0 ? (uint64_t)atol(em) : 512;
+        min_sz = em && atol(em) > 0 ? (uint64_t)atol(em) : (g_vk.props.vendorID == 0x13B5 ? 1024 : 512);
     }
-    if (!on || !size || size < min_sz || gmem_placed || !gcopy_mode || !pt_init()) return false;
+    bool bda_ok = gmem_mali_bda && mali_bda_vcache_on() && gmem_buf && sync_lag_active();
+    if (!on || !size || size < min_sz || (!bda_ok && (gmem_placed || !gcopy_mode)) || !pt_init()) return false;
     uint64_t align = g_vk.props.limits.minUniformBufferOffsetAlignment;
     if (align && (addr & (align - 1))) return false;
     if (ucache_range_hazard(addr, size)) return false;
@@ -8602,6 +8639,8 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     if (cp->si->uses_gmem_map && cp->si->uses_gmem_store) gfast_finish(cb);
     if (cp->si->uses_gmem_store) vc_mark_sbufs(5), note_gmem_store(5);
     stat_dispatches++;
+    g_cum_dispatches++;
+    note_world_activity();
 #ifdef __ANDROID__
     static int mali_dchain = -1;
     if (mali_dchain < 0) {
@@ -9710,6 +9749,7 @@ static void draw_(CmdRec *r, bool indexed) {
     pass_written |= draw_w;
     stat_draws++;
     cum_draws++;
+    note_world_activity();
     if (g_gpuprof_frame && gp_n) {
         if (!gp_draws[gp_n - 1]) {  // first draw of the row: its fragment shader hash
             size_t l = strlen(gp_label[gp_n - 1]);

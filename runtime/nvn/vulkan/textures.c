@@ -1296,8 +1296,10 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     }
     uint64_t calm_min = (uint64_t)calm_min_kb << 10;
     extern int vk_ab(const char *what);
+    extern bool vk_menu_close_warm_active(void);
     bool calm = fast && dyn_every > 1 && b->dynamic && b->uploaded && total >= calm_min && b->same_run >= DYN_CALM &&
-                !restyle && !always_full && !written && !periodic && (calm_linear || !(t->flags & 0x10)) && vk_ab("texcalm") != 0;
+                !restyle && !always_full && !written && !periodic && (calm_linear || !(t->flags & 0x10)) &&
+                !vk_menu_close_warm_active() && vk_ab("texcalm") != 0;
     if (calm && (frame + ((uintptr_t)b >> 6)) % (uint64_t)dyn_every && tex_hash_sample(mem, total) == b->dyn_sample) {
         prof_tex_calm_bytes += total;
         return;

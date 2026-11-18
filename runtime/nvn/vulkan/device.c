@@ -1518,25 +1518,64 @@ static const char *menu_shot_path(uint64_t fno) {
         }
     }
     if (!burst_on) return NULL;
-    extern uint64_t vk_scene_frame(void);
+    extern uint64_t vk_world_frame(void);
+    extern uint64_t input_buttons_now(void);
     extern bool framepace_in_menu(void);
     extern bool framepace_on_title(void);
     static bool was_in_world = false, prev_menu = false;
+    static bool saw_world = false, in_totk_menu = false;
+    static uint64_t prev_btns = 0;
     static int burst_left = 0, burst_id = 0, burst_idx = 0;
+    static int close_left = 0, close_id = 0, close_idx = 0;
     bool on_title = framepace_on_title();
     bool in_menu = framepace_in_menu();
-    uint64_t scf = vk_scene_frame();
+    uint64_t scf = vk_world_frame();
     bool scene_recent = scf && fno <= scf + 1;
-    if (!on_title && scene_recent && !in_menu) was_in_world = true;
-    if (on_title) was_in_world = false;
-    if (!on_title && !burst_left && burst_id < 8 &&
-        ((!prev_menu && in_menu) || (was_in_world && !scene_recent))) {
-        burst_left = 6;
-        burst_idx = 0;
-        burst_id++;
+    uint64_t btns = input_buttons_now();
+    bool close_btn = ((btns & ~prev_btns) & ((1ull << 1) | (1ull << 10))) != 0;  // BTN_B | BTN_PLUS
+    prev_btns = btns;
+    if (on_title) {
         was_in_world = false;
+        saw_world = false;
+        in_totk_menu = false;
+    } else {
+        if (scene_recent && !in_menu) {
+            was_in_world = true;
+            saw_world = true;
+        }
+        if (in_totk_menu && !in_menu && scene_recent) {
+            if (!close_left && close_id < 8) {
+                close_left = 16;
+                close_idx = 0;
+                close_id++;
+                burst_left = 0;
+            } else if (close_left > 0 && close_left < 10) {
+                close_left = 10;
+            }
+            in_totk_menu = false;
+        } else if (saw_world && (!scene_recent || in_menu)) {
+            in_totk_menu = true;
+        }
+        if (in_totk_menu && close_btn && !close_left && close_id < 8) {
+            close_left = 16;
+            close_idx = 0;
+            close_id++;
+            burst_left = 0;
+        }
+        if (saw_world && !burst_left && !close_left && burst_id < 8 &&
+            ((!prev_menu && in_menu) || (was_in_world && !scene_recent))) {
+            burst_left = 6;
+            burst_idx = 0;
+            burst_id++;
+            was_in_world = false;
+        }
     }
     prev_menu = in_menu;
+    if (close_left > 0) {
+        close_left--;
+        snprintf(path, sizeof path, "%s/close_%02d_p%02d_f%llu.png", dir, close_id, close_idx++, (unsigned long long)fno);
+        return path;
+    }
     if (burst_left > 0) {
         burst_left--;
         snprintf(path, sizeof path, "%s/menu_%02d_p%d_f%llu.png", dir, burst_id, burst_idx++, (unsigned long long)fno);
