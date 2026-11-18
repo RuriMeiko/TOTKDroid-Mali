@@ -336,26 +336,39 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     // a menu opened 3 times: 27.3-29.8 fps after each, steady 30.0 with LARECOMP_SYNC_LAG=1). After BOTWRecomp e7df205
     // (45 frames there: its menus are known). The first load of a session settles as before; a load shorter than that
     // keeps the lag. LARECOMP_LAG_AWAY_S=<s> (0: as before).
-    if (lag > 0 && env_lag < 0) {
-        enum { LAG_SETTLE = 300 };
-        static int away_s = -1;
+    static int force_lag = -1;
+    if (force_lag < 0) force_lag = getenv("LARECOMP_SYNC_LAG_FORCE") && atoi(getenv("LARECOMP_SYNC_LAG_FORCE")) != 0;
+    if (lag > 0 && !force_lag) {
+        enum { BOOT_SETTLE = 150 };
+        static int settle_frames = -1, away_s = -1;
+        if (settle_frames < 0) settle_frames = getenv("LARECOMP_LAG_SETTLE") ? atoi(getenv("LARECOMP_LAG_SETTLE")) : 15;
         if (away_s < 0) away_s = getenv("LARECOMP_LAG_AWAY_S") ? atoi(getenv("LARECOMP_LAG_AWAY_S")) : 15;
         extern uint64_t vk_scene_frame(void), renderer_present_count(void);
-        static uint64_t world_since, away_since_ns;
+        static uint64_t world_since, away_since_ns, menu_resumed_at;
+        static bool settled_once, was_paused;
         uint64_t now = renderer_present_count(), seen = vk_scene_frame(), now_ns = plat_now_ns();
-        bool world = !framepace_on_title() && seen && (now - seen < 20 || framepace_in_menu());
+        bool in_menu = framepace_in_menu();
+        bool scene_active = seen && now - seen <= 1;
+        bool world = !framepace_on_title() && seen && (now - seen < 20) && !in_menu && scene_active;
         if (!world) {
+            if (settled_once) was_paused = true;
             if (!away_since_ns) away_since_ns = now_ns;
-            if (world_since && now_ns - away_since_ns >= (uint64_t)away_s * 1000000000ull) {
+            if (world_since && !in_menu && now_ns - away_since_ns >= (uint64_t)away_s * 1000000000ull) {
                 LOG("[synclag] off until the world has been back for %d frames (away %d s: title %d, scene %llu frames "
-                    "ago)\n", (int)LAG_SETTLE, away_s, framepace_on_title(), (unsigned long long)(seen ? now - seen : 0));
+                    "ago)\n", settle_frames, away_s, framepace_on_title(), (unsigned long long)(seen ? now - seen : 0));
                 world_since = 0;
+                settled_once = false;
+                was_paused = false;
             }
         } else {
             away_since_ns = 0;
             if (!world_since) world_since = now;
+            if (was_paused) { menu_resumed_at = now; was_paused = false; }
+            if (!settled_once && now - world_since >= BOOT_SETTLE) settled_once = true;
         }
-        if (!world_since || !world || now - world_since < LAG_SETTLE) lag = 0;
+        if (!world_since || !world || (!settled_once && now - world_since < BOOT_SETTLE) ||
+            (menu_resumed_at && now - menu_resumed_at < (uint64_t)settle_frames))
+            lag = 0;
     }
     extern int vk_ab(const char *what);
     int ab = vk_ab("synclag");
@@ -412,7 +425,10 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
         // Frame rate 60 in the user's cave save (2026-10-31): 52.5 -> 57.1 fps without them; walking and swimming
         // looked the same (the water's wakes, the geometry). LARECOMP_SYNCLAG_GUARDS=1: both on.
         static int guards = -1;
-        if (guards < 0) guards = getenv("LARECOMP_SYNCLAG_GUARDS") && atoi(getenv("LARECOMP_SYNCLAG_GUARDS")) != 0;
+        if (guards < 0) {
+            const char *ge = getenv("LARECOMP_SYNCLAG_GUARDS");
+            guards = ge ? atoi(ge) != 0 : 0;
+        }
         int ab_none = vk_ab("lagnone");
         bool no_guards = ab_none >= 0 ? ab_none == 1 : !guards;
         if (vk_ab("lagwb") != 1 && !no_guards) target = wb_small_wait_target(target, vk_last_small_writeback_seq(), seq);

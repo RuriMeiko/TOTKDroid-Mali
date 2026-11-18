@@ -1487,6 +1487,64 @@ void backend_present(NvnTexture *t) {
     present_game_half();
 }
 #endif
+static const char *menu_shot_path(uint64_t fno) {
+    static int init = -1, burst_on = 0;
+    static const char *dir = NULL;
+    static uint64_t targets[32];
+    static int ntargets = 0;
+    if (init < 0) {
+        init = 0;
+        dir = getenv("LARECOMP_MENU_SHOT_DIR");
+        burst_on = dir && *dir;
+        const char *sf = getenv("LARECOMP_SHOT_FRAMES");
+        if (sf && *sf) {
+            for (const char *p = sf; *p && ntargets < 32;) {
+                targets[ntargets++] = strtoull(p, (char **)&p, 10);
+                while (*p == ',' || *p == ' ' || *p == '+') p++;
+            }
+            if (!dir) dir = rt_data_root();
+        }
+        if (dir && *dir) {
+            init = 1;
+            mkdir(dir, 0775);
+        }
+    }
+    if (!init) return NULL;
+    static char path[512];
+    for (int i = 0; i < ntargets; i++) {
+        if (targets[i] == fno) {
+            snprintf(path, sizeof path, "%s/frame_%llu.png", dir, (unsigned long long)fno);
+            return path;
+        }
+    }
+    if (!burst_on) return NULL;
+    extern uint64_t vk_scene_frame(void);
+    extern bool framepace_in_menu(void);
+    extern bool framepace_on_title(void);
+    static bool was_in_world = false, prev_menu = false;
+    static int burst_left = 0, burst_id = 0, burst_idx = 0;
+    bool on_title = framepace_on_title();
+    bool in_menu = framepace_in_menu();
+    uint64_t scf = vk_scene_frame();
+    bool scene_recent = scf && fno <= scf + 1;
+    if (!on_title && scene_recent && !in_menu) was_in_world = true;
+    if (on_title) was_in_world = false;
+    if (!on_title && !burst_left && burst_id < 8 &&
+        ((!prev_menu && in_menu) || (was_in_world && !scene_recent))) {
+        burst_left = 6;
+        burst_idx = 0;
+        burst_id++;
+        was_in_world = false;
+    }
+    prev_menu = in_menu;
+    if (burst_left > 0) {
+        burst_left--;
+        snprintf(path, sizeof path, "%s/menu_%02d_p%d_f%llu.png", dir, burst_id, burst_idx++, (unsigned long long)fno);
+        return path;
+    }
+    return NULL;
+}
+
 void backend_represent(void) {
     if (g_last_presented) backend_present(g_last_presented);
     else SDL_Delay(16);
@@ -1598,7 +1656,8 @@ void backend_present(NvnTexture *t) {
         static long win_shot = -1;
         if (win_shot < 0) win_shot = getenv("LARECOMP_WINDOW_SHOT") ? atol(getenv("LARECOMP_WINDOW_SHOT")) : 0;
         bool shot = win_shot && (long)total_frames + 1 == win_shot;
-        vk_frame_end(shot ? "build/window.png" : NULL);
+        const char *mshot = shot ? "build/window.png" : menu_shot_path(total_frames + 1);
+        vk_frame_end(mshot);
         if (shot && getenv("LARECOMP_EXIT_AFTER_SHOT")) { fflush(stderr); _exit(0); }
     } else {
         renderer_submit();
