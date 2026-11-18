@@ -107,11 +107,11 @@ __thread uint64_t g_blocked_ns;
 // workers hand work to each other hundreds of times a frame, and each wake through the futex waited for the host's
 // scheduler (TOTK at 60 fps: the presenting thread waits 13-28 ms a frame on its workers, whose own work is ~8 ms a
 // core). In-run A/B at Frame rate 60 in the user's cave save (2026-10-31): 20 us +1.1%, 150 us +3.6%, 400 us +4.3%.
-// LARECOMP_KSPIN_US=<us> (default 200 on Android; 0: none); LARECOMP_AB=<n>:kspin (1: the spin, 0: none).
+// LARECOMP_KSPIN_US=<us> (default 25 on Android; 0: none); LARECOMP_AB=<n>:kspin (1: the spin, 0: none).
 static int kspin_ns(void) {
     static int ns = -1;
 #ifdef __ANDROID__
-    enum { KSPIN_DEFAULT_US = 200 };
+    enum { KSPIN_DEFAULT_US = 25 };
 #else
     enum { KSPIN_DEFAULT_US = 0 };  // (measured on the phone only)
 #endif
@@ -203,9 +203,9 @@ static void region_insert(int i, Region r) {  // (caller holds g_rlock)
     nregions++;
 }
 
-// [addr, addr+size) inside the guest's window
+// [addr, addr+size) inside the guest's window (or relocated unified GPU heap)
 static bool guest_range_ok(uint64_t addr, uint64_t size) {
-    return addr >= GUEST_LO && addr <= GUEST_HI && size <= GUEST_HI - addr;
+    return rt_in_guest(addr, size);
 }
 
 static void region_add(uint64_t addr, uint64_t size, uint32_t type, uint32_t perm) {
@@ -296,6 +296,23 @@ static void query_memory(uint64_t addr, uint64_t out) {
         info[0] = prev_end;
         info[1] = (1ull << 39) - prev_end;
     }
+    if (!info[2]) {
+        uint64_t g0 = info[0], g1 = g0 + info[1];
+        if (addr < GUEST_HI && g1 > GUEST_HI) {
+            info[1] = GUEST_HI - g0;
+        } else if (addr >= GUEST_HI) {
+            if (g0 < GUEST_HI) g0 = GUEST_HI;
+#ifdef __ANDROID__
+            if (g_heap_relocated && HEAP_BASE >= GUEST_HI && addr < HEAP_BASE && g1 > HEAP_BASE)
+                g1 = HEAP_BASE;
+            else if (g_heap_relocated && HEAP_BASE && addr >= HEAP_BASE + HEAP_MAX && g0 < HEAP_BASE + HEAP_MAX)
+                g0 = HEAP_BASE + HEAP_MAX;
+#endif
+            info[0] = g0;
+            info[1] = g1 > g0 ? g1 - g0 : 0;
+            info[2] = 0x10;  // Inaccessible outside [GUEST_LO, GUEST_HI)
+        }
+    }
     memcpy((void *)out, info, 0x28);
 }
 
@@ -377,9 +394,16 @@ static void *core0_slicer(void *arg) {
     return NULL;
 }
 
+static int c0_prio = -1, c0_yield_fast = -1, c0_host_yield = -1;
+static uint64_t c0_log_long_ns;
 static pthread_once_t c0_once = PTHREAD_ONCE_INIT;
 static void core0_init(void) {
     c0_on = !getenv("LARECOMP_NO_CORE0");
+    c0_prio = getenv("LARECOMP_C0_PRIO") && atoi(getenv("LARECOMP_C0_PRIO")) != 0;
+    c0_yield_fast = getenv("LARECOMP_C0_YIELD_FAST") && atoi(getenv("LARECOMP_C0_YIELD_FAST")) != 0;
+    c0_host_yield = getenv("LARECOMP_HOST_YIELD") ? atoi(getenv("LARECOMP_HOST_YIELD")) : 0;
+    const char *ll = getenv("LARECOMP_LOG_C0_LONG");
+    if (ll && atoi(ll) > 0) c0_log_long_ns = (uint64_t)atoi(ll) * 1000000ull;
     const char *e = getenv("LARECOMP_C0_SLICE_MS");
     if (e && atoi(e) > 0) c0_slice_ns = (uint64_t)atoi(e) * 1000000;
     if (c0_on && c0_slice_ns) {
@@ -413,10 +437,20 @@ static void core0_acquire(KThread *t) {
     if (t->core0_held) { pthread_mutex_unlock(&c0_m); return; }
     // A removable queue lets SetThreadCoreMask move a waiter to another core without waiting for the current
     // owner to yield (that owner may itself be spinning for this worker).
+    // LARECOMP_C0_PRIO=1: order waiters by Horizon priority (lower prio value = higher priority; FIFO on ties).
     t->core0_next = NULL;
-    if (c0_tail) c0_tail->core0_next = t;
-    else c0_head = t;
-    c0_tail = t;
+    if (c0_prio) {
+        int my_prio = __atomic_load_n(&t->prio, __ATOMIC_RELAXED);
+        KThread **q = &c0_head;
+        while (*q && __atomic_load_n(&(*q)->prio, __ATOMIC_RELAXED) <= my_prio) q = &(*q)->core0_next;
+        t->core0_next = *q;
+        *q = t;
+        if (!t->core0_next) c0_tail = t;
+    } else {
+        if (c0_tail) c0_tail->core0_next = t;
+        else c0_head = t;
+        c0_tail = t;
+    }
     uint64_t t0 = plat_now_ns();
     while ((c0_holder || c0_head != t) && __atomic_load_n(&t->core, __ATOMIC_ACQUIRE) == 0 && !g_rt_unwind)
         pthread_cond_wait(&c0_cv, &c0_m);
@@ -449,6 +483,8 @@ void kernel_preempt_point(void) {
 
 static void core0_release(KThread *t) {
     if (!t) return;
+    uint64_t long_ms = 0, long_id = 0, long_lr = 0;
+    int long_prio = 0, long_svc = -1;
     pthread_mutex_lock(&c0_m);
     if (t->core0_evicted) {
         __atomic_store_n(&t->core0_evicted, false, __ATOMIC_RELEASE);
@@ -456,10 +492,36 @@ static void core0_release(KThread *t) {
     }
     if (t->core0_held) {
         t->core0_held = false;
-        if (c0_holder == t) c0_held_until(plat_now_ns()), c0_holder = NULL;
+        if (c0_holder == t) {
+            uint64_t now = plat_now_ns();
+            if (c0_log_long_ns && now - c0_since >= c0_log_long_ns) {
+                long_ms = (now - c0_since) / 1000000;
+                long_id = t->id;
+                long_prio = t->prio;
+                long_svc = t->svc_now ? (int)t->svc_now - 1 : -1;
+                long_lr = t->svc_now ? t->svc_lr : t->cpu.x[30];
+            }
+            c0_held_until(now), c0_holder = NULL;
+        }
         pthread_cond_broadcast(&c0_cv);
     }
     pthread_mutex_unlock(&c0_m);
+    if (long_ms)
+        LOG("[kernel] core 0 held %llums by t%llu (prio %d, svc %02x, lr %llx)\n", (unsigned long long)long_ms,
+            (unsigned long long)long_id, long_prio, long_svc, (unsigned long long)long_lr);
+}
+
+// Skip releasing and re-acquiring core 0 on SleepThread(<=0) when no eligible waiter is queued.
+static bool c0_yield_noop(KThread *t, int64_t ns) {
+    pthread_once(&c0_once, core0_init);
+    if (!c0_yield_fast || !t || !c0_on || c0_host_yield != 0) return false;
+    pthread_mutex_lock(&c0_m);
+    bool skip = t->core0_held && !t->core0_evicted && __atomic_load_n(&t->core, __ATOMIC_ACQUIRE) == 0 &&
+                (!c0_head || (c0_prio && ns == 0 &&
+                              __atomic_load_n(&c0_head->prio, __ATOMIC_RELAXED) >
+                                  __atomic_load_n(&t->prio, __ATOMIC_RELAXED)));
+    pthread_mutex_unlock(&c0_m);
+    return skip;
 }
 
 // The SVCs a thread blocks in on the Switch (the core goes to another of its threads meanwhile)
@@ -533,6 +595,10 @@ static void *thread_main(void *arg) {
     t_cur = t;
 #ifdef __ANDROID__
     plat_thread_unpin();  // (not the presenting thread's fast cores: platform.h)
+    {
+        extern void plat_guest_thread_init(int prio, int core);
+        plat_guest_thread_init(t->prio, __atomic_load_n(&t->core, __ATOMIC_ACQUIRE));
+    }
     t->tid = (int32_t)gettid();
 #endif
     crash_handler_install();
@@ -1017,6 +1083,7 @@ void rt_svc(Cpu *c, uint32_t imm, uint64_t pc) {
 #ifdef __ANDROID__
     kernel_preempt_point();
     bool blocks = svc_blocks(imm);
+    if (blocks && imm == 0x0B && (int64_t)c->x[0] <= 0 && c0_yield_noop(me, (int64_t)c->x[0])) blocks = false;
     bool traced = blocks && me && me->id == g_present_tid;  // (LARECOMP_FRAME_TIMELINE: the presenting thread's waits)
     extern void vk_tl(const char *what, uint64_t a, uint64_t b);
     bool traced_sync = blocks && me && !traced && me->id == g_sync_tid;  // (and the fence-waiting thread's)
@@ -1066,7 +1133,7 @@ static void svc_entry(Cpu *c, uint32_t imm, uint64_t pc) {
         if ((watched || sig || (watch_tid < 0 && !watch_key && dt > 10000000 && imm != 0x0b && imm != 0x1c)) && nslow < 20000) {
             nslow++;
             uint64_t st[4] = {0}, fp = c->x[29];  // (callers: the frame pointer chain, 4 deep)
-            for (int k = 0; k < 4 && fp >= GUEST_LO && fp < GUEST_HI && !(fp & 7); k++) {
+            for (int k = 0; k < 4 && rt_in_guest(fp, 16) && !(fp & 7); k++) {
                 st[k] = *(const uint64_t *)(uintptr_t)(fp + 8);
                 fp = *(const uint64_t *)(uintptr_t)fp;
             }
@@ -1213,7 +1280,7 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
     }
     case 0x0D: {  // SetThreadPriority
         KObject *o = handle_get((uint32_t)x[0]);
-        if (o) ((KThread *)o)->prio = (int)x[1];
+        if (o) __atomic_store_n(&((KThread *)o)->prio, (int)x[1], __ATOMIC_RELAXED);
         x[0] = o ? R_OK : R_INVALID_HANDLE;
         break;
     }
@@ -1340,12 +1407,12 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
     case 0x26:  // Break
         if (x[0] & 0x80000000u) { LOG("[kernel] Break notification %llx\n", x[0]); x[0] = R_OK; break; }
         {   // what failed: the 4-byte info is the Result an abort carries; the callers by the frame pointers
-            if (x[2] == 4 && x[1] >= GUEST_LO && x[1] + 4 <= GUEST_HI)
+            if (x[2] == 4 && rt_in_guest(x[1], 4))
                 LOG("[kernel] svcBreak: result %#x (module %u, description %u)\n", *u32p(x[1]), *u32p(x[1]) & 0x1FF,
                     (*u32p(x[1]) >> 9) & 0x1FFF);
             LOG("[kernel] svcBreak: lr %llx, callers", (unsigned long long)x[30]);
             uint64_t fp = x[29];
-            for (int i = 0; i < 12 && fp >= GUEST_LO && fp + 16 <= GUEST_HI; i++, fp = *(uint64_t *)(uintptr_t)fp)
+            for (int i = 0; i < 12 && rt_in_guest(fp, 16) && !(fp & 7); i++, fp = *(uint64_t *)(uintptr_t)fp)
                 LOG(" %llx", (unsigned long long)*(uint64_t *)(uintptr_t)(fp + 8));
             LOG("\n");
         }

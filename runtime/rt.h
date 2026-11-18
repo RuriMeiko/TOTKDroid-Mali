@@ -23,21 +23,26 @@ void rt_fatal_message(const char *format, ...) __attribute__((noreturn, format(p
 // Android: the window starts wherever the app process has room, chosen at startup (runtime/platform/android.c,
 // android/common/guest_window.h); inside it, the same layout. The game code is generated with gen.py --dyn-base.
 extern uint64_t g_guest_lo;
-#define GUEST_CANON  0x7000000000ull   // where the desktop's window starts (the game code's own addresses)
-#define GUEST_LO     g_guest_lo
-#define GUEST_HI     (GUEST_LO + 0x320000000ull)
-#define MAIN_BASE    (GUEST_LO + 0x0000000000ull)
-#define SDK_BASE     (GUEST_LO + 0x0004000000ull)
-#define HLE_BASE     (GUEST_LO + 0x0080000000ull)
-#define HLE_SIZE     0x0000100000ull
-#define TLS_BASE     (GUEST_LO + 0x0090000000ull)
-#define TLS_SIZE     0x0000100000ull
-#define HLE_HEAP     (GUEST_LO + 0x0092000000ull)
-#define HLE_HEAP_SIZE 0x000E000000ull
-#define ALIAS_BASE   (GUEST_LO + 0x0100000000ull)
-#define ALIAS_SIZE   0x0100000000ull
-#define HEAP_BASE    (GUEST_LO + 0x0240000000ull)
-#define HEAP_MAX     0x00D0000000ull
+extern uint64_t g_heap_base, g_heap_max;
+extern bool g_heap_relocated;
+#define GUEST_CANON       0x7000000000ull   // where the desktop's window starts (the game code's own addresses)
+#define GUEST_LO          g_guest_lo
+#define GUEST_STATIC_HI   (GUEST_LO + 0x0240000000ull)  // MAIN..SDK..HLE..TLS..HLE_HEAP..ALIAS..STACK (9 GB)
+#define GUEST_HI          (GUEST_LO + (g_heap_relocated ? 0x0240000000ull : 0x0320000000ull))
+#define MAIN_BASE         (GUEST_LO + 0x0000000000ull)
+#define SDK_BASE          (GUEST_LO + 0x0004000000ull)
+#define HLE_BASE          (GUEST_LO + 0x0080000000ull)
+#define HLE_SIZE          0x0000100000ull
+#define TLS_BASE          (GUEST_LO + 0x0090000000ull)
+#define TLS_SIZE          0x0000100000ull
+#define HLE_HEAP          (GUEST_LO + 0x0092000000ull)
+#define HLE_HEAP_SIZE     0x000E000000ull
+#define ALIAS_BASE        (GUEST_LO + 0x0100000000ull)
+#define ALIAS_SIZE        0x0100000000ull
+#define HEAP_BASE_DEFAULT (GUEST_LO + 0x0240000000ull)
+#define HEAP_MAX_DEFAULT  0x00D0000000ull
+#define HEAP_BASE         g_heap_base
+#define HEAP_MAX          g_heap_max
 #else
 #define GUEST_LO     0x7000000000ull
 #define GUEST_HI     0x7320000000ull
@@ -54,6 +59,15 @@ extern uint64_t g_guest_lo;
 #define HEAP_BASE    0x7240000000ull
 #define HEAP_MAX     0x00D0000000ull   // 3.25 GB
 #endif
+
+static inline bool rt_in_guest(uint64_t addr, uint64_t size) {
+    if (addr >= GUEST_LO && addr <= GUEST_HI && size <= GUEST_HI - addr) return true;
+#ifdef __ANDROID__
+    if (HEAP_BASE && addr >= HEAP_BASE && addr <= HEAP_BASE + HEAP_MAX && size <= HEAP_BASE + HEAP_MAX - addr)
+        return true;
+#endif
+    return false;
+}
 
 // ---- loader.c
 // The game's version, from main's build id (loader_load): GAME_V_143 for Tears of the Kingdom 1.4.3, 0 unknown. What

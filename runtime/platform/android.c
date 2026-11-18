@@ -34,6 +34,8 @@
 #include "../../android/common/guest_window.h"
 
 uint64_t g_guest_lo;  // the window's start (rt.h GUEST_LO), set by plat_reserve_guest before main()
+uint64_t g_heap_base, g_heap_max = HEAP_MAX_DEFAULT;
+bool g_heap_relocated;
 
 // ---- the log in a file as well (Settings > Prelaunch > Driver compatibility, to send with a report; from
 // LASRecompAndroid): totkrecomp-log.txt in the folder the player picked (TOTKRecompAndroidActivity.openLog, the run
@@ -205,17 +207,28 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
     return true;
 }
 
-static uint64_t wt_lo, wt_hi;  // (page write tracking, below)
-static uint8_t *wt_state;
+typedef struct {
+    uint64_t lo, hi;
+    uint8_t *state;  // per 4 KB page: 0 not tracked (counts as written), 1 read-only since asked, 2 written since
+    bool broken;
+} WtRegion;
+#define MAX_WT_REGIONS 2
+static WtRegion wt_regs[MAX_WT_REGIONS];
+static atomic_int wt_nregs;
 static void wt_lock(void);
 static void wt_unlock(void);
 
-// Fresh zero pages over the whole window (the old ones are released at once).
+// Fresh zero pages over the static guest window (the old ones are released at once).
 bool plat_reset_guest(uint64_t lo, uint64_t hi) {
-    if (wt_state && lo < wt_hi && hi > wt_lo) {  // (fresh pages are writable: nothing tracked there any more)
-        uint64_t a = lo < wt_lo ? wt_lo : lo, e = hi > wt_hi ? wt_hi : hi;
+    int nr = atomic_load_explicit(&wt_nregs, memory_order_acquire);
+    if (nr > 0) {  // (fresh pages are writable: nothing tracked there any more)
         wt_lock();
-        memset(wt_state + ((a - wt_lo) >> 12), 0, (size_t)((e - a) >> 12));
+        for (int i = 0; i < nr; i++) {
+            WtRegion *r = &wt_regs[i];
+            if (!r->state || lo >= r->hi || hi <= r->lo) continue;
+            uint64_t a = lo < r->lo ? r->lo : lo, e = hi > r->hi ? r->hi : hi;
+            memset(r->state + ((a - r->lo) >> 12), 0, (size_t)((e - a) >> 12));
+        }
         wt_unlock();
     }
     return mmap((void *)(uintptr_t)lo, hi - lo, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED,
@@ -230,13 +243,16 @@ void plat_commit(uint64_t addr, uint64_t size) { (void)addr; (void)size; }
 void plat_discard(uint64_t addr, uint64_t size) {
     extern bool vk_vamm_clear(uint64_t addr, uint64_t size);
     if (vk_vamm_clear(addr, size)) return;
-    if (wt_state && size && addr < wt_hi && addr + size > wt_lo) {
-        // (tracked pages: what was read-only since asked turns to zeros now - counted as written, else the vertex cache
-        // kept the old bytes. Those pages stay read-only: a write faults and opens them, wt_fault's state-0 path.)
-        uint64_t a = (addr < wt_lo ? wt_lo : addr) & ~0xFFFull, e = addr + size > wt_hi ? wt_hi : addr + size;
+    int nr = atomic_load_explicit(&wt_nregs, memory_order_acquire);
+    if (nr > 0 && size) {
         wt_lock();
-        for (uint64_t p = (a - wt_lo) >> 12; p < (e - wt_lo + 0xFFF) >> 12; p++)
-            if (wt_state[p] == 1) wt_state[p] = 0;
+        for (int i = 0; i < nr; i++) {
+            WtRegion *r = &wt_regs[i];
+            if (!r->state || addr >= r->hi || addr + size <= r->lo) continue;
+            uint64_t a = (addr < r->lo ? r->lo : addr) & ~0xFFFull, e = addr + size > r->hi ? r->hi : addr + size;
+            for (uint64_t p = (a - r->lo) >> 12; p < (e - r->lo + 0xFFF) >> 12; p++)
+                if (r->state[p] == 1) r->state[p] = 0;
+        }
         wt_unlock();
     }
     uint64_t pg = (uint64_t)sysconf(_SC_PAGESIZE), lo = (addr + pg - 1) & ~(pg - 1), hi = (addr + size) & ~(pg - 1);
@@ -249,111 +265,141 @@ void plat_discard(uint64_t addr, uint64_t size) {
     if (madvise((void *)(uintptr_t)lo, hi - lo, MADV_DONTNEED) != 0) memset((void *)(uintptr_t)lo, 0, hi - lo);
 }
 
-// ---- page write tracking (plat_written_pages), for the copy mode of Qualcomm's driver: there the heap isn't GPU
-// memory, so the vertex cache and the texture checks need to know what the CPU wrote (else every vertex and index
-// buffer was copied each frame: ~90 MB, ~7 ms of the render thread). Linux has no GetWriteWatch: a page asked about
-// is made read-only; the first write to it faults (crash_handler -> wt_fault), marks it written and makes it
-// writable again. A page not asked about before counts as written. The OS's own writes into guest memory (pread)
-// can't fault - they fail with EFAULT - so those make their pages writable first (plat_write_prepare).
-// LARECOMP_NO_WRITE_TRACKING=1: off.
-static uint64_t wt_lo, wt_hi;
-static uint8_t *wt_state;  // per 4 KB page: 0 not tracked (counts as written), 1 read-only since asked, 2 written since
-                           // (all three: tentative definitions, declared above plat_reset_guest)
+// ---- page write tracking (plat_written_pages), supporting up to 2 disjoint regions (e.g. ALIAS + relocated Mali heap).
 static atomic_flag wt_spin = ATOMIC_FLAG_INIT;  // (taken in the signal handler too: no mutex)
-static bool wt_broken;  // (an mprotect failed - out of memory mappings: no new pages tracked)
 static void wt_lock(void) { while (atomic_flag_test_and_set_explicit(&wt_spin, memory_order_acquire)) {} }
 static void wt_unlock(void) { atomic_flag_clear_explicit(&wt_spin, memory_order_release); }
 
-void plat_write_tracking_enable(uint64_t lo, uint64_t hi) {
-    if (wt_state || getenv("LARECOMP_NO_WRITE_TRACKING")) return;
-    lo &= ~0xFFFull;
-    hi = (hi + 0xFFF) & ~0xFFFull;
-    uint8_t *s = calloc((size_t)((hi - lo) >> 12), 1);
-    if (!s) return;
-    wt_lo = lo; wt_hi = hi;
-    wt_state = s;
-    fprintf(stderr, "[android] page write tracking on %#llx-%#llx\n", (unsigned long long)lo, (unsigned long long)hi);
+static WtRegion *wt_find_region(uint64_t a) {
+    int nr = atomic_load_explicit(&wt_nregs, memory_order_acquire);
+    for (int i = 0; i < nr; i++)
+        if (wt_regs[i].state && a >= wt_regs[i].lo && a < wt_regs[i].hi) return &wt_regs[i];
+    return NULL;
 }
 
-// (signal handler) a write to a page made read-only here: true when handled
-// A fault on a page that should be writable already (not tracked, or written since) is reopened too, unless the same
-// address keeps faulting: on an Adreno 650, a Mali-G57 and an Adreno 610 (issues #70, #72, #75, 1.8.2 at its title
-// screen) the game's heap lock at 0x34000003c - the heap's first page, the first one tracked - faulted and wasn't
-// taken for ours; not on the POCO F7 Ultra with the same path. wt_odd counts those (the crash report shows it).
+static WtRegion *wt_find_range(uint64_t addr, uint64_t size) {
+    if (!size) return NULL;
+    int nr = atomic_load_explicit(&wt_nregs, memory_order_acquire);
+    for (int i = 0; i < nr; i++)
+        if (wt_regs[i].state && addr >= wt_regs[i].lo && addr < wt_regs[i].hi && size <= wt_regs[i].hi - addr)
+            return &wt_regs[i];
+    return NULL;
+}
+
+void plat_write_tracking_enable(uint64_t lo, uint64_t hi) {
+    if (getenv("LARECOMP_NO_WRITE_TRACKING")) return;
+    lo &= ~0xFFFull;
+    hi = (hi + 0xFFF) & ~0xFFFull;
+    if (lo >= hi) return;
+    if (wt_find_range(lo, hi - lo)) return;
+    int cur = atomic_load_explicit(&wt_nregs, memory_order_acquire);
+    if (cur >= MAX_WT_REGIONS) return;
+    // Probe 1 page first so an un-protectable VMA (e.g. /dev/mali0 VM_PFNMAP) fails cleanly before registering.
+    if (mprotect((void *)(uintptr_t)lo, 4096, PROT_READ) != 0) {
+        fprintf(stderr, "[android] page write tracking: mprotect probe failed on %#llx-%#llx (errno %d)\n",
+                (unsigned long long)lo, (unsigned long long)hi, errno);
+        return;
+    }
+    mprotect((void *)(uintptr_t)lo, 4096, PROT_READ | PROT_WRITE);
+    uint8_t *s = calloc((size_t)((hi - lo) >> 12), 1);
+    if (!s) return;
+    wt_lock();
+    int idx = atomic_load_explicit(&wt_nregs, memory_order_relaxed);
+    if (idx < MAX_WT_REGIONS && !wt_find_range(lo, hi - lo)) {
+        wt_regs[idx] = (WtRegion){lo, hi, s, false};
+        atomic_store_explicit(&wt_nregs, idx + 1, memory_order_release);
+        s = NULL;
+        fprintf(stderr, "[android] page write tracking[%d] on %#llx-%#llx\n", idx, (unsigned long long)lo, (unsigned long long)hi);
+    }
+    wt_unlock();
+    free(s);
+}
+
 static uint64_t wt_odd, wt_odd_addr;
 static int wt_odd_repeats;
+static uint64_t wt_stat_faults, wt_stat_fault_pages, wt_stat_protects, wt_stat_prot_pages;
+static int wt_log_on = -1;
 
-// Each page made read-only or writable on its own splits the window's mapping: after a long session the process runs
-// into Android's limit on mappings (~65000), mprotect fails, the page written to stays read-only, and the same store
-// faults until it is taken for a real fault - a crash in the game's code on a page marked written (BOTWRecompAndroid
-// 1f9c7be, Mali-G720, #196; "page tracking 2"). Then the whole window is made writable again in one call (a single
-// mapping), every page counts as written (state 0), and tracking starts over from there. (wt_lock held; signal-safe: no
-// allocation, no logging.)
 static volatile int wt_reopened;  // (times it happened: plat_written_pages logs it)
 static bool wt_reopen_all(void) {
-    if (mprotect((void *)(uintptr_t)wt_lo, wt_hi - wt_lo, PROT_READ | PROT_WRITE)) return false;
-    memset(wt_state, 0, (size_t)((wt_hi - wt_lo) >> 12));
+    int nr = atomic_load_explicit(&wt_nregs, memory_order_relaxed);
+    for (int i = 0; i < nr; i++) {
+        WtRegion *r = &wt_regs[i];
+        if (!r->state) continue;
+        if (mprotect((void *)(uintptr_t)r->lo, r->hi - r->lo, PROT_READ | PROT_WRITE)) return false;
+        memset(r->state, 0, (size_t)((r->hi - r->lo) >> 12));
+    }
     wt_reopened++;
     return true;
 }
 
 static bool wt_fault(uint64_t a) {
-    if (!wt_state || a < wt_lo || a >= wt_hi) return false;
-    uint64_t p = (a - wt_lo) >> 12, np = (wt_hi - wt_lo) >> 12;
+    WtRegion *r = wt_find_region(a);
+    if (!r) return false;
+    uint64_t p = (a - r->lo) >> 12, np = (r->hi - r->lo) >> 12;
     bool ours = false;
     wt_lock();
-    if (wt_state[p] == 1) wt_odd_repeats = 0;
+    if (r->state[p] == 1) wt_odd_repeats = 0;
     else if (wt_odd_addr == a && ++wt_odd_repeats > 8) { wt_unlock(); return false; }  // (a real fault)
     else if (wt_odd_addr != a) wt_odd_addr = a, wt_odd_repeats = 0;
-    if (wt_state[p] != 1) wt_odd++;
-    // (2: another thread's fault on it got there first - writable already. The next page too: a store across the
-    // boundary may report its first byte, in the page before the protected one)
-    // (the next page only while still read-only: a real fault on this one must not retry forever)
+    if (r->state[p] != 1) wt_odd++;
     for (uint64_t k = p; k < p + 2 && k < np; k++) {
-        if (k != p && wt_state[k] != 1) continue;
-        if (k == p && wt_state[k] == 0) {  // (untracked: writable unless mprotect can't make it so - a real fault)
-            if (mprotect((void *)(uintptr_t)(wt_lo + (k << 12)), 4096, PROT_READ | PROT_WRITE)) {
-                if (errno == ENOMEM && wt_reopen_all()) ours = true;  // (out of mappings, above)
+        if (k != p && r->state[k] != 1) continue;
+        if (k == p && r->state[k] == 0) {  // (untracked: writable unless mprotect can't make it so - a real fault)
+            if (mprotect((void *)(uintptr_t)(r->lo + (k << 12)), 4096, PROT_READ | PROT_WRITE)) {
+                if (errno == ENOMEM && wt_reopen_all()) ours = true;
                 break;
             }
             ours = true;
             continue;
         }
-        wt_state[k] = 2;
-        if (mprotect((void *)(uintptr_t)(wt_lo + (k << 12)), 4096, PROT_READ | PROT_WRITE)) {
-            ours = wt_reopen_all();  // (out of mappings, above; else it stays a fault)
+        r->state[k] = 2;
+        if (mprotect((void *)(uintptr_t)(r->lo + (k << 12)), 4096, PROT_READ | PROT_WRITE)) {
+            ours = wt_reopen_all();
             break;
         }
+        wt_stat_fault_pages++;
         ours = true;
     }
+    if (ours) wt_stat_faults++;
     wt_unlock();
     return ours;
 }
 
-// (the crash report) the tracking state of a guest page: -1 not tracked by this, else 0-2 (wt_state), and the odd faults
+// (the crash report) the tracking state of a guest page: -1 not tracked by this, else 0-2, and the odd faults
 static int plat_write_tracking_state(uint64_t a, uint64_t *odd) {
     *odd = wt_odd;
-    if (!wt_state || a < wt_lo || a >= wt_hi) return -1;
-    return wt_state[(a - wt_lo) >> 12];
+    WtRegion *r = wt_find_region(a);
+    if (!r) return -1;
+    return r->state[(a - r->lo) >> 12];
 }
 
 void plat_write_prepare(uint64_t addr, uint64_t size) {
-    if (!wt_state || !size || addr + size <= wt_lo || addr >= wt_hi) return;
-    uint64_t a = addr < wt_lo ? wt_lo : addr, e = addr + size > wt_hi ? wt_hi : addr + size;
-    uint64_t p0 = (a - wt_lo) >> 12, p1 = (e - wt_lo + 0xFFF) >> 12;
+    int nr = atomic_load_explicit(&wt_nregs, memory_order_acquire);
+    if (!nr || !size) return;
     wt_lock();
-    for (uint64_t p = p0; p < p1;) {
-        if (wt_state[p] != 1) { p++; continue; }
-        uint64_t q = p;
-        while (q < p1 && wt_state[q] == 1) wt_state[q++] = 2;
-        mprotect((void *)(uintptr_t)(wt_lo + (p << 12)), (q - p) << 12, PROT_READ | PROT_WRITE);
-        p = q;
+    for (int i = 0; i < nr; i++) {
+        WtRegion *r = &wt_regs[i];
+        if (!r->state || addr >= r->hi || addr + size <= r->lo) continue;
+        uint64_t a = addr < r->lo ? r->lo : addr, e = addr + size > r->hi ? r->hi : addr + size;
+        uint64_t p0 = (a - r->lo) >> 12, p1 = (e - r->lo + 0xFFF) >> 12;
+        for (uint64_t p = p0; p < p1;) {
+            if (r->state[p] != 1) { p++; continue; }
+            uint64_t q = p;
+            while (q < p1 && r->state[q] == 1) r->state[q++] = 2;
+            mprotect((void *)(uintptr_t)(r->lo + (p << 12)), (q - p) << 12, PROT_READ | PROT_WRITE);
+            p = q;
+        }
     }
     wt_unlock();
 }
 
 int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, uint64_t *page) {
-    if (!wt_state || addr < wt_lo || addr + size > wt_hi) return -1;
+    WtRegion *r = wt_find_range(addr, size);
+    if (!r) return -1;
+    uint64_t npages = (r->hi - r->lo) >> 12;
+    uint64_t end = (addr + size + 0xFFFull) & ~0xFFFull;
+    if (end > r->hi) end = r->hi;
     *page = 4096;
     {   // (the process's mappings, every 5 minutes - how near the limit the tracked pages bring it; and wt_reopen_all)
         static int logged;
@@ -364,23 +410,21 @@ int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, u
             fprintf(stderr, "[android] page write tracking: out of memory mappings, the window reopened whole (%d)\n", logged);
         }
         if (now >= next) {
-            // (and whose: the tracked window's own, the GPU driver's device files, the rest - on a Mali the count stayed
-            // at 62000 after the window was reopened whole, #249: not all of them the tracking's)
             static long every = -1;  // (LARECOMP_LOG_MAPS_S=<s>: another interval, a test)
             if (every < 0) every = getenv("LARECOMP_LOG_MAPS_S") && atol(getenv("LARECOMP_LOG_MAPS_S")) > 0 ? atol(getenv("LARECOMP_LOG_MAPS_S")) : 300;
             next = now + (uint64_t)every * 1000000000ull;
             FILE *f = fopen("/proc/self/maps", "r");
             int n = 0, in_window = 0, gpu = 0;
             char line[512];
-            struct { char name[40]; int n; } top[24];  // (the others by name: [anon:scudo...], a library, a device)
+            struct { char name[40]; int n; } top[24];
             int ntop = 0;
             while (f && fgets(line, sizeof line, f)) {
                 n++;
                 unsigned long long lo = strtoull(line, NULL, 16);
-                if (lo >= wt_lo && lo < wt_hi) { in_window++; continue; }
+                if (wt_find_region((uint64_t)lo)) { in_window++; continue; }
                 if (strstr(line, "/dev/mali") || strstr(line, "/dev/kgsl") || strstr(line, "dmabuf") || strstr(line, "/dev/dri"))
                     gpu++;
-                char *nm = line;  // (the 6th field: after five spaces-separated ones)
+                char *nm = line;
                 for (int k = 0; k < 5 && nm; k++) { nm = strchr(nm, ' '); while (nm && *nm == ' ') nm++; }
                 char key[40];
                 snprintf(key, sizeof key, "%s", nm && *nm && *nm != '\n' ? nm : "(no name)");
@@ -393,27 +437,28 @@ int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, u
             }
             if (f) fclose(f);
             char most[160] = "";
-            for (int r = 0, len = 0; r < 3; r++) {  // (the three most)
+            for (int r_i = 0, len = 0; r_i < 3; r_i++) {
                 int best = -1;
                 for (int t = 0; t < ntop; t++) if (top[t].n > 0 && (best < 0 || top[t].n > top[best].n)) best = t;
                 if (best < 0) break;
-                len += snprintf(most + len, sizeof most - len, "%s%s %d", r ? ", " : "", top[best].name, top[best].n);
+                len += snprintf(most + len, sizeof most - len, "%s%s %d", r_i ? ", " : "", top[best].name, top[best].n);
                 top[best].n = -top[best].n;
             }
             fprintf(stderr, "[android] memory mappings: %d (the game's memory %d, the GPU driver's %d, other %d; most: %s)\n", n,
                     in_window, gpu, n - in_window - gpu, most);
-            {   // whose the mallocs are (#249: [anon:scudo:secondary] grew ~2000 every 5 minutes on a Mali)
+            {
                 extern int g_cmd_shadow_pages, g_cmd_host_chunks, vk_live_counts(char *out, int cap);
                 struct mallinfo mi = mallinfo();
                 char vk[256] = "";
                 vk_live_counts(vk, sizeof vk);
-                fprintf(stderr, "[android] malloc %zu MB in use (%zu MB mapped by large blocks); command shadow pages %d, host "
-                        "command chunks %d; %s\n", (size_t)mi.uordblks >> 20, (size_t)mi.hblkhd >> 20, g_cmd_shadow_pages,
+                fprintf(stderr, "[android] malloc %u MB in use (%u MB mapped by large blocks); command shadow pages %d, host "
+                        "command chunks %d; %s\n", (unsigned)mi.uordblks >> 20, (unsigned)mi.hblkhd >> 20, g_cmd_shadow_pages,
                         g_cmd_host_chunks, vk);
             }
         }
     }
-    uint64_t p0 = (addr - wt_lo) >> 12, p1 = (addr + size - wt_lo + 0xFFF) >> 12;
+    uint64_t p0 = (addr - r->lo) >> 12, p1 = (end - r->lo) >> 12;
+    if (p1 > npages) p1 = npages;
     int n = 0;
     wt_lock();
     {   // LARECOMP_WT_REOPEN_TEST=<s> (test): the out-of-mappings path (wt_reopen_all) taken every that many seconds
@@ -428,27 +473,45 @@ int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, u
         }
     }
     for (uint64_t p = p0; p < p1;) {
-        if (wt_state[p] == 1) { p++; continue; }
+        if (r->state[p] == 1) { p++; continue; }
         uint64_t q = p;
-        for (; q < p1 && wt_state[q] != 1; q++) {
-            if (n < max) pages[n] = wt_lo + (q << 12);
+        for (; q < p1 && r->state[q] != 1; q++) {
+            if (n < max) pages[n] = r->lo + (q << 12);
             n++;
         }
-        if (!wt_broken) {
-            // (state first, then the protection: a write in between lands before the caller copies the page)
-            for (uint64_t k = p; k < q; k++) wt_state[k] = 1;
-            if (mprotect((void *)(uintptr_t)(wt_lo + (p << 12)), (q - p) << 12, PROT_READ)) {
-                if (errno == ENOMEM && wt_reopen_all()) { wt_unlock(); return -1; }  // (out of mappings: start over - all
-                                                                                    // counts as written, wt_reopen_all)
-                for (uint64_t k = p; k < q; k++) wt_state[k] = 0;
-                mprotect((void *)(uintptr_t)(wt_lo + (p << 12)), (q - p) << 12, PROT_READ | PROT_WRITE);
-                wt_broken = true;
+        if (!r->broken) {
+            for (uint64_t k = p; k < q; k++) r->state[k] = 1;
+            if (mprotect((void *)(uintptr_t)(r->lo + (p << 12)), (q - p) << 12, PROT_READ)) {
+                if (errno == ENOMEM && wt_reopen_all()) { wt_unlock(); return -1; }
+                for (uint64_t k = p; k < q; k++) r->state[k] = 0;
+                mprotect((void *)(uintptr_t)(r->lo + (p << 12)), (q - p) << 12, PROT_READ | PROT_WRITE);
+                r->broken = true;
                 fprintf(stderr, "[android] page write tracking: mprotect failed (%d), no new pages tracked\n", errno);
+            } else {
+                wt_stat_protects++;
+                wt_stat_prot_pages += q - p;
             }
         }
         p = q;
     }
+    if (wt_log_on < 0) wt_log_on = getenv("LARECOMP_LOG_WT") != NULL;
+    uint64_t log_f = 0, log_fp = 0, log_p = 0, log_pp = 0;
+    if (wt_log_on) {
+        static uint64_t next_wt_log;
+        uint64_t now = plat_now_ns();
+        if (!next_wt_log) next_wt_log = now + 10000000000ull;
+        else if (now >= next_wt_log) {
+            next_wt_log = now + 10000000000ull;
+            log_f = wt_stat_faults; log_fp = wt_stat_fault_pages;
+            log_p = wt_stat_protects; log_pp = wt_stat_prot_pages;
+            wt_stat_faults = wt_stat_fault_pages = wt_stat_protects = wt_stat_prot_pages = 0;
+        }
+    }
     wt_unlock();
+    if (log_f || log_p)
+        fprintf(stderr, "[android] wt last 10s: %llu faults (%llu pages), %llu mprotect-ro (%llu pages)\n",
+                (unsigned long long)log_f, (unsigned long long)log_fp, (unsigned long long)log_p,
+                (unsigned long long)log_pp);
     return n > max ? max : n;
 }
 
@@ -754,6 +817,8 @@ JNIEXPORT void JNICALL Java_com_totkrecompandroid_TOTKRecompAndroidActivity_nati
     g_ds.thermal = thermal;
     g_ds.headroom = headroom;
     pthread_mutex_unlock(&g_ds_lock);
+    extern void framepace_thermal_sample(int thermal, float headroom);  // (hle/framepace.c: 30 fps while hot)
+    framepace_thermal_sample(thermal, headroom);
 }
 
 static uint64_t read_u64(const char *path) {
@@ -867,13 +932,9 @@ static bool g_pinned;
 // threads' relative speeds stay as they were (LARECOMP_PIN's fast main thread crashed the game's job system).
 // sched_setattr with SCHED_FLAG_UTIL_CLAMP_MIN keeps the policy and priority; whether Android allows it (seccomp,
 // SELinux, the cgroup's uclamp.max) goes to the log once.
-static void uclamp_min_thread(void) {
-    static int want = -1;
-    if (want < 0) {
-        const char *e = getenv("LARECOMP_UCLAMP_MIN");
-        want = e && atoi(e) > 0 ? (atoi(e) > 1024 ? 1024 : atoi(e)) : 0;
-    }
-    if (!want) return;
+static void apply_uclamp(int want, const char *role, atomic_int *logged) {
+    if (want <= 0) return;
+    if (want > 1024) want = 1024;
     struct {
         uint32_t size, policy;
         uint64_t flags;
@@ -884,9 +945,87 @@ static void uclamp_min_thread(void) {
     } attr = {.size = 56, .flags = 0x08 | 0x10 | 0x20, .util_min = (uint32_t)want};  // (KEEP_POLICY | KEEP_PARAMS |
                                                                                     //  UTIL_CLAMP_MIN; struct ver. 1)
     long r = syscall(__NR_sched_setattr, 0, &attr, 0);
+    if (!atomic_exchange(logged, 1))
+        LOG("[android] uclamp.min %d for %s: %s\n", want, role, r ? strerror(errno) : "ok");
+}
+
+static void uclamp_min_thread(void) {
+    static int want = -1;
+    if (want < 0) {
+        const char *e = getenv("LARECOMP_UCLAMP_MIN");
+        want = e && atoi(e) > 0 ? (atoi(e) > 1024 ? 1024 : atoi(e)) : 0;
+    }
     static atomic_int logged;
-    if (!atomic_exchange(&logged, 1))
-        LOG("[android] uclamp.min %d for the game's threads: %s\n", want, r ? strerror(errno) : "ok");
+    apply_uclamp(want, "threads", &logged);
+}
+
+// CPU cluster topology from cpufreq (Dimensity 9400: 4x A720 @ 2.40G, 3x X4 @ 3.30G, 1x X925 @ 3.62G).
+static struct {
+    int n;
+    long max_khz[64];
+    long best, low;
+    cpu_set_t all, big, x4, prime, eff;
+    int n_all, n_big, n_x4, n_prime, n_eff;
+    bool hetero;
+} g_topo;
+static pthread_once_t g_topo_once = PTHREAD_ONCE_INIT;
+
+static void topo_init(void) {
+    CPU_ZERO(&g_topo.all);
+    CPU_ZERO(&g_topo.big);
+    CPU_ZERO(&g_topo.x4);
+    CPU_ZERO(&g_topo.prime);
+    CPU_ZERO(&g_topo.eff);
+    for (int c = 0; c < CPU_SETSIZE && c < 64; c++) {
+        char path[96];
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
+        FILE *f = fopen(path, "re");
+        if (!f) continue;
+        long v = 0;
+        if (fscanf(f, "%ld", &v) != 1 || v <= 0) v = 0;
+        fclose(f);
+        g_topo.max_khz[c] = v;
+        if (v > 0) {
+            if (v > g_topo.best) g_topo.best = v;
+            if (!g_topo.low || v < g_topo.low) g_topo.low = v;
+            CPU_SET(c, &g_topo.all);
+            g_topo.n_all++;
+        }
+        g_topo.n = c + 1;
+    }
+    if (!g_topo.best) return;
+    long big_cut = g_topo.best * 85 / 100;
+    for (int c = 0; c < g_topo.n; c++) {
+        long v = g_topo.max_khz[c];
+        if (v <= 0) continue;
+        if (v == g_topo.best) { CPU_SET(c, &g_topo.prime); g_topo.n_prime++; }
+        if (v >= big_cut) {
+            CPU_SET(c, &g_topo.big);
+            g_topo.n_big++;
+            if (v < g_topo.best) { CPU_SET(c, &g_topo.x4); g_topo.n_x4++; }
+        } else {
+            CPU_SET(c, &g_topo.eff);
+            g_topo.n_eff++;
+        }
+    }
+    if (!g_topo.n_x4) { g_topo.x4 = g_topo.big; g_topo.n_x4 = g_topo.n_big; }
+    g_topo.hetero = g_topo.n_big > 0 && g_topo.n_eff > 0;
+    LOG("[android] cpu topo: %d cores (%ld..%ld MHz), big=%d x4=%d prime=%d eff=%d\n", g_topo.n_all, g_topo.low / 1000,
+        g_topo.best / 1000, g_topo.n_big, g_topo.n_x4, g_topo.n_prime, g_topo.n_eff);
+}
+
+// LARECOMP_RENDER_AFFINITY=<0|off|big|1|prime|2|x4|3>
+static int render_affinity_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("LARECOMP_RENDER_AFFINITY");
+        if (!e || !*e || !strcmp(e, "0") || !strcmp(e, "off")) mode = 0;
+        else if (!strcmp(e, "big") || !strcmp(e, "1")) mode = 1;
+        else if (!strcmp(e, "prime") || !strcmp(e, "2")) mode = 2;
+        else if (!strcmp(e, "x4") || !strcmp(e, "3")) mode = 3;
+        else mode = 0;
+    }
+    return mode;
 }
 
 // The render thread (vulkan/async.c, ours: no part of the game's job system that LARECOMP_PIN broke) on the fastest
@@ -894,37 +1033,74 @@ static void uclamp_min_thread(void) {
 // 90 ms a frame translating the world, while the game's thread had a big one (2026-11-08). Default: on low RAM
 // (vulkan/exec.c vk_low_ram - the weak phones); LARECOMP_RENDER_BIG=1 / 0.
 void plat_render_thread_pin(void) {
+    pthread_once(&g_topo_once, topo_init);
+    int rmode = render_affinity_mode();
+    if (rmode && g_topo.hetero) {
+        // In 'prime' mode, start on big (4..7) so tex hash/tex check threads spawned here inherit all 4 X-cores;
+        // plat_render_follow_clock() narrows render_main alone to prime (core 7) after startup.
+        const cpu_set_t *s = rmode == 3 ? &g_topo.x4 : &g_topo.big;
+        int r = sched_setaffinity(0, sizeof *s, s);
+        const char *ne = getenv("LARECOMP_RENDER_NICE");
+        int nice_v = ne && *ne ? atoi(ne) : -10;
+        setpriority(PRIO_PROCESS, (id_t)gettid(), nice_v);
+        const char *ue = getenv("LARECOMP_RENDER_UCLAMP");
+        static atomic_int ulog;
+        if (ue && atoi(ue) > 0) apply_uclamp(atoi(ue), "render thread", &ulog);
+        LOG("[android] render thread affinity mode=%d (%d cores, nice %d): %s\n", rmode, CPU_COUNT(s), nice_v,
+            r ? strerror(errno) : "ok");
+        return;
+    }
     const char *e = getenv("LARECOMP_RENDER_BIG");
     extern bool vk_low_ram(void);
     if (e ? !atoi(e) : !vk_low_ram()) return;
-    long best = 0, mhz[64] = {0};
-    int n = 0;
-    for (int c = 0; c < 64; c++) {
-        char path[96];
-        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
-        FILE *f = fopen(path, "re");
-        if (!f) continue;
-        if (fscanf(f, "%ld", &mhz[c]) != 1) mhz[c] = 0;
-        fclose(f);
-        if (mhz[c] > best) best = mhz[c];
-        n = c + 1;
-    }
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    int k = 0;
-    for (int c = 0; c < n; c++)
-        if (mhz[c] == best) {
-            CPU_SET(c, &set);
-            k++;
-        }
-    if (!best || k == 0 || k == n) return;
-    int r = sched_setaffinity(0, sizeof set, &set);
-    LOG("[android] render thread on the %d fastest cores (%ld MHz): %s\n", k, best / 1000, r ? strerror(errno) : "ok");
+    if (!g_topo.best || g_topo.n_prime == 0 || g_topo.n_prime == g_topo.n_all) return;
+    int r = sched_setaffinity(0, sizeof g_topo.prime, &g_topo.prime);
+    LOG("[android] render thread on the %d fastest cores (%ld MHz): %s\n", g_topo.n_prime, g_topo.best / 1000,
+        r ? strerror(errno) : "ok");
 }
 
 void plat_thread_unpin(void) {
     if (g_pinned) sched_setaffinity(0, sizeof g_all_cores, &g_all_cores);
     uclamp_min_thread();
+}
+
+// Guest thread affinity / uclamp (called from kernel.c thread_main after plat_thread_unpin).
+// LARECOMP_GUEST_AFFINITY=<0|off|big|1|x4|2|prio|3>, LARECOMP_GUEST_PRIO_CUT=<48>, LARECOMP_GUEST_UCLAMP=<1..1024>.
+static int g_guest_mode, g_guest_prio_cut, g_guest_x4, g_guest_uclamp;
+static pthread_once_t g_guest_cfg_once = PTHREAD_ONCE_INIT;
+static void guest_cfg_init(void) {
+    const char *e = getenv("LARECOMP_GUEST_AFFINITY");
+    if (!e || !*e || !strcmp(e, "0") || !strcmp(e, "off")) g_guest_mode = 0;
+    else if (!strcmp(e, "big") || !strcmp(e, "1")) g_guest_mode = 1;
+    else if (!strcmp(e, "x4") || !strcmp(e, "2")) g_guest_mode = 2;
+    else if (!strcmp(e, "prio") || !strcmp(e, "3")) g_guest_mode = 3;
+    else g_guest_mode = 0;
+    const char *pc = getenv("LARECOMP_GUEST_PRIO_CUT");
+    g_guest_prio_cut = pc && *pc ? atoi(pc) : 48;
+    g_guest_x4 = getenv("LARECOMP_GUEST_X4") && atoi(getenv("LARECOMP_GUEST_X4")) != 0;
+    const char *ue = getenv("LARECOMP_GUEST_UCLAMP");
+    g_guest_uclamp = ue && atoi(ue) > 0 ? atoi(ue) : 0;
+}
+void plat_guest_thread_init(int prio, int core) {
+    (void)core;
+    pthread_once(&g_guest_cfg_once, guest_cfg_init);
+    if (!g_guest_mode && !g_guest_uclamp) return;
+    pthread_once(&g_topo_once, topo_init);
+    bool is_high = g_guest_mode != 3 || prio <= g_guest_prio_cut;
+    if (g_guest_mode && g_topo.hetero) {
+        const cpu_set_t *s = (g_guest_mode == 1) ? &g_topo.big :
+                             (g_guest_mode == 2) ? &g_topo.x4 :
+                             is_high             ? (g_guest_x4 ? &g_topo.x4 : &g_topo.big) :
+                                                   &g_topo.eff;
+        sched_setaffinity(0, sizeof *s, s);
+        static atomic_int glog;
+        if (!atomic_exchange(&glog, 1))
+            LOG("[android] guest thread affinity mode=%d (cut %d, x4=%d)\n", g_guest_mode, g_guest_prio_cut, g_guest_x4);
+    }
+    if (g_guest_uclamp > 0 && is_high) {
+        static atomic_int ulog;
+        apply_uclamp(g_guest_uclamp, "guest threads", &ulog);
+    }
 }
 
 // The render thread on the cores whose clock is allowed higher right now (called on its presents; looks once a
@@ -934,18 +1110,27 @@ void plat_thread_unpin(void) {
 // held below the others; otherwise the thread may run anywhere, as before. LARECOMP_FOLLOW_CLOCK=0: off;
 // LARECOMP_AB=<frames>:followclk alternates it (side 0: anywhere).
 void plat_render_follow_clock(void) {
-    static int on = -1;
-    if (on < 0) on = !getenv("LARECOMP_FOLLOW_CLOCK") || atoi(getenv("LARECOMP_FOLLOW_CLOCK"));
+    static int on = -1, pct = -1;
+    if (on < 0) {
+        on = !getenv("LARECOMP_FOLLOW_CLOCK") || atoi(getenv("LARECOMP_FOLLOW_CLOCK"));
+        const char *pe = getenv("LARECOMP_FOLLOW_CLOCK_PCT");
+        pct = pe && atoi(pe) > 0 && atoi(pe) <= 100 ? atoi(pe) : 100;
+    }
     if (!on) return;
-    static uint64_t next;
+    pthread_once(&g_topo_once, topo_init);
+    int rmode = render_affinity_mode();
+    static uint64_t next, presents;
+    presents++;
     static int applied = -1;  // (0: anywhere, 1: the faster cores)
-    static cpu_set_t fast, any;
+    static cpu_set_t fast, any, last_set;
+    static bool have_last;
     extern int vk_ab(const char *what);
     int ab = vk_ab("followclk");
     uint64_t now = plat_now_ns();
     if (now >= next) {
         next = now + 1000000000ull;
         long mx[64] = {0}, best = 0, low = 0;
+        long big_best = 0, x4_max = 0, prime_max = 0, eff_max = 0;
         int n = 0;
         for (int c = 0; c < 64; c++) {
             char path[96];
@@ -954,33 +1139,77 @@ void plat_render_follow_clock(void) {
             if (!f) continue;
             if (fscanf(f, "%ld", &mx[c]) != 1) mx[c] = 0;
             fclose(f);
+            n = c + 1;
+        }
+        // ColorOS denies scaling_max_freq (EACCES) to apps; fall back to cpuinfo_max_freq in g_topo so
+        // cluster selection does not reset to all 8 cores with "0..0 MHz".
+        if (!n && g_topo.n > 0) {
+            for (int c = 0; c < g_topo.n; c++) mx[c] = g_topo.max_khz[c];
+            n = g_topo.n;
+        }
+        for (int c = 0; c < n; c++) {
             if (mx[c] > best) best = mx[c];
             if (!low || (mx[c] && mx[c] < low)) low = mx[c];
-            n = c + 1;
+            if (g_topo.hetero) {
+                if (CPU_ISSET(c, &g_topo.big) && mx[c] > big_best) big_best = mx[c];
+                if (CPU_ISSET(c, &g_topo.x4) && mx[c] > x4_max) x4_max = mx[c];
+                if (CPU_ISSET(c, &g_topo.prime) && mx[c] > prime_max) prime_max = mx[c];
+                if (CPU_ISSET(c, &g_topo.eff) && mx[c] > eff_max) eff_max = mx[c];
+            }
         }
         CPU_ZERO(&fast);
         CPU_ZERO(&any);
-        int k = 0;
-        for (int c = 0; c < n; c++) {
-            if (mx[c]) CPU_SET(c, &any);
-            if (mx[c] && mx[c] >= best) { CPU_SET(c, &fast); k++; }
-        }
-        // (the faster ones only when some cores are held at least 10% below them and they are more than two - not the
-        // prime pair alone when cool)
-        bool split = best && low && low < best * 9 / 10 && k > 2;
-        if (!split) fast = any;
-        static long last_best, last_low;
-        if (best != last_best || low != last_low) {
-            static int nlog;
-            if (nlog++ < 40) LOG("[android] cpu clock caps: %ld..%ld MHz; render thread on %d cores\n", low / 1000, best / 1000, split ? k : CPU_COUNT(&any));
-            last_best = best, last_low = low;
+        if (rmode && g_topo.hetero) {
+            any = g_topo.all;
+            extern int framepace_thermal_level(void);
+            int tl = framepace_thermal_level();
+            if (rmode == 2 && presents >= 120) {
+                if (tl == 0 && prime_max >= x4_max * 9 / 10 && prime_max >= eff_max * 11 / 10) fast = g_topo.prime;
+                else if (x4_max >= eff_max * 9 / 10) fast = g_topo.x4;
+                else fast = g_topo.all;
+            } else if (rmode == 3) {
+                fast = x4_max >= eff_max * 9 / 10 ? g_topo.x4 : g_topo.all;
+            } else {
+                int k = 0;
+                for (int c = 0; c < n; c++)
+                    if (CPU_ISSET(c, &g_topo.big) && mx[c] >= big_best * 85 / 100) { CPU_SET(c, &fast); k++; }
+                if (!k || big_best < eff_max * 85 / 100) fast = g_topo.all;
+            }
+            static long last_best, last_low;
+            static int last_tl = -1;
+            if (best != last_best || low != last_low || tl != last_tl) {
+                static int nlog;
+                if (nlog++ < 40)
+                    LOG("[android] cpu clock caps: %ld..%ld MHz (tl %d); render thread on %d cores\n", low / 1000,
+                        best / 1000, tl, CPU_COUNT(&fast));
+                last_best = best, last_low = low, last_tl = tl;
+            }
+        } else {
+            int k = 0;
+            for (int c = 0; c < n; c++) {
+                if (mx[c]) CPU_SET(c, &any);
+                if (mx[c] && mx[c] >= best * pct / 100) { CPU_SET(c, &fast); k++; }
+            }
+            // (the faster ones only when some cores are held at least 10% below them and they are more than two - not the
+            // prime pair alone when cool)
+            bool split = best && low && low < best * 9 / 10 && k > 2;
+            if (!split) fast = any;
+            static long last_best, last_low;
+            if (best != last_best || low != last_low) {
+                static int nlog;
+                if (nlog++ < 40) LOG("[android] cpu clock caps: %ld..%ld MHz; render thread on %d cores\n", low / 1000, best / 1000, split ? k : CPU_COUNT(&any));
+                last_best = best, last_low = low;
+            }
         }
         applied = -1;  // (re-applied below)
     }
     int want = ab == 0 ? 0 : 1;
-    if (applied != want) {
+    const cpu_set_t *target_set = want ? &fast : &any;
+    if (applied != want || !have_last || !CPU_EQUAL(&last_set, target_set)) {
         applied = want;
-        sched_setaffinity(0, sizeof(cpu_set_t), want ? &fast : &any);
+        last_set = *target_set;
+        have_last = true;
+        sched_setaffinity(0, sizeof(cpu_set_t), target_set);
     }
 }
 
@@ -1086,15 +1315,34 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
 
     // Target duration adjustment: default 20% margin (headroom for the governor to ramp clocks up before missing
     // vsync, target ~13.3 ms for 60 fps; LARECOMP_ADPF_MARGIN=n to change, =0 to disable; LARECOMP_ADPF_TARGET_US=n)
-    static int target_override_us = -1, margin_pct = -1;
+    // LARECOMP_ADPF_THERMAL=1: relax ADPF target at thermal level 1 (warm) / 2 (hot) to avoid X925 max-voltage heat.
+    static int target_override_us = -1, margin_pct = -1, max_extra = -1, split_extra = -1, adpf_therm = -1;
     if (target_override_us < 0) {
         const char *to = getenv("LARECOMP_ADPF_TARGET_US");
         target_override_us = to ? atoi(to) : 0;
         const char *mp = getenv("LARECOMP_ADPF_MARGIN");
         margin_pct = mp ? atoi(mp) : 20;
+        const char *me = getenv("LARECOMP_ADPF_MAX_EXTRA");
+        max_extra = me && *me ? atoi(me) : 16;
+        if (max_extra < 0) max_extra = 0;
+        if (max_extra > 16) max_extra = 16;
+        split_extra = getenv("LARECOMP_ADPF_SPLIT_EXTRA") && atoi(getenv("LARECOMP_ADPF_SPLIT_EXTRA")) != 0;
+        adpf_therm = getenv("LARECOMP_ADPF_THERMAL") && atoi(getenv("LARECOMP_ADPF_THERMAL")) != 0;
+    }
+    int eff_margin = margin_pct;
+    if (adpf_therm) {
+        extern int framepace_thermal_level(void);
+        int tl = framepace_thermal_level();
+        if (tl == 1) {
+            eff_margin = 0;
+            if (target_ns < 20000000ull) target_ns = 20000000ull;
+        } else if (tl >= 2) {
+            eff_margin = 0;
+            if (target_ns < 33333333ull) target_ns = 33333333ull;
+        }
     }
     if (target_override_us > 0) target_ns = (uint64_t)target_override_us * 1000ull;
-    else if (margin_pct > 0 && margin_pct < 100) target_ns = target_ns * (100 - margin_pct) / 100;
+    else if (eff_margin > 0 && eff_margin < 100) target_ns = target_ns * (100 - eff_margin) / 100;
 
     if (slot == 0) {  // Presenting thread (game's main loop)
         s_presenting_tid = (int32_t)gettid();
@@ -1141,7 +1389,8 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             int nt = 0;
             tids[nt++] = s_presenting_tid;
             tids[nt++] = s_render_tid;
-            for (int i = 0; i < s_nextra; i++)
+            int lim = s_nextra < max_extra ? s_nextra : max_extra;
+            for (int i = 0; i < lim; i++)
                 if (s_extra[i] != s_presenting_tid && s_extra[i] != s_render_tid) tids[nt++] = s_extra[i];
             int r = set_threads(session[0], tids, (size_t)nt);
             if (r == 0) s_session_threads = nt;
@@ -1218,6 +1467,20 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             s_session_threads = (session[0] ? 1 : 0) + (session[1] ? 1 : 0);
         }
         if (!session[slot]) return;
+        if (slot == 0 && split_extra && s_extra_dirty && set_threads && s_presenting_tid > 0) {
+            int32_t tids[17];
+            int nt = 0;
+            tids[nt++] = s_presenting_tid;
+            int lim = s_nextra < max_extra ? s_nextra : max_extra;
+            for (int i = 0; i < lim; i++)
+                if (s_extra[i] != s_presenting_tid && s_extra[i] != s_render_tid) tids[nt++] = s_extra[i];
+            int r = set_threads(session[0], tids, (size_t)nt);
+            if (r == 0) s_session_threads = nt + (session[1] ? 1 : 0);
+            else { s_errors++; s_last_error = r; }
+            static int nlog;
+            if (nlog++ < 4) LOG("[android] performance hint split session[0]: %d threads: %s\n", nt, r ? "error" : "ok");
+            s_extra_dirty = false;
+        }
         if (target_ns != target[slot]) {
             int r = retarget(session[slot], (int64_t)target_ns);
             if (r != 0) { s_errors++; s_last_error = r; }
@@ -1240,10 +1503,54 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
     }
 }
 
+static int g_adpf_fast_hot, g_adpf_log_s;
+static pthread_once_t g_adpf_cfg_once = PTHREAD_ONCE_INIT;
+static void adpf_cfg_init(void) {
+    g_adpf_fast_hot = getenv("LARECOMP_ADPF_FAST_HOT") && atoi(getenv("LARECOMP_ADPF_FAST_HOT")) != 0;
+    const char *ls = getenv("LARECOMP_ADPF_LOG_S");
+    g_adpf_log_s = ls && atoi(ls) > 0 ? atoi(ls) : (getenv("LARECOMP_LOG_ADPF") ? 15 : 0);
+}
 static void adpf_work(int slot, uint64_t work_ns, uint64_t target_ns, uint64_t gpu_ns, uint64_t game_ns) {
+    pthread_once(&g_adpf_cfg_once, adpf_cfg_init);
+    if (g_adpf_fast_hot && slot == 0) {
+        static uint64_t frames;
+        frames++;
+        if (frames == 120 || frames == 300 || frames == 850) {
+            extern int kernel_hot_tids(int32_t *out, int max);
+            int32_t tids[8];
+            int n = kernel_hot_tids(tids, 8);
+            if (n > 0) plat_adpf_extra_threads(tids, n);
+        }
+    }
+    bool do_log = false;
+    PlatAdpfStats snap;
     pthread_mutex_lock(&adpf_lock);
     adpf_work_locked(slot, work_ns, target_ns, gpu_ns, game_ns);
+    if (g_adpf_log_s > 0 && slot == 0) {
+        static uint64_t next_log;
+        uint64_t now = plat_now_ns();
+        if (!next_log) next_log = now + (uint64_t)g_adpf_log_s * 1000000000ull;
+        else if (now >= next_log) {
+            next_log = now + (uint64_t)g_adpf_log_s * 1000000000ull;
+            do_log = true;
+            snap.state = loaded;
+            snap.sessions = s_split ? 2 : 1;
+            snap.threads = s_session_threads;
+            snap.errors = s_errors;
+            snap.last_error = s_last_error;
+            snap.target_ms = s_target_ms;
+            snap.work_ms = s_work_ms;
+            snap.game_ms = s_game_ms;
+            snap.render_ms = s_render_ms;
+            snap.game_cpu = s_game_cpu;
+            snap.render_cpu = s_render_cpu;
+        }
+    }
     pthread_mutex_unlock(&adpf_lock);
+    if (do_log)
+        LOG("[adpf] st=%d sess=%d thr=%d target=%.1f work=%.1f game=%.1f render=%.1f cpu=%d/%d err=%d(%d)\n",
+            snap.state, snap.sessions, snap.threads, snap.target_ms, snap.work_ms, snap.game_ms, snap.render_ms,
+            snap.game_cpu, snap.render_cpu, snap.errors, snap.last_error);
 }
 
 void plat_frame_work(uint64_t work_ns, uint64_t target_ns) { adpf_work(0, work_ns, target_ns, 0, work_ns); }

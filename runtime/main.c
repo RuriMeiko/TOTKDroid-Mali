@@ -87,11 +87,24 @@ static void rtld_start_legacy(Cpu *c) {
 // Claim the guest address range before anything else can map there. The host allocator places
 // regions at random addresses in the same window; on a collision, re-exec for a fresh layout.
 __attribute__((constructor(101))) static void reserve_guest_space(void) {
-    if (plat_reserve_guest(GUEST_LO, GUEST_HI)) return;
+#ifdef __ANDROID__
+    bool want_bda = getenv("LARECOMP_MALI_BDA_HEAP") && atoi(getenv("LARECOMP_MALI_BDA_HEAP")) != 0;
+    uint64_t hi = want_bda ? GUEST_STATIC_HI : (GUEST_LO + 0x0320000000ull);
+    g_heap_relocated = want_bda;
+#else
+    uint64_t hi = GUEST_HI;
+#endif
+    if (plat_reserve_guest(GUEST_LO, hi)) {
+#ifdef __ANDROID__
+        g_heap_base = HEAP_BASE_DEFAULT;
+        g_heap_max = HEAP_MAX_DEFAULT;
+#endif
+        return;
+    }
     const char *tries = getenv("LARECOMP_REEXEC");
     int n = tries ? atoi(tries) : 0;
     if (n >= 20) {
-        fprintf(stderr, "FATAL: guest address range %llx-%llx is not free\n", GUEST_LO, GUEST_HI);
+        fprintf(stderr, "FATAL: guest address range %llx-%llx is not free\n", GUEST_LO, hi);
         exit(1);
     }
     char buf[16];
@@ -167,8 +180,17 @@ static void teardown(void) {
     int n = 0;
     for (const ResetFn *p = start; p < stop; p++)
         if (*p) { (*p)(); n++; }
+    uint64_t hsz = kernel_heap_size();
     kernel_reset();
     if (!plat_reset_guest(GUEST_LO, GUEST_HI)) FATAL("cannot reset guest memory\n");
+#ifdef __ANDROID__
+    if (g_heap_relocated && g_heap_base && hsz) {
+        plat_write_prepare(g_heap_base, hsz);
+        memset((void *)(uintptr_t)g_heap_base, 0, hsz);
+    }
+#else
+    (void)hsz;
+#endif
     backend_guest_memory_reset();
     g_nmodules = 0;
     g_reboot = RT_REBOOT_NONE;
@@ -201,6 +223,31 @@ static void boot(const char *root) {
     // (the settings first: Native game code is one of them. Booting straight in - no start screen, which loads them
     // before this - chose before they were read: the setting on, the game recompiled anyway)
     { extern void settings_load(void); settings_load(); }
+#ifdef __ANDROID__
+    g_heap_base = HEAP_BASE_DEFAULT;
+    g_heap_max = HEAP_MAX_DEFAULT;
+    if (getenv("LARECOMP_MALI_BDA_HEAP") && atoi(getenv("LARECOMP_MALI_BDA_HEAP")) != 0) {
+        extern bool vk_prealloc_mali_heap(uint64_t *base_out, uint64_t *size_out);
+        static bool fallback_reserved;
+        uint64_t hb = 0, hs = 0;
+        if (vk_prealloc_mali_heap(&hb, &hs) && hb && hs >= 0x86000000ull) {
+            g_heap_base = hb;
+            g_heap_max = hs;
+            g_heap_relocated = true;
+            LOG("[main] Mali BDA heap at %#llx (%llu MB)\n",
+                (unsigned long long)g_heap_base, (unsigned long long)(g_heap_max >> 20));
+        } else {
+            g_heap_relocated = false;
+            if (!fallback_reserved) {
+                if (!plat_reserve_guest(HEAP_BASE_DEFAULT, HEAP_BASE_DEFAULT + HEAP_MAX_DEFAULT))
+                    FATAL("cannot reserve fallback guest heap %#llx\n", (unsigned long long)HEAP_BASE_DEFAULT);
+                fallback_reserved = true;
+            }
+        }
+    } else {
+        g_heap_relocated = false;
+    }
+#endif
     native_begin_boot();  // (Native game code: the game's own code runs, no totkgame.so - runtime/native.c)
     if (!native_on() && !gamelib_load(root, why, sizeof why)) FATAL("%s\n", why);
     loader_load(exefs);
