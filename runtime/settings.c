@@ -7,6 +7,7 @@
 
 #include "hle.h"
 #include "input_bind.h"
+#include "paths.h"
 #ifdef __ANDROID__
 #include <SDL3/SDL.h>
 #include <sys/system_properties.h>
@@ -254,6 +255,15 @@ static bool android_high_ram_mali(void) {
     }
     return total_kb >= 14L * 1024 * 1024;
 }
+
+static bool android_is_mt6991(void) {
+    char prop[PROP_VALUE_MAX] = {0};
+    __system_property_get("ro.soc.model", prop);
+    if (strstr(prop, "MT6991") || strstr(prop, "mt6991") || strstr(prop, "Dimensity 9400")) return true;
+    prop[0] = 0;
+    __system_property_get("ro.board.platform", prop);
+    return strstr(prop, "mt6991") || strstr(prop, "MT6991");
+}
 #endif
 
 void settings_load(void) {
@@ -262,7 +272,7 @@ void settings_load(void) {
 #ifdef __ANDROID__
         if (android_high_ram_mali()) {
             g_settings.fps_mode = 4;   // 40/45 fps (matches user_crisp.ini; 120 Hz / 3 = 40 fps)
-            g_settings.sync_lag = false;
+            g_settings.sync_lag = true;
         }
         const char *dfps = getenv("LARECOMP_DEFAULT_FPS_MODE");
         if (dfps && *dfps) g_settings.fps_mode = atoi(dfps);
@@ -274,14 +284,14 @@ void settings_load(void) {
     if (loaded) return;
     loaded = true;
     FILE *f = fopen(SETTINGS_FILE, "r");
-    if (!f) return;
+    if (f) {
 #ifdef __ANDROID__
-    char line[640];  // (touch_layout: 24 numbers)
+        char line[640];  // (touch_layout: 24 numbers)
 #else
-    char line[256];
+        char line[256];
 #endif
-    bool tip_key = false, aspect_key = false, output_key = false;
-    while (fgets(line, sizeof line, f)) {
+        bool tip_key = false, aspect_key = false, output_key = false;
+        while (fgets(line, sizeof line, f)) {
         char key[64];
 #ifdef __ANDROID__
         char val[512] = "";  // (a key with nothing after "=": mods_off when every mod is on)
@@ -397,13 +407,36 @@ void settings_load(void) {
         else if (!strcmp(key, "mods_off")) snprintf(g_settings.mods_off, sizeof g_settings.mods_off, "%s", val);
         else if (!strcmp(key, "aspect_asked")) g_settings.aspect_asked = atoi(val) != 0, aspect_key = true;
         else bind_settings_load(key, val);  // bind_pad_* / bind_key_*: runtime/hle/bindings.c
+        }
+        fclose(f);
+        if (!tip_key) g_settings.menu_tip_seen = true;  // (a settings file from before the note: not a first launch)
+        if (!aspect_key) g_settings.aspect_asked = true;  // (likewise: the aspect ratio was chosen already)
+        if (g_settings.volume < 0) g_settings.volume = 0;
+        if (g_settings.volume > 2) g_settings.volume = 2;
+        LOG("[settings] loaded %s\n", SETTINGS_FILE);
     }
-    fclose(f);
-    if (!tip_key) g_settings.menu_tip_seen = true;  // (a settings file from before the note: not a first launch)
-    if (!aspect_key) g_settings.aspect_asked = true;  // (likewise: the aspect ratio was chosen already)
-    if (g_settings.volume < 0) g_settings.volume = 0;
-    if (g_settings.volume > 2) g_settings.volume = 2;
-    LOG("[settings] loaded %s\n", SETTINGS_FILE);
+#ifdef __ANDROID__
+    const char *cm = getenv("LARECOMP_CRISP_MIGRATE");
+    if ((!cm || atoi(cm) != 0) && !getenv("LARECOMP_SETTINGS") && android_high_ram_mali() && android_is_mt6991()) {
+        const char *root = rt_data_root();
+        char sentinel[1200];
+        if (root && *root && (size_t)snprintf(sentinel, sizeof sentinel, "%s/.findx8_crisp_v2", root) < sizeof sentinel &&
+            access(sentinel, F_OK) != 0) {
+            g_settings.antialias = AA_OFF;
+            g_settings.fps_mode = 4;
+            g_settings.res_mode = 1;
+            g_settings.upscaler = UPSCALE_SGSR1;
+            g_settings.sync_lag = true;
+            FILE *sf = fopen(sentinel, "w");
+            if (sf) {
+                fputs("1\n", sf);
+                fclose(sf);
+                settings_save();
+                LOG("[settings] migrated Find X8 crisp defaults once (%s)\n", SETTINGS_FILE);
+            }
+        }
+    }
+#endif
 }
 
 void settings_save(void) {

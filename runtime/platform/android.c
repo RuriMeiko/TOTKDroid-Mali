@@ -31,6 +31,7 @@
 #include "../paths.h"
 #include "../platform.h"
 #include "../rt.h"
+#include "../settings.h"
 #include "../../android/common/guest_window.h"
 
 uint64_t g_guest_lo;  // the window's start (rt.h GUEST_LO), set by plat_reserve_guest before main()
@@ -1174,6 +1175,44 @@ static void prune_save_backups_once(void) {
 // cores. Left to the scheduler on a Galaxy Tab A9+ (Snapdragon 695: 2 x A78, 6 x A55) it sat on a little core,
 // 90 ms a frame translating the world, while the game's thread had a big one (2026-11-08). Default: on low RAM
 // (vulkan/exec.c vk_low_ram - the weak phones); LARECOMP_RENDER_BIG=1 / 0.
+static pthread_mutex_t g_render_aff_lock = PTHREAD_MUTEX_INITIALIZER;
+static cpu_set_t g_render_target_set;
+static bool g_have_render_target;
+
+static int render_repin_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_RENDER_REPIN");
+        on = !e || !*e || atoi(e) != 0;
+    }
+    return on;
+}
+
+static void render_target_publish(const cpu_set_t *s) {
+    pthread_mutex_lock(&g_render_aff_lock);
+    g_render_target_set = *s;
+    g_have_render_target = true;
+    pthread_mutex_unlock(&g_render_aff_lock);
+}
+
+static void render_repin_tid(pid_t tid, const char *why) {
+    if (!render_repin_on() || tid < 0) return;
+    cpu_set_t want, cur;
+    bool have;
+    pthread_mutex_lock(&g_render_aff_lock);
+    want = g_render_target_set;
+    have = g_have_render_target;
+    pthread_mutex_unlock(&g_render_aff_lock);
+    if (!have) return;
+    CPU_ZERO(&cur);
+    if (sched_getaffinity(tid, sizeof cur, &cur) != 0 || CPU_EQUAL(&cur, &want)) return;
+    int r = sched_setaffinity(tid, sizeof want, &want);
+    static atomic_int dlog;
+    if (atomic_fetch_add(&dlog, 1) < 12)
+        LOG("[android] render thread affinity drifted (%s: %d->%d cores): %s\n", why,
+            CPU_COUNT(&cur), CPU_COUNT(&want), r ? strerror(errno) : "repinned");
+}
+
 void plat_render_thread_pin(void) {
     pthread_once(&g_prune_saves_once, prune_save_backups_once);
     pthread_once(&g_topo_once, topo_init);
@@ -1183,6 +1222,7 @@ void plat_render_thread_pin(void) {
         // plat_render_follow_clock() narrows render_main alone to prime (core 7) after startup.
         const cpu_set_t *s = rmode == 3 ? &g_topo.x4 : &g_topo.big;
         int r = sched_setaffinity(0, sizeof *s, s);
+        render_target_publish(s);
         const char *ne = getenv("LARECOMP_RENDER_NICE");
         int nice_v = ne && *ne ? atoi(ne) : -10;
         setpriority(PRIO_PROCESS, (id_t)gettid(), nice_v);
@@ -1355,6 +1395,10 @@ void plat_render_follow_clock(void) {
         last_set = *target_set;
         have_last = true;
         sched_setaffinity(0, sizeof(cpu_set_t), target_set);
+        render_target_publish(target_set);
+    } else {
+        // ColorOS ADPF (setThreads / hints) can reset cpus_allowed back to 0..7 and demote render_main onto A720.
+        render_repin_tid(0, "present");
     }
 }
 
@@ -1458,23 +1502,28 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
     }
     if (s_split < 0) s_split = getenv("LARECOMP_ADPF_SPLIT") != NULL;
 
-    // Target duration adjustment: default 20% margin (headroom for the governor to ramp clocks up before missing
-    // vsync, target ~13.3 ms for 60 fps; LARECOMP_ADPF_MARGIN=n to change, =0 to disable; LARECOMP_ADPF_TARGET_US=n)
-    // LARECOMP_ADPF_THERMAL=1: relax ADPF target at thermal level 1 (warm) / 2 (hot) to avoid X925 max-voltage heat.
-    // LARECOMP_ADPF_THERMAL=2: also use live thermal headroom (>= 0.40 -> 20 ms, >= 0.65 -> 25 ms) before status=2.
+    // Target duration adjustment: default 0% margin on heterogeneous SoCs (20% elsewhere); LARECOMP_ADPF_MARGIN=n,
+    // LARECOMP_ADPF_TARGET_US=n. Clamped to actual g_settings.fps_mode (25 ms for 40 fps, 33.3 ms for 30 fps).
+    // LARECOMP_ADPF_THERMAL=2 (default): progressive headroom floor (25 ms -> 27.5 ms @ >=0.36 -> 30 ms @ >=0.48 -> 33.3 ms @ tl>=2).
     static int target_override_us = -1, margin_pct = -1, max_extra = -1, split_extra = -1, adpf_therm = -1;
     if (target_override_us < 0) {
+        pthread_once(&g_topo_once, topo_init);
         const char *to = getenv("LARECOMP_ADPF_TARGET_US");
         target_override_us = to ? atoi(to) : 0;
         const char *mp = getenv("LARECOMP_ADPF_MARGIN");
-        margin_pct = mp ? atoi(mp) : 20;
+        margin_pct = mp && *mp ? atoi(mp) : (g_topo.hetero ? 0 : 20);
         const char *me = getenv("LARECOMP_ADPF_MAX_EXTRA");
         max_extra = me && *me ? atoi(me) : 16;
         if (max_extra < 0) max_extra = 0;
         if (max_extra > 16) max_extra = 16;
         split_extra = getenv("LARECOMP_ADPF_SPLIT_EXTRA") && atoi(getenv("LARECOMP_ADPF_SPLIT_EXTRA")) != 0;
         const char *at = getenv("LARECOMP_ADPF_THERMAL");
-        adpf_therm = at && *at ? atoi(at) : 0;
+        adpf_therm = at && *at ? atoi(at) : 2;
+    }
+    if (!target_override_us) {
+        int fm = __atomic_load_n(&g_settings.fps_mode, __ATOMIC_RELAXED);
+        uint64_t mode_ns = fm == 1 ? 33333333ull : fm == 3 ? 50000000ull : fm == 4 ? 25000000ull : 0;
+        if (target_ns < mode_ns) target_ns = mode_ns;
     }
     int eff_margin = margin_pct;
     if (adpf_therm) {
@@ -1484,12 +1533,13 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         if (tl >= 2) {
             eff_margin = 0;
             if (target_ns < 33333333ull) target_ns = 33333333ull;
-        } else if (adpf_therm >= 2 && hm >= 650) {
+        } else if (adpf_therm >= 2 && hm >= 480) {
             eff_margin = 0;
-            if (target_ns < 25000000ull) target_ns = 25000000ull;
-        } else if (tl == 1 || (adpf_therm >= 2 && hm >= 400)) {
+            if (target_ns < 30000000ull) target_ns = 30000000ull;
+        } else if (tl == 1 || (adpf_therm >= 2 && hm >= 360)) {
             eff_margin = 0;
-            if (target_ns < 20000000ull) target_ns = 20000000ull;
+            uint64_t warm_ns = adpf_therm >= 2 ? 27500000ull : 20000000ull;
+            if (target_ns < warm_ns) target_ns = warm_ns;
         }
     }
     if (target_override_us > 0) target_ns = (uint64_t)target_override_us * 1000ull;
@@ -1529,6 +1579,7 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
                     s_session_threads = ntids;
                     target[0] = target_ns;
                     state[0] = 1;
+                    if (s_render_tid > 0) render_repin_tid(s_render_tid, "adpf_create");
                     LOG("[android] performance hint single session (%d thread%s): on\n", ntids, ntids > 1 ? "s" : "");
                 } else {
                     s_errors++;
@@ -1544,7 +1595,7 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             for (int i = 0; i < lim; i++)
                 if (s_extra[i] != s_presenting_tid && s_extra[i] != s_render_tid) tids[nt++] = s_extra[i];
             int r = set_threads(session[0], tids, (size_t)nt);
-            if (r == 0) s_session_threads = nt;
+            if (r == 0) { s_session_threads = nt; render_repin_tid(s_render_tid, "adpf_set_threads"); }
             else { s_errors++; s_last_error = r; }
             static int nlog;
             if (nlog++ < 4) LOG("[android] performance hint session: %d threads (the game's busiest too): %s\n", nt, r ? "error" : "ok");
@@ -1555,7 +1606,7 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             int ok = 0;
             if (set_threads) {
                 int r = set_threads(session[0], tids, 2);
-                if (r == 0) { ok = 1; s_session_threads = 2; }
+                if (r == 0) { ok = 1; s_session_threads = 2; render_repin_tid(s_render_tid, "adpf_add_render"); }
                 else { s_errors++; s_last_error = r; }
             }
             if (!ok) {
@@ -1564,6 +1615,7 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
                 if (session[0]) {
                     s_session_threads = 2;
                     s_recreated++;
+                    render_repin_tid(s_render_tid, "adpf_recreate");
                     LOG("[android] performance hint session recreated with 2 threads: on\n");
                 } else {
                     s_errors++;
