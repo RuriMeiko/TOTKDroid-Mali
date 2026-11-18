@@ -2,7 +2,7 @@
 
 > Mục tiêu: chơi TOTK (native ARM64, NVN→Vulkan) ổn định + mát trên Find X8 ở **1x native docked (không hạ SCALE/đồ hoạ)**, tự sửa/tối ưu cho
 > cộng đồng (repo gốc mamcjr/TOTKDroid). File này tóm tắt tất cả những gì đã làm/đo để làm tiếp.
-> Cập nhật: 2026-11-18 (Wave 1–10 + Wave 11 CPU/platform, commits `7cc3a3b..4391449`).
+> Cập nhật: 2026-11-18 (Wave 1–11 Final, commits `7cc3a3b..d99c2d8` trên `main`).
 
 ## 1. Thiết bị & điểm nghẽn
 
@@ -209,6 +209,9 @@ Gemini **SAI** ở các điểm (đã kiểm chứng trên máy thật):
 | `w9_bda_roaa_wt` | Wave 9 `FLUSH=wt` (`textures.c:1651` fix) | 10.1 / 10.4 / 6.6 | 12.6 | 40.4 | 71.9 | 42.6 / 3824 | **0 crash** (xác nhận hết crash `t=21.4s`) |
 | `w10_bda_roaa_fast` | Wave 10 không env `BDA` (chạy `gcopy`) | 15.5 / 15.6 / 11.8 | 39.8 | 18.9 | 291.9 | 41.0 / — | Pruned 87 save backups; lộ bug `main.c:91` |
 | **`w10_bda_roaa_explicit`** | **Wave 10 `LARECOMP_MALI_BDA_HEAP=1` + defaults** | **26.0 / 25.7 / 19.7** | **39.6** | 25.7 | **131.3** | **42.4 / 4663** | **`hash 3.09MB, snap 0.00MB`, 0 crash, -2.2°C** |
+| `w11_bda_roaa_noenv` | Wave 11 zero-env icon-tap defaults (`ROAA=1,UBO=0`) | 23.0 / 23.6 / 14.4 | 28.1 | 11.5 | 149.9 | 41.8 / 4571 | Auto `BDA+x4+prio`, hết flicker; `hash 13.93MB` |
+| **`w11b_ro0_ubo1`** | **`textures.c` `1024KB/8` + `ROAA=0,UBO_DIRECT=1`** | **26.5 / 24.0 / 17.4** | **39.8** | **9.4** | **77.2** | **40.3 / 4596** | **Late `30.09→39.8 FPS`, `SyncWait 0.63ms@150s`, `status=0`** |
+| **`w11_final_stability_360s`** | **Wave 11 Final (6 phút, zero override envs)** | **26.8 / 27.7 / 16.9** | **35.6** | 32.7 | **37.2** | **44.0 / 5125** | **`Q1 22.95→Q2 30.21→Q3 29.06→Q4 24.91`, `status_max=1`, 0 crash** |
 
 ### 10.6 Các Commit Local Trên `main` (chưa push)
 
@@ -221,28 +224,28 @@ Gemini **SAI** ở các điểm (đã kiểm chứng trên máy thật):
 - `4840c84` `runtime/fs+nvn: safe short/EFAULT guest read loop, cutscene world_hud gate, and ROAA rpcompat hardening`
 - `63bd857` `nvn/vulkan: Mali BDA bound/vcache/coalesced flushes, narrow bufcopy barriers, calm texture hashing, and G925 defaults`
 - `4391449` `platform/hle: MT6991 early BDA gate, save-backup startup pruner, and Dimensity 9400 launcher defaults`
+- `844cb52` `autotest_ssh: add SSH ServerAlive keepalive and remote adb logcat cleanup`
+- `d99c2d8` `nvn/vulkan: fix post-menu scenery flicker, 1024KB/8 calm hash, and G925 RO0+UBO_DIRECT defaults`
 
-## 11. Các Lỗi / Điểm Nghẽn Còn Lại (Wave 11 Scope)
+## 11. Trạng Thái Cuối Wave 11 & Điểm Nghẽn Còn Lại (Wave 12+)
 
-1. **Bug A (Visual — ưu tiên 1, đã tìm ra nguyên nhân gốc ở `#188`):** Chớp/tắt nhẹ các cảnh vật ở xa ngay sau khi mở rồi đóng pause menu (quan sát trực tiếp trên Find X8 ở `w10_bda_roaa_fast` chế độ `gcopy`):
-   - **Nguyên nhân chính — `LARECOMP_VK_INPLACE_NOBREAK=1` (`exec.c:4405-4423`) + `ROAA` (`rpcompat.c:67-80`):** `ROAA` chỉ đồng bộ color blend / `subpassLoad()`, trong khi shader TOTK đọc `sampler2D` (`COMBINED_IMAGE_SAMPLER` layout `GENERAL`) từ target đang ghi trong Tile Buffer SRAM Mali-G925 mà không kết thúc pass hay chèn barrier. Đổi menu / clear RT gây race với L1 texture cache làm chớp cảnh xa; tắt mặc định (`VK_INPLACE_NOBREAK=0`) hoặc chèn `BY_REGION` self-barrier chỉ ngắt pass 1 lần khi chuyển ghi→đọc (giữ `g_inplace_copy == 0`).
-   - **Lỗi thứ 2 — `textures.c:1282-1308` (`calm` đặt trước `texture_unchanged()`):** `calm_min=256 KB` + `dyn_every=8` chạy trước `memcmp` khiến texture dynamic `[256 KB, 1 MB]` dùng chung địa chỉ pool sau đóng menu (`same_run >= 30`) có thể bị trễ 7/8 frame nếu `tex_hash_sample()` (1024×8B) lọt khe. Đảo `texture_unchanged()` (`<= 1 MB`) lên trước `calm` và trả `calm_min` về `1024–2048 KB` / `dyn_every=4`.
-   - *(Đã loại trừ `ReportCounter` `SAMPLES_PASSED`: `exec.c:10817-10824` ghi CPU trực tiếp trên `gcopy`.)*
-2. **Bottleneck B (`w10_bda_roaa_explicit` theo 2 chế độ cảnh, `#188`):**
-   - **Vista (`t=50..98s`, `25.0 avg / 19.7 min fps`):** Bị **CPU + staging upload bound** (`wait_2s 463ms` chỉ chiếm `23%`, `SyncWait 7.0–9.9 ms/f`, `221,424 draws/2s`, `36–55k` pipe binds, `205–234 MB/2s` upload khi `UBO_DIRECT=0`).
-   - **Late (`t=100..150s`, `26.1 avg / 23.5 min fps`):** Bị **GPU / sync bound** (`SyncWait 20.3–26.8 ms/f` = `63–67%` frame) do `~130 passes/frame` đều dính global `rpFullBarrier` (`ALL_COMMANDS`, `exec.c:2621`), `~24` dispatch unchained (`0 chained`), và global `ROAA` flag gắn lên mọi `VkRenderPass` (`rpcompat.c:67-71`).
-3. **Pending Integration C:**
-   - Hoàn thiện kiểm tra `g_vk.props` **sau** `ui_window_init()` trong `exec.c:5961` (`#179`) để khớp với commit `4391449` (`main.c:91,229` MT6991 early BDA gate), giúp bấm icon launcher mặc định chạy thẳng config tối ưu mà không cần env.
-   - Chạy A/B Wave 11 (`VK_INPLACE_NOBREAK=0`, `VK_RASTER_ORDER=0`, `UBO_DIRECT=1` với `mali_gpu_read_note`) + bài ổn định dài **`360 s`** (`COOL_SKIN=38.0`, `RESTORE_SAFE=1`).
+1. **Đã xử lý triệt để trong Wave 11 (`844cb52`, `d99c2d8`):**
+   - **Bug A (Post-menu distant-scenery flicker) ĐÃ SỬA:** Tắt `VK_INPLACE_NOBREAK` mặc định (`exec.c:4412`, giữ `NO_DYNAMIC_RENDERING=1`) và đặt `texture_unchanged()` (`<= 1 MB`) trước `calm` (`1024 KB` / `DYN_EVERY=8`, `textures.c:1270-1295`). Xác nhận 0 chớp, 0 dot, 100% glyphs trong `w11b_ro0_ubo1` & `w11_final_stability_360s`.
+   - **Integration C (Zero-env icon-tap defaults + 360 s stability) ĐÃ HOÀN TẤT:** `main.c` (`MT6991`) + `exec.c:5967` (`g_vk.props` sau `ui_window_init()`) + `device.c:1409` (`VK_RASTER_ORDER=0`) + `exec.c:5152` (`UBO_DIRECT=1`) chạy tự động khi mở app bình thường. Bài `w11_final_stability_360s` (`359.5s`, `9553` frame) đạt **`26.8` mean / `27.7` median FPS**, `upload 37.2 MB/2s` (`-92%`), **`0` crash**, **`status_max=1`**.
+   - **Lưu ý icon-tap `totkrecompandroid.ini` trên máy:** file `/sdcard/Android/data/com.totkrecompandroid.dev/files/totkrecompandroid.ini` (`u0_a435 ext_data_rw`, scoped storage không cho `adb` ghi) đã sẵn `1x`, `sgsr1`, `frame_rate = 45`, `sync_lag = 0`, nhưng đang để `antialias = smaa` (nên tắt `Anti-Aliasing -> Off` 1 lần trong menu F1/Settings để khớp `user_crisp.ini` và đỡ ~2–3 ms GPU/frame).
+2. **Bottleneck còn lại cho Wave 12+ (`Vista t=50..98s`: `16.9–22.9 FPS` vs `Late/Interior 29–39.8 FPS`):**
+   - Trong cảnh vista ngoài trời rộng (`180k–196k draws/2s`, `~7388 passes/2s`), `SyncWait` chiếm `~22–33 ms/f` và `fbbreaks_2s` `264–547/2s`. Tối ưu tiếp cần profile từng pass/shader nặng bằng `LARECOMP_VK_GPU_PROF`.
 
-## 12. Đường Dẫn Quan Trọng & Lệnh Tái Hiện Tiếp Theo
+## 12. Đường Dẫn Quan Trọng & Lệnh Tái Hiện
 
 - **Thiết bị & kết nối:** OPPO Find X8 `CPH2651` (`856D59B6DAEIKZV8`), qua SSH `rurimeiko@100.117.57.37` (`~/.local/opt/scrcpy/adb`).
 - **File an toàn (KHÔNG ghi đè):**
   - Save gốc post-intro: `/home/ruri-meiko/TOTKDroid/android/out/totk_save_postintro_SAFE.zip` (`1,293,646` B, sha256 `4ad8450927e13347236b22d8e4f00026b220a8e204c1802`), bản giải nén `/home/ruri-meiko/TOTKDroid/android/out/user_postintro_save_SAFE/`, trên máy `/sdcard/Download/totk_save_postintro_SAFE.zip`.
   - Input trace & Crisp INI: `/home/ruri-meiko/TOTKDroid/android/out/totk_trace_w2_SAFE.txt` (sha256 `5015cc1e89b45fdad52ffaafba81cac45692d914969c2a4a7e4cbd32d09979b3`), `/home/ruri-meiko/TOTKDroid/android/out/user_crisp.ini` (`/sdcard/Download/totk_w3_crisp.ini`).
-  - Build Wave 10 hiện có: `android/out/libmain-hydrogen-w10.so` (`3,627,056` B, sha256 `d0fc78a1658d163282eafdb337479f77ed5e680ddf2bed86f7cdd5296f7b7c8c`), `android/out/totk-dev-hydrogen-w10.apk` (`24,772,733` B, sha256 `370f733a6aac525a6f0e2b2b70fe85f434c4617e0754e3ae60c02966fc987bf3`).
-- **Lệnh kiểm tra & chạy tiếp (sau khi Wave 11 Vulkan hoàn tất):**
+  - **Build Final Wave 11 (đang chạy live trong `code_cache/hotlib/libmain.so` trên máy):**
+    - `android/out/libmain-hydrogen-final.so` (`3,627,536` B, sha256 `8d8b802853801c8d0e9320a55258fb89064a1048d2462ffa4146a73946711eba`)
+    - `android/out/totk-dev-hydrogen-final.apk` (`24,773,489` B, sha256 `82803c3b915bf1e5c536ba1b551428a4ee68275acf97b4d120642e18504555f3`)
+- **Lệnh build, test & benchmark:**
 ```bash
 # 1. Build APK + stripped libmain.so
 export JAVA_HOME=~/tools/jdk ANDROID_HOME=~/Android/Sdk
@@ -251,13 +254,13 @@ cd /home/ruri-meiko/TOTKDroid/android/totkrecompandroid && bash gradlew assemble
 # 2. Chạy toàn bộ test offline ASan+UBSan+LSan
 cd /home/ruri-meiko/TOTKDroid && bash android/out/offline_tests/run_suite.sh
 
-# 3. Đẩy libmain.so không cần cài lại APK (0.015s)
-ADB_MODE=ssh bash android/autotest_ssh.sh --push-lib android/totkrecompandroid/app/build/intermediates/stripped_native_libs/debug/stripDebugDebugSymbols/out/lib/arm64-v8a/libmain.so
+# 3. Đẩy libmain.so không cần cài lại APK (0.012s)
+ADB_MODE=ssh bash android/autotest_ssh.sh --push-lib android/out/libmain-hydrogen-final.so
 
-# 4. Benchmark 150s + 360s stability (luôn RESTORE_SAFE=1 ở lượt cuối)
-ADB_MODE=ssh RESTORE_SAFE=1 SECS=360 WARM=45 COOL_SKIN=38.0 COOL_CPU=50 SHOT_TS="15 85 200 320" \
+# 4. Benchmark 360s stability (luôn RESTORE_SAFE=1 ở lượt cuối)
+ADB_MODE=ssh RESTORE_SAFE=1 SECS=360 WARM=45 COOL_SKIN=39.0 COOL_CPU=50 SHOT_TS="15 85 200 320" \
   INPUT_SEQ="240:A:6,330:A:6,420:A:6,510:A:6,600:A:6,690:A:6,780:A:6" \
-  bash android/autotest_ssh.sh w11_stability_360s \
+  bash android/autotest_ssh.sh w11_final_stability_360s \
   "LARECOMP_SETTINGS=/sdcard/Download/totk_w3_crisp.ini,LARECOMP_INPUT_REPLAY=/sdcard/Android/data/com.totkrecompandroid.dev/files/totk_trace_w2.txt,LARECOMP_INPUT_START_FRAME=850"
 
 # 5. Khôi phục save gốc nếu dừng giữa chừng
