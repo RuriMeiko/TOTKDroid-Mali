@@ -491,7 +491,11 @@ static void create_device(void) {
     // rendering's three, for one). Test switches, each that group's other way on any driver (below 1.3 also as if its
     // extensions were missing, as on Mali's): LARECOMP_NO_DYNAMIC_RENDERING=1, LARECOMP_NO_SYNC2=1, LARECOMP_NO_EDS=1
     // (extended dynamic state 2 too), LARECOMP_NO_EDS2=1
-    bool no_dr = env_on("LARECOMP_NO_DYNAMIC_RENDERING"), no_s2 = env_on("LARECOMP_NO_SYNC2"), no_eds = env_on("LARECOMP_NO_EDS");
+    const char *dr_e = getenv("LARECOMP_NO_DYNAMIC_RENDERING");
+    bool mali_g925_roaa = g_vk.props.vendorID == 0x13B5 && strstr(g_vk.props.deviceName, "G925") &&
+                          roaa_have.rasterizationOrderColorAttachmentAccess;
+    bool no_dr = dr_e ? (atoi(dr_e) != 0) : mali_g925_roaa;
+    bool no_s2 = env_on("LARECOMP_NO_SYNC2"), no_eds = env_on("LARECOMP_NO_EDS");
     bool no_eds2 = no_eds || env_on("LARECOMP_NO_EDS2");
     bool cg[OPT_N];
     for (int g = 0; g < OPT_N; g++) cg[g] = g_vk.api >= VK_API_VERSION_1_3 || compat_group(ep, ne, g_vk.api, g);
@@ -1298,6 +1302,10 @@ bool vk_frame_begin(const float clear[4]) {
     if (r == VK_ERROR_SURFACE_LOST_KHR) { surface_lost = true; return false; }  // (made again at the next frame)
 #endif
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { LOG("[vk] acquire failed: %d\n", r); return false; }
+    if (cur_frame.image >= g_vk.sc_count || !g_vk.sc_views[cur_frame.image]) {
+        LOG("[vk] acquire bad image %u/%u\n", cur_frame.image, g_vk.sc_count);
+        return false;
+    }
     cur_frame.acquired = acquire_sem[slot];
     slot_seq[slot] = vk_pending_seq();
     VkCommandBuffer cb = vk_cmd();

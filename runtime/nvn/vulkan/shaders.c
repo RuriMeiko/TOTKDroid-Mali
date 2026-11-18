@@ -141,7 +141,8 @@ uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t 
     // Apply no_contraction on all optimized stages so FMA contraction never perturbs texel gather rounding or particles.
     const char *opt_e = getenv("LARECOMP_VK_OPT");
     const char *opt_fc = getenv("LARECOMP_VK_OPT_FRAG_CS");
-    bool frag_cs_def = stage != STAGE_VERTEX && (opt_fc && atoi(opt_fc) != 0);
+    bool mali_g925 = g_vk.props.vendorID == 0x13B5 && strstr(g_vk.props.deviceName, "G925") != NULL;
+    bool frag_cs_def = stage != STAGE_VERTEX && (opt_fc ? atoi(opt_fc) != 0 : mali_g925);
     bool optimized = opt_e ? atoi(opt_e) != 0 : frag_cs_def;
     bool use_nc = stage == STAGE_VERTEX || optimized;
 #ifdef __ANDROID__

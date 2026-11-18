@@ -271,7 +271,8 @@ static void wb_apply(uint64_t done);
 #ifdef __ANDROID__
 static bool gcopy_mode;   // (no heap import: global memory copied by the CPU, gcopy_prepare)
 static bool gmem_mali_bda;         // relocated unified heap via vkMapMemory + BDA (vk_prealloc_mali_heap)
-static bool mali_heap_noncoherent; // 0xb HOST_CACHED requires flush/invalidate + heap write tracking
+static bool mali_heap_noncoherent; // 0xb HOST_CACHED requires flush/invalidate
+static bool mali_bda_bound_flush;  // flush GPU-bound heap ranges instead of heap write tracking
 static bool mali_prealloc_busy;    // true while vk_prealloc_mali_heap() initializes Vulkan via ui_window_init()
 // Page write tracking and the vertex cache's page tables cover two logical spaces:
 //   [0, ALIAS_SIZE)              -> [ALIAS_BASE, ALIAS_BASE + ALIAS_SIZE)
@@ -299,8 +300,41 @@ static void gcopy_retire(uint64_t done);
 static void ga_flush_dirty(void);
 static void ga_invalidate(const void *p, uint64_t len);
 static void mali_heap_pre_submit_flush(void);
+static void mali_gpu_read_note(uint64_t off, uint64_t size);
+static void mali_note_sbufs(int stage);
+static int mali_inv_mode(void);
 static void mali_inv_queue(uint64_t off, uint64_t size, uint64_t seq);
 static void mali_inv_retire(uint64_t done);
+static void vc_note_heap_dirty(uint64_t base_off, uint64_t csz, const uint64_t *pages, int n, uint64_t pg, uint32_t *gen);
+static bool mali_bda_vcache_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("LARECOMP_MALI_BDA_VCACHE"); on = e ? atoi(e) != 0 : 1; }
+    return on != 0;
+}
+static void bufcopy_barrier(VkCommandBuffer cb, bool before) {
+    VkMemoryBarrier2 mb = before
+        ? (VkMemoryBarrier2){.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                             .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+                                             VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                                             VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+                             .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                                              VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                                              VK_ACCESS_2_INDEX_READ_BIT,
+                             .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                             .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT}
+        : (VkMemoryBarrier2){.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                             .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                             .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                             .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                             VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                                             VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+                             .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                                              VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                                              VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                                              VK_ACCESS_2_INDEX_READ_BIT};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    vkCmdPipelineBarrier2(cb, &di);
+}
 #else
 #define VC_HEAP_OFF 0
 static inline uint64_t vc_span_bytes(void) { return HEAP_MAX; }
@@ -1496,8 +1530,23 @@ static uint16_t gcopy_active[GCOPY_TAB];
 static int gcopy_nactive;
 static uint64_t gcopy_active_seq;
 static uint64_t gcopy_gen;  // bumped to drop every shared copy (guest memory written mid-list)
-static void guest_copy_flush(void) { gcopy_gen++; gcopy_nactive = 0; }
+#ifdef __ANDROID__
+#define BCOPY_UBO_PATCHES 32
+static struct { uint64_t addr, size, seq; VkSpan span; } bcopy_upatch[BCOPY_UBO_PATCHES];
+static int bcopy_nupatch;
+#endif
+static void guest_copy_flush(void) {
+    gcopy_gen++; gcopy_nactive = 0;
+#ifdef __ANDROID__
+    bcopy_nupatch = 0;
+#endif
+}
 static void guest_copy_invalidate(uint64_t lo, uint64_t hi) {
+#ifdef __ANDROID__
+    for (int i = 0; i < bcopy_nupatch; i++)
+        if (bcopy_upatch[i].seq && bcopy_upatch[i].addr < hi && lo < bcopy_upatch[i].addr + bcopy_upatch[i].size)
+            bcopy_upatch[i].seq = 0;
+#endif
     uint64_t seq = vk_pending_seq() + (gcopy_gen << 40);
     if (gcopy_active_seq != seq) return;
     for (int i = 0; i < gcopy_nactive; i++) {
@@ -1507,7 +1556,7 @@ static void guest_copy_invalidate(uint64_t lo, uint64_t hi) {
 }
 // Buffer copies made on the GPU (gpu_buffer_copy, below): their destinations, until the submission that copies is done.
 // The CPU copy they replace was in guest memory at once, so a draw reading one (guest_copy) reads the GPU's bytes.
-#define BCOPY_PEND 16
+#define BCOPY_PEND 64
 static VkBuffer gmem_buf;  // (the heap's GPU buffer, below)
 static struct { uint64_t lo, hi, seq; } bcopy_pend[BCOPY_PEND];
 static int bcopy_npend;
@@ -3765,9 +3814,11 @@ static void build_pipeline(void *arg) {
     VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                                               .attachmentCount = k->ncolor, .pAttachments = cba};
     if (crp && vk_roaa_on()) {
-        cb.flags |= VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT;
-        if (g_vk.roaa_depth) ds.flags |= VK_PIPELINE_DEPTH_STENCIL_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_DEPTH_ACCESS_BIT_EXT;
-        if (g_vk.roaa_stencil) ds.flags |= VK_PIPELINE_DEPTH_STENCIL_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_STENCIL_ACCESS_BIT_EXT;
+        if (g_vk.roaa_color && k->ncolor) cb.flags |= VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT;
+        if (g_vk.roaa_depth && k->depth != VK_FORMAT_UNDEFINED)
+            ds.flags |= VK_PIPELINE_DEPTH_STENCIL_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_DEPTH_ACCESS_BIT_EXT;
+        if (g_vk.roaa_stencil && k->stencil != VK_FORMAT_UNDEFINED)
+            ds.flags |= VK_PIPELINE_DEPTH_STENCIL_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_STENCIL_ACCESS_BIT_EXT;
     }
     VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
                                            .dynamicStateCount = NDYN, .pDynamicStates = DYN};
@@ -4358,7 +4409,7 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
                         static int inplace_nobreak = -1;
                         if (inplace_nobreak < 0) {
                             const char *nb = getenv("LARECOMP_VK_INPLACE_NOBREAK");
-                            inplace_nobreak = nb && atoi(nb) != 0 && !g_vk.dyn_render && vk_roaa_on();
+                            inplace_nobreak = (!nb || atoi(nb) != 0) && !g_vk.dyn_render && vk_roaa_on();
                         }
                         if (!inplace_nobreak && in_pass && !st.rt_dirty && (pass_written & bit))
                             st.rt_dirty = true, stat_inplace_breaks++, prof_dirty[0]++;
@@ -4684,6 +4735,25 @@ static bool const_cache_get(uint64_t addr, uint64_t size, VkSpan *out) {
 static bool ucache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off);
 #endif
 
+#ifdef __ANDROID__
+static bool bcopy_ubo_patched(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {
+    if (!bcopy_nupatch) return false;
+    uint64_t pend = vk_pending_seq();
+    uint64_t al = g_vk.props.limits.minUniformBufferOffsetAlignment;
+    for (int i = bcopy_nupatch - 1; i >= 0; i--) {
+        if (bcopy_upatch[i].seq != pend) continue;
+        if (bcopy_upatch[i].addr <= addr && addr + size <= bcopy_upatch[i].addr + bcopy_upatch[i].size) {
+            uint64_t off = bcopy_upatch[i].span.off + (addr - bcopy_upatch[i].addr);
+            if (al && (off & (al - 1))) continue;
+            *out = (VkDescriptorBufferInfo){bcopy_upatch[i].span.buf, off, size};
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
+static bool ubo_direct(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out);
 static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz) {
     static const uint8_t zeros[0x10000];
     if (k == 0) {
@@ -4827,12 +4897,6 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         VkDescriptorBufferInfo d;                       //  in-place reads, which would bind the game's own values)
         if (stage == 0 ? up_patch(r.addr, size, &d) : up_patch_frag(r.addr, size, &d)) return d;
     }
-#ifdef __ANDROID__
-    {
-        VkDescriptorBufferInfo d;
-        if (ubo_direct(r.addr, size, &d)) return d;
-    }
-#endif
     // snapshot: later CPU writes must not leak in. Shared by the draws of one submission binding the same range:
     // within a command list nothing writes guest memory (no inline UpdateUniformBuffer: that writes through below
     // and drops the shared copies).
@@ -4999,6 +5063,11 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         VkDescriptorBufferInfo d;
         if (cbwin_bind(stage, k, r.addr, size, &d)) return d;
     }
+    {
+        VkDescriptorBufferInfo d;
+        if (bcopy_ubo_patched(r.addr, size, &d)) return d;
+        if (ubo_direct(r.addr, size, &d)) return d;
+    }
     static int log_cbwin = -1;
     if (log_cbwin < 0) log_cbwin = getenv("LARECOMP_LOG_CBWIN") != NULL;
     if (log_cbwin && (si->cbuf_dynamic >> k & 1u)) {  // (the dynamic ones left copied: why)
@@ -5054,16 +5123,17 @@ static bool gpu_buffer_copy(uint64_t src, uint64_t dst, uint64_t size) {
     if (src < HEAP_BASE || src + size > HEAP_BASE + gmem_size || dst < HEAP_BASE || dst + size > HEAP_BASE + gmem_size) return false;
     if (src < dst + size && dst < src + size) return false;
     if (bcopy_pending(src, src + size)) return false;
+    if (gmem_mali_bda) mali_gpu_read_note(src - HEAP_BASE, size);
     vk_end_pass();
     VkCommandBuffer cb = vk_cmd();
-    vk_full_barrier(cb);
+    bufcopy_barrier(cb, true);
     VkBufferCopy c = {src - HEAP_BASE, dst - HEAP_BASE, size};
     vkCmdCopyBuffer(cb, gmem_buf, gmem_buf, 1, &c);
-    vk_full_barrier(cb);
+    bufcopy_barrier(cb, false);
     uint64_t pend = vk_pending_seq();
     bcopy_pend[bcopy_npend].lo = dst; bcopy_pend[bcopy_npend].hi = dst + size;
     bcopy_pend[bcopy_npend++].seq = pend;
-    mali_inv_queue(dst - HEAP_BASE, size, pend);
+    if (mali_inv_mode() >= 1) mali_inv_queue(dst - HEAP_BASE, size, pend);
     guest_copy_invalidate(dst, dst + size);
     return true;
 }
@@ -5075,13 +5145,14 @@ static bool ubo_direct(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out
         on = e ? (atoi(e) != 0 ? 1 : 0) : -1;
     }
     extern int vk_ab(const char *what);
-    bool en = on == 1 || (on < 0 && gmem_mali_bda) || AB("ubo") == 1;
+    bool en = on == 1 || AB("ubo") == 1;
     if (!en || !gmem_placed || !gmem_buf || addr < HEAP_BASE || addr + size > HEAP_BASE + gmem_size) return false;
     uint64_t off = addr - HEAP_BASE;
     if ((off & (g_vk.props.limits.minUniformBufferOffsetAlignment - 1)) || size > g_vk.props.limits.maxUniformBufferRange)
         return false;
     for (uint64_t blk = addr >> 8; blk <= (addr + size - 1) >> 8; blk++)
         if (ubo_inline_has(blk)) return false;
+    if (gmem_mali_bda) mali_gpu_read_note(off, size);
     *out = (VkDescriptorBufferInfo){gmem_buf, off, size};
     return true;
 }
@@ -5609,7 +5680,12 @@ static VkDescriptorBufferInfo gaddr_info(void) { return (VkDescriptorBufferInfo)
 
 bool vk_mali_bda_heap_wanted(void) {
     const char *e = getenv("LARECOMP_MALI_BDA_HEAP");
-    return e && atoi(e) != 0;
+    if (e) return atoi(e) != 0;
+#ifdef __ANDROID__
+    return g_vk.props.vendorID == 0x13B5 && strstr(g_vk.props.deviceName, "G925") != NULL;
+#else
+    return false;
+#endif
 }
 
 static VkDeviceSize gmem_mem_size;
@@ -5623,6 +5699,7 @@ static MaliInv mali_inv[MALI_INV_MAX];
 static int mali_inv_head, mali_inv_tail;
 static _Atomic int mali_inv_pending;
 static pthread_mutex_t mali_inv_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t mali_inv_retire_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void mali_inv_ranges(const MaliInv *items, int cnt) {
     if (!mali_heap_noncoherent || !gmem_mem || !cnt) return;
@@ -5643,6 +5720,7 @@ static void mali_inv_ranges(const MaliInv *items, int cnt) {
 static void mali_inv_retire(uint64_t done) {
     if (!gmem_mali_bda || !mali_heap_noncoherent || !atomic_load_explicit(&mali_inv_pending, memory_order_acquire))
         return;
+    pthread_mutex_lock(&mali_inv_retire_lock);
     for (;;) {
         MaliInv batch[64];
         int n = 0;
@@ -5660,6 +5738,18 @@ static void mali_inv_retire(uint64_t done) {
         if (!n) break;
         mali_inv_ranges(batch, n);
     }
+    pthread_mutex_unlock(&mali_inv_retire_lock);
+}
+
+static int mali_inv_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("LARECOMP_MALI_BDA_INV");
+        // Default 1: invalidate explicit GPU->CPU copy destinations (bcopy) only; blindly invalidating every bound
+        // sbuf in note_gmem_store discards active CPU cache writes on shared arenas/read-only SSBOs (HOST_CACHED).
+        mode = e ? atoi(e) : 1;
+    }
+    return mode;
 }
 
 static void mali_inv_queue(uint64_t off, uint64_t size, uint64_t seq) {
@@ -5685,7 +5775,10 @@ static void mali_inv_queue(uint64_t off, uint64_t size, uint64_t seq) {
         MaliInv evict = mali_inv[mali_inv_head];
         mali_inv_head = (mali_inv_head + 1) % MALI_INV_MAX;
         pthread_mutex_unlock(&mali_inv_lock);
-        if (evict.seq > vk_completed_seq()) vk_wait_seq(evict.seq);
+        if (evict.seq > vk_completed_seq()) {
+            if (evict.seq > submit_seq) renderer_submit();
+            vk_wait_seq(evict.seq);
+        }
         mali_inv_ranges(&evict, 1);
         pthread_mutex_lock(&mali_inv_lock);
         next_tail = (mali_inv_tail + 1) % MALI_INV_MAX;
@@ -5715,8 +5808,88 @@ void vk_mali_heap_flush_all(void) {
     if (gmem_mali_bda && mali_heap_noncoherent && gmem_mem_size) mali_flush_span(0, gmem_mem_size);
 }
 
+#define MALI_FLUSH_ENTS 4096
+static struct { uint64_t lo, hi; } mali_flush_ents[MALI_FLUSH_ENTS];
+static int mali_nflush;
+static struct { uint64_t seq, key; } mali_flush_seen[8192];
+
+static int mali_flush_cmp(const void *a, const void *b) {
+    uint64_t x = ((const typeof(mali_flush_ents[0]) *)a)->lo;
+    uint64_t y = ((const typeof(mali_flush_ents[0]) *)b)->lo;
+    return x < y ? -1 : x > y;
+}
+
+static int mali_flush_compact(void) {
+    if (mali_nflush <= 1) return mali_nflush;
+    qsort(mali_flush_ents, (size_t)mali_nflush, sizeof mali_flush_ents[0], mali_flush_cmp);
+    int out = 0;
+    uint64_t cur_lo = mali_flush_ents[0].lo, cur_hi = mali_flush_ents[0].hi;
+    for (int i = 1; i < mali_nflush; i++) {
+        if (mali_flush_ents[i].lo <= cur_hi + 4096) {
+            if (mali_flush_ents[i].hi > cur_hi) cur_hi = mali_flush_ents[i].hi;
+        } else {
+            mali_flush_ents[out].lo = cur_lo;
+            mali_flush_ents[out++].hi = cur_hi;
+            cur_lo = mali_flush_ents[i].lo;
+            cur_hi = mali_flush_ents[i].hi;
+        }
+    }
+    mali_flush_ents[out].lo = cur_lo;
+    mali_flush_ents[out++].hi = cur_hi;
+    mali_nflush = out;
+    return out;
+}
+
+static void mali_flush_bound_now(void) {
+    if (!mali_nflush || !gmem_mem) { mali_nflush = 0; return; }
+    int n = mali_flush_compact();
+    VkMappedMemoryRange mr[64];
+    int nr = 0;
+    for (int i = 0; i < n; i++) {
+        uint64_t cur_lo = mali_flush_ents[i].lo, cur_hi = mali_flush_ents[i].hi;
+        if (cur_hi <= cur_lo) continue;
+        mr[nr++] = (VkMappedMemoryRange){.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = gmem_mem,
+                                         .offset = cur_lo, .size = (cur_hi == gmem_mem_size) ? VK_WHOLE_SIZE : (cur_hi - cur_lo)};
+        if (nr == 64) { vkFlushMappedMemoryRanges(g_vk.dev, (uint32_t)nr, mr); nr = 0; }
+    }
+    if (nr) vkFlushMappedMemoryRanges(g_vk.dev, (uint32_t)nr, mr);
+    mali_nflush = 0;
+}
+
+static void mali_gpu_read_note(uint64_t off, uint64_t size) {
+    if (!gmem_mali_bda || !mali_heap_noncoherent || !mali_bda_bound_flush || !size || !gmem_mem) return;
+    uint64_t atom = gmem_atom ? (uint64_t)gmem_atom : 64;
+    uint64_t lo = off & ~(atom - 1);
+    uint64_t hi = (off + size + atom - 1) & ~(atom - 1);
+    if (hi > gmem_mem_size) hi = gmem_mem_size;
+    if (hi <= lo) return;
+    uint64_t pend = vk_pending_seq();
+    uint64_t key = (lo >> 6) ^ (hi * 0x9E3779B97F4A7C15ull);
+    uint32_t h = (uint32_t)(key ^ (key >> 32)) & 8191u;
+    if (mali_flush_seen[h].seq == pend && mali_flush_seen[h].key == key) return;
+    mali_flush_seen[h].seq = pend;
+    mali_flush_seen[h].key = key;
+    if (mali_nflush == MALI_FLUSH_ENTS && mali_flush_compact() >= MALI_FLUSH_ENTS - 256)
+        mali_flush_bound_now();
+    mali_flush_ents[mali_nflush].lo = lo;
+    mali_flush_ents[mali_nflush++].hi = hi;
+}
+
+static void mali_note_sbufs(int stage) {
+    if (!gmem_mali_bda || !mali_heap_noncoherent || !mali_bda_bound_flush) return;
+    for (int i = 0; i < 16; i++) {
+        uint64_t a = st.sbuf[stage][i].addr, sz = st.sbuf[stage][i].size;
+        if (a >= HEAP_BASE && sz && a - HEAP_BASE < gmem_size) {
+            uint64_t off = a - HEAP_BASE;
+            if (sz > gmem_size - off) sz = gmem_size - off;
+            mali_gpu_read_note(off, sz);
+        }
+    }
+}
+
 static void mali_heap_pre_submit_flush(void) {
     if (!gmem_mali_bda || !mali_heap_noncoherent || !gmem_mem) return;
+    if (mali_bda_bound_flush) { mali_flush_bound_now(); return; }
     uint64_t hsz = kernel_heap_size();
     if (!hsz) return;
     uint64_t lim = (hsz + 0xFFFFull) & ~0xFFFFull;
@@ -5724,11 +5897,13 @@ static void mali_heap_pre_submit_flush(void) {
     uint64_t atom = gmem_atom ? (uint64_t)gmem_atom : 64;
     static uint64_t m_pages[16384];
     const uint64_t chunk = 64ull << 20;
+    uint32_t vc_g = 0;
     for (uint64_t base_off = 0; base_off < lim; base_off += chunk) {
         uint64_t csz = lim - base_off;
         if (csz > chunk) csz = chunk;
         uint64_t pg = 4096;
         int n = plat_written_pages(HEAP_BASE + base_off, csz, m_pages, 16384, &pg);
+        if (n != 0) vc_note_heap_dirty(base_off, csz, m_pages, n, pg, &vc_g);
         if (n < 0 || n >= 16384) {
             mali_flush_span(base_off, csz);
             continue;
@@ -5743,7 +5918,7 @@ static void mali_heap_pre_submit_flush(void) {
             uint64_t pe = ((m_pages[i] - HEAP_BASE + pg) + atom - 1) & ~(atom - 1);
             if (pe > gmem_mem_size) pe = gmem_mem_size;
             if (!have) { cur_lo = po; cur_hi = pe; have = true; continue; }
-            if (po <= cur_hi + 4 * pg) {
+            if (po <= cur_hi + 4 * atom) {
                 if (pe > cur_hi) cur_hi = pe;
             } else {
                 mr[nr++] = (VkMappedMemoryRange){.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = gmem_mem,
@@ -5946,8 +6121,35 @@ bool vk_prealloc_mali_heap(uint64_t *base_out, uint64_t *size_out) {
             vkFlushMappedMemoryRanges(g_vk.dev, 1, &mrng);
         }
 
+        g_heap_base = base;
+        g_heap_max = sz;
+        g_heap_relocated = true;
         plat_write_tracking_enable(ALIAS_BASE, ALIAS_BASE + ALIAS_SIZE);
-        if (!io_coherent) plat_write_tracking_enable(base, base + sz);
+        bool use_bound = false;
+        uint64_t wt_pg = 0;
+        if (!io_coherent) {
+            const char *fe = getenv("LARECOMP_MALI_BDA_FLUSH");
+            bool want_wt = fe && !strcmp(fe, "wt");
+            bool want_hybrid = fe && !strcmp(fe, "hybrid");
+            if (!want_wt && !want_hybrid) {
+                use_bound = true;
+            } else {
+                plat_write_tracking_enable(base, base + sz);
+                uint64_t one = 0;
+                int pn = plat_written_pages(base, 4096, &one, 1, &wt_pg);
+                if (pn < 0 || (wt_pg < 65536 && !want_hybrid && !want_wt)) {
+                    if (pn >= 0) plat_write_prepare(base, wt_pg ? wt_pg : 4096);
+                    use_bound = true;
+                } else {
+                    VkDeviceSize fsz = (wt_pg + atom - 1) & ~(atom - 1);
+                    if (fsz > mr.size) fsz = VK_WHOLE_SIZE;
+                    VkMappedMemoryRange mrng = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = mem,
+                                                .offset = 0, .size = fsz};
+                    vkFlushMappedMemoryRanges(g_vk.dev, 1, &mrng);
+                    if (want_hybrid) use_bound = true;
+                }
+            }
+        }
 
         gmem_buf = buf;
         gmem_mem = mem;
@@ -5957,15 +6159,19 @@ bool vk_prealloc_mali_heap(uint64_t *base_out, uint64_t *size_out) {
         gmem_placed = true;
         gmem_mali_bda = true;
         mali_heap_noncoherent = !io_coherent;
+        mali_bda_bound_flush = use_bound;
         gcopy_mode = false;
         gwin_mode = false;
         gmem_bda = bda;
         *base_out = base;
         *size_out = sz;
-        LOG("[vk] Mali BDA unified heap: %llu MB at %#llx (type %d flags %#x, %s, bda %#llx, atom %llu)\n",
+        LOG("[vk] Mali BDA unified heap: %llu MB at %#llx (type %d flags %#x, %s, flush %s (%llu KB), bda %#llx, atom %llu)\n",
             (unsigned long long)(sz >> 20), (unsigned long long)base, type,
             (unsigned)mp.memoryTypes[type].propertyFlags,
-            io_coherent ? "coherent" : "explicit flush+inv", (unsigned long long)bda, (unsigned long long)atom);
+            io_coherent ? "coherent" : "explicit flush+inv",
+            io_coherent ? "none" : use_bound ? "bound" : "wt-coarse",
+            (unsigned long long)(wt_pg >> 10),
+            (unsigned long long)bda, (unsigned long long)atom);
         return true;
     }
 
@@ -7068,6 +7274,24 @@ static bool pt_init(void) {
     return true;
 }
 
+// Stamp heap dirty blocks consumed by non-texture callers (mali_heap_pre_submit_flush) so vk_pages_changed doesn't
+// lose texture write tracking on shared wt[1] pages.
+static void vc_note_heap_dirty(uint64_t base_off, uint64_t csz, const uint64_t *pages, int n, uint64_t pg, uint32_t *gen) {
+    if (!vc_page_gen || !n) return;
+    if (!*gen) *gen = ++vc_gen;
+    uint32_t g = *gen;
+    if (n < 0 || n >= 16384) {
+        uint64_t lo = VC_HEAP_OFF + base_off, hi = VC_HEAP_OFF + base_off + csz;
+        for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE && p < vc_total_pages; p++) vc_page_gen[p] = g;
+        return;
+    }
+    uint64_t step = pg >= VC_PAGE ? pg / VC_PAGE : 1;
+    for (int k = 0; k < n; k++) {
+        uint64_t p = (VC_HEAP_OFF + (pages[k] - HEAP_BASE)) / VC_PAGE;
+        for (uint64_t s = 0; s < step && p + s < vc_total_pages; s++) vc_page_gen[p + s] = g;
+    }
+}
+
 // Texture upload checks (textures.c): may guest memory [addr, addr + size) have changed since generation `since`?
 // 0: no CPU write since, 1: written, -1: unknown (no tracking, outside the heap, or pages the GPU writes).
 // *now: the generation to pass next time.
@@ -7080,11 +7304,38 @@ int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now
     if (n < 0) return -1;
     uint64_t lo = VC_HEAP_OFF + hlo, hi = VC_HEAP_OFF + hhi;
     uint32_t g = ++vc_gen;
-    if (n >= 4096) for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE && p < vc_total_pages; p++) vc_page_gen[p] = g;
-    else for (int k = 0; k < n; k++) {
-        uint64_t p = (VC_HEAP_OFF + (pages[k] - HEAP_BASE)) / VC_PAGE;
-        if (p < vc_total_pages) vc_page_gen[p] = g;
+    if (n >= 4096) {
+        for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE && p < vc_total_pages; p++) vc_page_gen[p] = g;
+    } else {
+        uint64_t step = pg >= VC_PAGE ? pg / VC_PAGE : 1;
+        for (int k = 0; k < n; k++) {
+            uint64_t p = (VC_HEAP_OFF + (pages[k] - HEAP_BASE)) / VC_PAGE;
+            for (uint64_t s = 0; s < step && p + s < vc_total_pages; s++) vc_page_gen[p + s] = g;
+        }
     }
+#ifdef __ANDROID__
+    if (gmem_mali_bda && mali_heap_noncoherent && !mali_bda_bound_flush && n > 0) {
+        // plat_written_pages cleared the wt dirty bit for the entire pg-sized (512 KB) block(s) touched; flush the
+        // full blocks so adjacent UBO/VBO/SSBO data in the same coarse block isn't left unflushed to GPU DRAM.
+        if (n >= 4096) {
+            uint64_t f_lo = hlo & ~(pg - 1), f_hi = (hhi + pg - 1) & ~(pg - 1);
+            mali_flush_span(f_lo, f_hi - f_lo);
+        } else {
+            uint64_t cur_lo = (pages[0] - HEAP_BASE) & ~(pg - 1), cur_hi = cur_lo + pg;
+            for (int k = 1; k < n; k++) {
+                uint64_t po = (pages[k] - HEAP_BASE) & ~(pg - 1), pe = po + pg;
+                if (po <= cur_hi) {
+                    if (pe > cur_hi) cur_hi = pe;
+                } else {
+                    mali_flush_span(cur_lo, cur_hi - cur_lo);
+                    cur_lo = po;
+                    cur_hi = pe;
+                }
+            }
+            mali_flush_span(cur_lo, cur_hi - cur_lo);
+        }
+    }
+#endif
     *now = g;
     int changed = 0;
     for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE && p < vc_total_pages; p++) {
@@ -7108,7 +7359,7 @@ static void vc_mark_gpu(uint64_t lo, uint64_t hi) {
 static void note_gmem_store(int stage) {
     atomic_store(&g_gmem_store_seq, vk_pending_seq());
 #ifdef __ANDROID__
-    if (gmem_mali_bda && mali_heap_noncoherent) {
+    if (gmem_mali_bda && mali_heap_noncoherent && mali_inv_mode() >= 2) {
         uint64_t pend = vk_pending_seq();
         for (int i = 0; i < 16; i++) {
             uint64_t a = st.sbuf[stage][i].addr, sz = st.sbuf[stage][i].size;
@@ -7156,7 +7407,8 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
 #endif
     if (!vc_on || (!gmem_buf && !cpu_fill) || !size || size > VC_MAX_RANGE) return false;
 #ifdef __ANDROID__
-    bool in_heap = !gmem_mali_bda && addr >= HEAP_BASE && size <= (gmem_buf ? gmem_size : HEAP_MAX) &&
+    bool in_heap = (!gmem_mali_bda || mali_bda_vcache_on()) && addr >= HEAP_BASE &&
+                   size <= (gmem_buf ? gmem_size : HEAP_MAX) &&
                    addr - HEAP_BASE <= (gmem_buf ? gmem_size : HEAP_MAX) - size;
     bool in_alias = (cpu_fill || gmem_mali_bda) && vc_in_alias(addr, size);
 #else
@@ -7362,10 +7614,10 @@ static bool mali_gpu_buffer_copy(uint64_t src, uint64_t dst, uint64_t size) {
     if (D != S) gres_sync(D);
 
     VkCommandBuffer cb = vk_cmd();
-    vk_full_barrier(cb);
+    bufcopy_barrier(cb, true);
     VkBufferCopy cp = {S->off + (src_off - S->lo), D->off + (dst_off - D->lo), size};
     vkCmdCopyBuffer(cb, ga_buf, ga_buf, 1, &cp);
-    vk_full_barrier(cb);
+    bufcopy_barrier(cb, false);
 
     uint64_t pend = vk_pending_seq();
     D->stored = true;
@@ -7434,6 +7686,67 @@ static void bcopy_presync_arena(void) {
     }
 }
 
+static bool bcopy_ubo_prepare_gpu(uint64_t addr, uint64_t size) {
+    static int mode = -2;
+    if (mode == -2) {
+        const char *e = getenv("LARECOMP_MALI_BCOPY_UBO_GPU");
+        // Default -1: run only when !in_pass so Mali tile passes are never broken mid-pass (breaking passes with
+        // ALL_COMMANDS barriers regressed SyncWait from 9.8 ms/f to 32.4 ms/f on w6_gcopy_opt_roaa).
+        mode = e ? atoi(e) : -1;
+    }
+    if (!mode || (mode < 0 && in_pass)) return false;
+    if (!gcopy_mode || gres_state != 1 || gmem_buf || !bcopy_npend || !size || size > 65536) return false;
+    uint64_t al = g_vk.props.limits.minUniformBufferOffsetAlignment;
+    if (al && (addr & (al - 1))) return false;
+    uint64_t pend = vk_pending_seq();
+    for (int i = 0; i < bcopy_nupatch; i++)
+        if (bcopy_upatch[i].seq == pend && bcopy_upatch[i].addr <= addr &&
+            addr + size <= bcopy_upatch[i].addr + bcopy_upatch[i].size)
+            return true;
+
+    VkBufferCopy cps[BCOPY_PEND];
+    int nc = 0;
+    for (int i = 0; i < bcopy_npend; i++) {
+        if (bcopy_pend[i].hi <= addr || bcopy_pend[i].lo >= addr + size) continue;
+        uint64_t ov_lo = bcopy_pend[i].lo > addr ? bcopy_pend[i].lo : addr;
+        uint64_t ov_hi = bcopy_pend[i].hi < addr + size ? bcopy_pend[i].hi : addr + size;
+        if (ov_lo < HEAP_BASE || ov_hi > HEAP_BASE + HEAP_MAX) return false;
+        uint64_t o_lo = ov_lo - HEAP_BASE, o_hi = ov_hi - HEAP_BASE;
+        GaRes *D = NULL;
+        for (int g = 0; g < ga_nres; g++) {
+            if (ga_res[g].live && ga_res[g].lo <= o_lo && o_hi <= ga_res[g].hi) { D = &ga_res[g]; break; }
+        }
+        if (!D) return false;
+        cps[nc++] = (VkBufferCopy){D->off + (o_lo - D->lo), ov_lo - addr, ov_hi - ov_lo};
+    }
+    if (!nc) return false;
+
+    VkSpan sp = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
+    for (int i = 0; i < nc; i++) cps[i].dstOffset += sp.off;
+    vk_end_pass();
+    VkCommandBuffer cb = vk_cmd();
+    VkMemoryBarrier2 pre = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                            .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+                            .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                            .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT};
+    VkDependencyInfo pre_di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &pre};
+    vkCmdPipelineBarrier2(cb, &pre_di);
+    vkCmdCopyBuffer(cb, ga_buf, sp.buf, (uint32_t)nc, cps);
+    VkMemoryBarrier2 post = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                             .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                             .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                             .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                             .dstAccessMask = VK_ACCESS_2_UNIFORM_READ_BIT};
+    VkDependencyInfo post_di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &post};
+    vkCmdPipelineBarrier2(cb, &post_di);
+
+    if (bcopy_nupatch == BCOPY_UBO_PATCHES || (bcopy_nupatch && bcopy_upatch[0].seq != pend)) bcopy_nupatch = 0;
+    bcopy_upatch[bcopy_nupatch++] = (typeof(bcopy_upatch[0])){addr, size, pend, sp};
+    return true;
+}
+
 static void bcopy_draw_prepare(const CmdRec *r, bool indexed) {
     if (indexed && bcopy_npend) {
         uint32_t itype = (uint32_t)r->x[1], isz = itype == 0 ? 1 : itype == 1 ? 2 : 4;
@@ -7448,7 +7761,10 @@ static void bcopy_draw_prepare(const CmdRec *r, bool indexed) {
             uint64_t a = st.ubuf[s][i].addr, sz = st.ubuf[s][i].size;
             if (!a || !sz || !bcopy_pending(a, a + sz)) continue;
             VkSpan sp;
-            if (!bcopy_ga_span(a, sz, GC_UBO, &sp)) { wait_why = "bcopy (UBO)"; bcopy_sync_cpu(a, a + sz); }
+            if (!bcopy_ga_span(a, sz, GC_UBO, &sp) && !bcopy_ubo_prepare_gpu(a, sz)) {
+                wait_why = "bcopy (UBO)";
+                bcopy_sync_cpu(a, a + sz);
+            }
         }
     }
     for (int s = 0; s < 16 && bcopy_npend; s++) {
@@ -7484,10 +7800,24 @@ void vc_flush(void) {
         uint64_t pg = VC_PAGE;
         int n = plat_written_pages(vc_to_addr(lo), hi - lo, pages, 4096, &pg);
         prof_vc_queries++;
-        if (n < 0 || n >= 4096) for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE && p < vc_total_pages; p++) vc_page_gen[p] = g;
-        else for (int k = 0; k < n; k++) {
-            uint64_t p = vc_to_rel(pages[k]) / VC_PAGE;
-            if (p < vc_total_pages) vc_page_gen[p] = g;
+        if (n < 0 || n >= 4096) {
+            for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE && p < vc_total_pages; p++) vc_page_gen[p] = g;
+#ifdef __ANDROID__
+            if (!in_alias && gmem_mali_bda && mali_heap_noncoherent && !mali_bda_bound_flush) {
+                uint64_t hlo = (lo - VC_HEAP_OFF) & ~(pg - 1), hhi = ((hi - VC_HEAP_OFF) + pg - 1) & ~(pg - 1);
+                mali_flush_span(hlo, hhi - hlo);
+            }
+#endif
+        } else {
+            uint64_t step = pg >= VC_PAGE ? pg / VC_PAGE : 1;
+            for (int k = 0; k < n; k++) {
+                uint64_t p = vc_to_rel(pages[k]) / VC_PAGE;
+                for (uint64_t s = 0; s < step && p + s < vc_total_pages; s++) vc_page_gen[p + s] = g;
+#ifdef __ANDROID__
+                if (!in_alias && gmem_mali_bda && mali_heap_noncoherent && !mali_bda_bound_flush)
+                    mali_flush_span(pages[k] - HEAP_BASE, pg);
+#endif
+            }
         }
         if (n > 0) prof_vc_scan_pages += (uint64_t)n;
         i = j;
@@ -7506,7 +7836,22 @@ void vc_flush(void) {
             cp[nc++] = (VkBufferCopy){o, o - e->lo, VC_PAGE};
         }
         if (nc && gmem_buf && e->lo >= VC_HEAP_OFF) {  // (heap entries only: logical rel -> heap buffer offset)
-            for (int k = 0; k < nc; k++) cp[k].srcOffset -= VC_HEAP_OFF;
+#ifdef __ANDROID__
+            static int flush_coal = -1;
+            if (flush_coal < 0) {
+                const char *fe = getenv("LARECOMP_MALI_FLUSH_COALESCE");
+                flush_coal = !fe || atoi(fe) != 0;
+            }
+#endif
+            for (int k = 0; k < nc; k++) {
+                cp[k].srcOffset -= VC_HEAP_OFF;
+#ifdef __ANDROID__
+                if (gmem_mali_bda && mali_heap_noncoherent && mali_bda_bound_flush) {
+                    if (flush_coal) mali_gpu_read_note(cp[k].srcOffset, cp[k].size);
+                    else mali_flush_span(cp[k].srcOffset, cp[k].size);
+                }
+#endif
+            }
             copy_buffer(cb, gmem_buf, e->buf, (uint32_t)nc, cp);
         }
         else if (nc) {  // (copy mode or ALIAS_BASE with relocated heap: written pages go through the upload ring)
@@ -7545,12 +7890,15 @@ static bool guest_direct(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSi
     if (addr + size > HEAP_BASE + gmem_size && kernel_heap_size() != gmem_tried) { gmem_tried = kernel_heap_size(); gmem_info(); }
     if (!gmem_buf || addr + size > HEAP_BASE + gmem_size) return false;
 #ifdef __ANDROID__
-    if (!gmem_mali_bda && vcache_lookup(addr, size, buf, off)) return true;
+    if ((!gmem_mali_bda || mali_bda_vcache_on()) && vcache_lookup(addr, size, buf, off)) return true;
 #else
     if (vcache_lookup(addr, size, buf, off)) return true;
 #endif
     *buf = gmem_buf;
     *off = addr - HEAP_BASE;
+#ifdef __ANDROID__
+    if (gmem_mali_bda) mali_gpu_read_note(*off, size);
+#endif
     return true;
 }
 
@@ -7566,6 +7914,8 @@ void vk_exec_reset(void) {
     const_cache_reset();
     bcopy_npend = 0;
 #ifdef __ANDROID__
+    bcopy_nupatch = 0;
+    mali_nflush = 0;
     memset(bcopy_hot, 0, sizeof bcopy_hot);
     pthread_mutex_lock(&gc_lock);
     gc_nback = 0;
@@ -8080,6 +8430,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
         LOG("\n");
     }
 #ifdef __ANDROID__
+    if (gmem_mali_bda && cp->si->uses_gmem) mali_note_sbufs(5);
     if (gcopy_mode && cp->si->uses_gmem_map) gcopy_prepare(1u << 5, cp->si->uses_gmem_store);
     else
 #endif
@@ -8590,6 +8941,10 @@ static void draw_(CmdRec *r, bool indexed) {
         if (nw > pass_w || nh > pass_h) st.rt_dirty = true;
     }
 #ifdef __ANDROID__
+    if (gmem_mali_bda) {
+        if (pr->vi->uses_gmem) mali_note_sbufs(0);
+        if (pr->fi->uses_gmem) mali_note_sbufs(1);
+    }
     if (gcopy_mode && (pr->vi->uses_gmem_store || pr->fi->uses_gmem_store) && (pr->vi->uses_gmem_map || pr->fi->uses_gmem_map))
         gres_premerge((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u));  // (before the pass opens)
     if (bcopy_npend) bcopy_draw_prepare(r, indexed);
