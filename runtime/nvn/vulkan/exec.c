@@ -2546,7 +2546,16 @@ static int rt_kind(uint32_t f);
 static volatile uint64_t g_scene_frame;
 uint64_t vk_scene_frame(void) { return g_scene_frame; }
 static _Atomic uint64_t g_world_frame, g_menu_close_warm_until;
-static uint64_t g_scene_base_draws, g_scene_base_disp, g_menu_close_sync_until;
+static uint64_t g_scene_base_draws, g_scene_base_disp, g_menu_close_sync_until, g_menu_close_wait_until;
+// The first frames back in the world after a menu wait for their shaders and pipelines instead of skipping the draws:
+// closing TOTK's inventory needs ~220 pipelines, and the frame drawn without them showed only the far terrain (no
+// trees, no Link) - the "terrain flicker" closing the inventory (Find X8, screenrecord 2026-11-18; 2595 draws
+// skipped). Waiting costs ~35 ms there. LARECOMP_MENU_CLOSE_WAIT=<frames> (3; 0 off).
+static bool menu_close_wait_active(void) {
+    static int n = -1;
+    if (n < 0) n = getenv("LARECOMP_MENU_CLOSE_WAIT") ? atoi(getenv("LARECOMP_MENU_CLOSE_WAIT")) : 3;
+    return n > 0 && g_menu_close_wait_until && renderer_present_count() <= g_menu_close_wait_until;
+}
 uint64_t vk_world_frame(void) { return atomic_load_explicit(&g_world_frame, memory_order_relaxed); }
 static bool menu_close_fix_on(void) {
     static int on = -1;
@@ -2602,6 +2611,14 @@ static void begin_pass(void) {
             if (wf && cur > wf + 5) {
                 atomic_store_explicit(&g_menu_close_warm_until, cur + 30, memory_order_relaxed);
                 g_menu_close_sync_until = cur + 2;
+            }
+            if (wf && cur > wf + 5) {
+                static int n = -1;
+                if (n < 0) n = getenv("LARECOMP_MENU_CLOSE_WAIT") ? atoi(getenv("LARECOMP_MENU_CLOSE_WAIT")) : 3;
+                g_menu_close_wait_until = cur + (uint64_t)(n > 0 ? n - 1 : 0);
+                static int nlog;
+                if (n > 0 && nlog++ < 16) LOG("[vk] back in the world at frame %llu (scene last at %llu): pipelines waited for %d frames\n",
+                                              (unsigned long long)cur, (unsigned long long)wf, n);
             }
         }
         {   // (LARECOMP_LOG_SCENE=2: also the viewport the game draws its scene at, when it changes - its dynamic
@@ -8545,6 +8562,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
                     (unsigned long long)st.sbuf[5][i].size);
     }
     CsProg *cp = compute_program(st.program);
+    if (cp && menu_close_wait_active()) wait_built(&cp->p.state);
     if (!cp || atomic_load(&cp->p.state) != 1) { stat_skipped++; return; }
     {   extern uint64_t nvn_watch_texaddr(void);  // (and the images it stores to)
         uint64_t wa = nvn_watch_texaddr();
@@ -8884,6 +8902,7 @@ static void draw_(CmdRec *r, bool indexed) {
         }
         keep = kkeep;
     }
+    keep |= menu_close_wait_active();
     if (pr && keep) wait_built(&pr->state);
     if (!pr || atomic_load(&pr->state) != 1) { stat_skipped++; skip_note("shader"); return; }
     {   // fragment-shader hash: interior backdrop detection (widescreen), skip lists, item twinkle (renderer.m)
