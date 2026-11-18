@@ -245,7 +245,13 @@ void framepace_thermal_sample(int thermal, float headroom) {
     if (on < 0) {
         on = !getenv("LARECOMP_THERMAL_CAP") || atoi(getenv("LARECOMP_THERMAL_CAP")) != 0;
         at = getenv("LARECOMP_THERMAL_AT") ? atoi(getenv("LARECOMP_THERMAL_AT")) : 2;
-        step_mode = getenv("LARECOMP_THERMAL_STEP") && atoi(getenv("LARECOMP_THERMAL_STEP")) != 0;
+#ifdef __ANDROID__
+        enum { THERMAL_STEP_DEF = 1 };
+#else
+        enum { THERMAL_STEP_DEF = 0 };
+#endif
+        const char *sm = getenv("LARECOMP_THERMAL_STEP");
+        step_mode = sm && *sm ? atoi(sm) != 0 : THERMAL_STEP_DEF;
         warm_at = getenv("LARECOMP_THERMAL_WARM_AT") ? atoi(getenv("LARECOMP_THERMAL_WARM_AT")) : 1;
         const char *wh = getenv("LARECOMP_THERMAL_WARM_HR");
         warm_hr = wh && *wh ? (float)atof(wh) : 0.75f;

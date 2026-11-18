@@ -209,7 +209,8 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
 
 typedef struct {
     uint64_t lo, hi;
-    uint8_t *state;  // per 4 KB page: 0 not tracked (counts as written), 1 read-only since asked, 2 written since
+    uint8_t *state;  // per block (1 << shift bytes): 0 not tracked (dirty), 1 read-only since asked, 2 written since
+    uint8_t shift;   // 12 (4 KB) for alias / non-BDA; 19 (512 KB) for relocated Mali BDA heap
     bool broken;
 } WtRegion;
 #define MAX_WT_REGIONS 2
@@ -217,6 +218,11 @@ static WtRegion wt_regs[MAX_WT_REGIONS];
 static atomic_int wt_nregs;
 static void wt_lock(void);
 static void wt_unlock(void);
+
+static uint64_t wt_nblks(const WtRegion *r) {
+    uint64_t blk = 1ull << r->shift;
+    return ((r->hi - r->lo) + blk - 1) >> r->shift;
+}
 
 // Fresh zero pages over the static guest window (the old ones are released at once).
 bool plat_reset_guest(uint64_t lo, uint64_t hi) {
@@ -227,7 +233,10 @@ bool plat_reset_guest(uint64_t lo, uint64_t hi) {
             WtRegion *r = &wt_regs[i];
             if (!r->state || lo >= r->hi || hi <= r->lo) continue;
             uint64_t a = lo < r->lo ? r->lo : lo, e = hi > r->hi ? r->hi : hi;
-            memset(r->state + ((a - r->lo) >> 12), 0, (size_t)((e - a) >> 12));
+            uint64_t blk = 1ull << r->shift, p0 = (a - r->lo) >> r->shift;
+            uint64_t p1 = ((e - r->lo) + blk - 1) >> r->shift, nb = wt_nblks(r);
+            if (p1 > nb) p1 = nb;
+            if (p1 > p0) memset(r->state + p0, 0, (size_t)(p1 - p0));
         }
         wt_unlock();
     }
@@ -249,8 +258,11 @@ void plat_discard(uint64_t addr, uint64_t size) {
         for (int i = 0; i < nr; i++) {
             WtRegion *r = &wt_regs[i];
             if (!r->state || addr >= r->hi || addr + size <= r->lo) continue;
+            uint64_t blk = 1ull << r->shift, nb = wt_nblks(r);
             uint64_t a = (addr < r->lo ? r->lo : addr) & ~0xFFFull, e = addr + size > r->hi ? r->hi : addr + size;
-            for (uint64_t p = (a - r->lo) >> 12; p < (e - r->lo + 0xFFF) >> 12; p++)
+            uint64_t p1 = ((e - r->lo) + blk - 1) >> r->shift;
+            if (p1 > nb) p1 = nb;
+            for (uint64_t p = (a - r->lo) >> r->shift; p < p1; p++)
                 if (r->state[p] == 1) r->state[p] = 0;
         }
         wt_unlock();
@@ -301,15 +313,27 @@ void plat_write_tracking_enable(uint64_t lo, uint64_t hi) {
         return;
     }
     mprotect((void *)(uintptr_t)lo, 4096, PROT_READ | PROT_WRITE);
-    uint8_t *s = calloc((size_t)((hi - lo) >> 12), 1);
+    uint8_t shift = 12;
+    if (lo != (ALIAS_BASE & ~0xFFFull) && (hi - lo) >= 0x80000000ull &&
+        (g_heap_relocated || lo < GUEST_LO || lo >= GUEST_HI)) {
+        const char *se = getenv("LARECOMP_WT_HEAP_SHIFT");
+        int s = se && *se ? atoi(se) : 19;  // 512 KB blocks -> <= 2,176 VMAs over 2176 MB heap
+        if (s < 12) s = 12;
+        if (s > 22) s = 22;
+        shift = (uint8_t)s;
+    }
+    uint64_t blk = 1ull << shift;
+    uint64_t nblks = ((hi - lo) + blk - 1) >> shift;
+    uint8_t *s = calloc((size_t)nblks, 1);
     if (!s) return;
     wt_lock();
     int idx = atomic_load_explicit(&wt_nregs, memory_order_relaxed);
     if (idx < MAX_WT_REGIONS && !wt_find_range(lo, hi - lo)) {
-        wt_regs[idx] = (WtRegion){lo, hi, s, false};
+        wt_regs[idx] = (WtRegion){lo, hi, s, shift, false};
         atomic_store_explicit(&wt_nregs, idx + 1, memory_order_release);
         s = NULL;
-        fprintf(stderr, "[android] page write tracking[%d] on %#llx-%#llx\n", idx, (unsigned long long)lo, (unsigned long long)hi);
+        fprintf(stderr, "[android] page write tracking[%d] on %#llx-%#llx (blk %llu KB)\n", idx,
+                (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)(blk >> 10));
     }
     wt_unlock();
     free(s);
@@ -327,7 +351,7 @@ static bool wt_reopen_all(void) {
         WtRegion *r = &wt_regs[i];
         if (!r->state) continue;
         if (mprotect((void *)(uintptr_t)r->lo, r->hi - r->lo, PROT_READ | PROT_WRITE)) return false;
-        memset(r->state, 0, (size_t)((r->hi - r->lo) >> 12));
+        memset(r->state, 0, (size_t)wt_nblks(r));
     }
     wt_reopened++;
     return true;
@@ -336,17 +360,21 @@ static bool wt_reopen_all(void) {
 static bool wt_fault(uint64_t a) {
     WtRegion *r = wt_find_region(a);
     if (!r) return false;
-    uint64_t p = (a - r->lo) >> 12, np = (r->hi - r->lo) >> 12;
+    uint64_t blk = 1ull << r->shift, np = wt_nblks(r);
+    uint64_t p = (a - r->lo) >> r->shift;
     bool ours = false;
     wt_lock();
     if (r->state[p] == 1) wt_odd_repeats = 0;
-    else if (wt_odd_addr == a && ++wt_odd_repeats > 8) { wt_unlock(); return false; }  // (a real fault)
+    else if (wt_odd_addr == a && ++wt_odd_repeats > 16) { wt_unlock(); return false; }  // (a real fault)
     else if (wt_odd_addr != a) wt_odd_addr = a, wt_odd_repeats = 0;
     if (r->state[p] != 1) wt_odd++;
     for (uint64_t k = p; k < p + 2 && k < np; k++) {
         if (k != p && r->state[k] != 1) continue;
+        uint64_t mlo = r->lo + (k << r->shift);
+        uint64_t mhi = mlo + blk;
+        if (mhi > r->hi) mhi = r->hi;
         if (k == p && r->state[k] == 0) {  // (untracked: writable unless mprotect can't make it so - a real fault)
-            if (mprotect((void *)(uintptr_t)(r->lo + (k << 12)), 4096, PROT_READ | PROT_WRITE)) {
+            if (mprotect((void *)(uintptr_t)mlo, mhi - mlo, PROT_READ | PROT_WRITE)) {
                 if (errno == ENOMEM && wt_reopen_all()) ours = true;
                 break;
             }
@@ -354,11 +382,11 @@ static bool wt_fault(uint64_t a) {
             continue;
         }
         r->state[k] = 2;
-        if (mprotect((void *)(uintptr_t)(r->lo + (k << 12)), 4096, PROT_READ | PROT_WRITE)) {
+        if (mprotect((void *)(uintptr_t)mlo, mhi - mlo, PROT_READ | PROT_WRITE)) {
             ours = wt_reopen_all();
             break;
         }
-        wt_stat_fault_pages++;
+        wt_stat_fault_pages += (mhi - mlo) >> 12;
         ours = true;
     }
     if (ours) wt_stat_faults++;
@@ -371,7 +399,7 @@ static int plat_write_tracking_state(uint64_t a, uint64_t *odd) {
     *odd = wt_odd;
     WtRegion *r = wt_find_region(a);
     if (!r) return -1;
-    return r->state[(a - r->lo) >> 12];
+    return r->state[(a - r->lo) >> r->shift];
 }
 
 void plat_write_prepare(uint64_t addr, uint64_t size) {
@@ -381,13 +409,17 @@ void plat_write_prepare(uint64_t addr, uint64_t size) {
     for (int i = 0; i < nr; i++) {
         WtRegion *r = &wt_regs[i];
         if (!r->state || addr >= r->hi || addr + size <= r->lo) continue;
+        uint64_t blk = 1ull << r->shift, nb = wt_nblks(r);
         uint64_t a = addr < r->lo ? r->lo : addr, e = addr + size > r->hi ? r->hi : addr + size;
-        uint64_t p0 = (a - r->lo) >> 12, p1 = (e - r->lo + 0xFFF) >> 12;
+        uint64_t p0 = (a - r->lo) >> r->shift, p1 = ((e - r->lo) + blk - 1) >> r->shift;
+        if (p1 > nb) p1 = nb;
         for (uint64_t p = p0; p < p1;) {
             if (r->state[p] != 1) { p++; continue; }
             uint64_t q = p;
             while (q < p1 && r->state[q] == 1) r->state[q++] = 2;
-            mprotect((void *)(uintptr_t)(r->lo + (p << 12)), (q - p) << 12, PROT_READ | PROT_WRITE);
+            uint64_t mlo = r->lo + (p << r->shift), mhi = r->lo + (q << r->shift);
+            if (mhi > r->hi) mhi = r->hi;
+            mprotect((void *)(uintptr_t)mlo, mhi - mlo, PROT_READ | PROT_WRITE);
             p = q;
         }
     }
@@ -397,10 +429,10 @@ void plat_write_prepare(uint64_t addr, uint64_t size) {
 int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, uint64_t *page) {
     WtRegion *r = wt_find_range(addr, size);
     if (!r) return -1;
-    uint64_t npages = (r->hi - r->lo) >> 12;
-    uint64_t end = (addr + size + 0xFFFull) & ~0xFFFull;
+    uint64_t blk = 1ull << r->shift, npages = wt_nblks(r);
+    uint64_t end = addr + size;
     if (end > r->hi) end = r->hi;
-    *page = 4096;
+    *page = blk;
     {   // (the process's mappings, every 5 minutes - how near the limit the tracked pages bring it; and wt_reopen_all)
         static int logged;
         static uint64_t next;
@@ -457,7 +489,7 @@ int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, u
             }
         }
     }
-    uint64_t p0 = (addr - r->lo) >> 12, p1 = (end - r->lo) >> 12;
+    uint64_t p0 = (addr - r->lo) >> r->shift, p1 = ((end - r->lo) + blk - 1) >> r->shift;
     if (p1 > npages) p1 = npages;
     int n = 0;
     wt_lock();
@@ -476,20 +508,22 @@ int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, u
         if (r->state[p] == 1) { p++; continue; }
         uint64_t q = p;
         for (; q < p1 && r->state[q] != 1; q++) {
-            if (n < max) pages[n] = r->lo + (q << 12);
+            if (n < max) pages[n] = r->lo + (q << r->shift);
             n++;
         }
         if (!r->broken) {
             for (uint64_t k = p; k < q; k++) r->state[k] = 1;
-            if (mprotect((void *)(uintptr_t)(r->lo + (p << 12)), (q - p) << 12, PROT_READ)) {
+            uint64_t mlo = r->lo + (p << r->shift), mhi = r->lo + (q << r->shift);
+            if (mhi > r->hi) mhi = r->hi;
+            if (mprotect((void *)(uintptr_t)mlo, mhi - mlo, PROT_READ)) {
                 if (errno == ENOMEM && wt_reopen_all()) { wt_unlock(); return -1; }
                 for (uint64_t k = p; k < q; k++) r->state[k] = 0;
-                mprotect((void *)(uintptr_t)(r->lo + (p << 12)), (q - p) << 12, PROT_READ | PROT_WRITE);
+                mprotect((void *)(uintptr_t)mlo, mhi - mlo, PROT_READ | PROT_WRITE);
                 r->broken = true;
                 fprintf(stderr, "[android] page write tracking: mprotect failed (%d), no new pages tracked\n", errno);
             } else {
                 wt_stat_protects++;
-                wt_stat_prot_pages += q - p;
+                wt_stat_prot_pages += (mhi - mlo) >> 12;
             }
         }
         p = q;
@@ -805,6 +839,7 @@ void plat_terminate(void) { _exit(0); }
 // the battery or most thermal sensors in /sys).
 static pthread_mutex_t g_ds_lock = PTHREAD_MUTEX_INITIALIZER;
 static PlatDeviceStats g_ds = {.batt_temp_c = -1, .batt_pct = -1, .thermal = -1, .headroom = -1};
+static atomic_int g_headroom_milli;
 
 JNIEXPORT void JNICALL Java_com_totkrecompandroid_TOTKRecompAndroidActivity_nativeDeviceStats(JNIEnv *env, jclass cls, jfloat batt_temp_c,
                                                                             jfloat batt_pct, jfloat watts, jint thermal,
@@ -817,6 +852,7 @@ JNIEXPORT void JNICALL Java_com_totkrecompandroid_TOTKRecompAndroidActivity_nati
     g_ds.thermal = thermal;
     g_ds.headroom = headroom;
     pthread_mutex_unlock(&g_ds_lock);
+    atomic_store_explicit(&g_headroom_milli, headroom >= 0.0f ? (int)(headroom * 1000.0f) : 0, memory_order_relaxed);
     extern void framepace_thermal_sample(int thermal, float headroom);  // (hle/framepace.c: 30 fps while hot)
     framepace_thermal_sample(thermal, headroom);
 }
@@ -1014,12 +1050,14 @@ static void topo_init(void) {
         g_topo.best / 1000, g_topo.n_big, g_topo.n_x4, g_topo.n_prime, g_topo.n_eff);
 }
 
-// LARECOMP_RENDER_AFFINITY=<0|off|big|1|prime|2|x4|3>
+// LARECOMP_RENDER_AFFINITY=<0|off|big|1|prime|2|x4|3> (default x4 on heterogeneous SoCs)
 static int render_affinity_mode(void) {
     static int mode = -1;
     if (mode < 0) {
+        pthread_once(&g_topo_once, topo_init);
         const char *e = getenv("LARECOMP_RENDER_AFFINITY");
-        if (!e || !*e || !strcmp(e, "0") || !strcmp(e, "off")) mode = 0;
+        if (!e || !*e) mode = g_topo.hetero ? 3 : 0;
+        else if (!strcmp(e, "0") || !strcmp(e, "off")) mode = 0;
         else if (!strcmp(e, "big") || !strcmp(e, "1")) mode = 1;
         else if (!strcmp(e, "prime") || !strcmp(e, "2")) mode = 2;
         else if (!strcmp(e, "x4") || !strcmp(e, "3")) mode = 3;
@@ -1028,11 +1066,116 @@ static int render_affinity_mode(void) {
     return mode;
 }
 
+typedef struct {
+    char name[280];
+    uint64_t num;
+} SaveBackupEntry;
+
+static bool parse_save_backup_name(const char *name, uint64_t *num_out) {
+    static const char prefix[] = "save_0.before-import";
+    size_t plen = sizeof(prefix) - 1;
+    if (strncmp(name, prefix, plen) != 0) return false;
+    if (name[plen] == '\0') { *num_out = 1; return true; }
+    if (name[plen] != '-') return false;
+    const char *p = name + plen + 1;
+    if (!*p) return false;
+    for (const char *c = p; *c; c++)
+        if (*c < '0' || *c > '9') return false;
+    errno = 0;
+    unsigned long long v = strtoull(p, NULL, 10);
+    if (errno == ERANGE) return false;
+    *num_out = (uint64_t)v;
+    return true;
+}
+
+static int cmp_save_backup_desc(const void *pa, const void *pb) {
+    const SaveBackupEntry *a = pa, *b = pb;
+    if (b->num != a->num) return b->num > a->num ? 1 : -1;
+    return strcmp(b->name, a->name);
+}
+
+static void prune_save_backups_in_dir(const char *save_dir, int keep) {
+    DIR *d = opendir(save_dir);
+    if (!d) return;
+    size_t n = 0, cap = 0;
+    SaveBackupEntry *ents = NULL;
+    for (struct dirent *e; (e = readdir(d));) {
+        uint64_t num = 0;
+        if (!parse_save_backup_name(e->d_name, &num)) continue;
+        if (strlen(e->d_name) >= sizeof ents[0].name) continue;
+        char full[1400];
+        int fn = snprintf(full, sizeof full, "%s/%s", save_dir, e->d_name);
+        if (fn < 0 || (size_t)fn >= sizeof full) continue;
+        struct stat st;
+        if (lstat(full, &st) != 0 || !S_ISDIR(st.st_mode)) continue;  // directories only; never files/symlinks
+        if (n == cap) {
+            size_t ncap = cap ? cap * 2 : 16;
+            SaveBackupEntry *ne = realloc(ents, ncap * sizeof *ents);
+            if (!ne) break;
+            ents = ne;
+            cap = ncap;
+        }
+        snprintf(ents[n].name, sizeof ents[n].name, "%s", e->d_name);
+        ents[n].num = num;
+        n++;
+    }
+    closedir(d);
+    if ((int)n <= keep) { free(ents); return; }
+    qsort(ents, n, sizeof *ents, cmp_save_backup_desc);
+    int removed = 0, failed = 0;
+    for (size_t i = (size_t)keep; i < n; i++) {
+        char full[1400];
+        int fn = snprintf(full, sizeof full, "%s/%s", save_dir, ents[i].name);
+        if (fn < 0 || (size_t)fn >= sizeof full) { failed++; continue; }
+        if (plat_remove_tree(full)) removed++;
+        else failed++;
+    }
+    if (removed || failed)
+        LOG("[android] save backups in %s: pruned %d, failed %d (kept newest %d)\n", save_dir, removed, failed, keep);
+    free(ents);
+}
+
+static pthread_once_t g_prune_saves_once = PTHREAD_ONCE_INIT;
+static void prune_save_backups_once(void) {
+    // Runs after rt_paths_init() so save_0.before-import* stays well below TOTKRecompAndroidActivity's < 100 cap.
+    const char *en = getenv("LARECOMP_PRUNE_SAVE_BACKUPS");
+    if (en && *en && atoi(en) == 0) return;
+    int keep = 5;
+    const char *ke = getenv("LARECOMP_SAVE_BACKUP_KEEP");
+    if (ke && *ke) {
+        int v = atoi(ke);
+        if (v >= 1 && v <= 90) keep = v;
+    }
+    const char *root = rt_data_root();
+    if (!root || !*root) return;
+    char dir[1400];
+    int dn = snprintf(dir, sizeof dir, "%s/save", root);
+    if (dn > 0 && (size_t)dn < sizeof dir) prune_save_backups_in_dir(dir, keep);
+    DIR *rd = opendir(root);
+    if (!rd) return;
+    for (struct dirent *e; (e = readdir(rd));) {
+        if (e->d_name[0] != 'v' || e->d_name[1] < '0' || e->d_name[1] > '9') continue;
+        bool digits = true;
+        for (const char *c = e->d_name + 1; *c; c++)
+            if (*c < '0' || *c > '9') { digits = false; break; }
+        if (!digits) continue;
+        char vdir[1200], sdir[1400];
+        int vn = snprintf(vdir, sizeof vdir, "%s/%s", root, e->d_name);
+        if (vn < 0 || (size_t)vn >= sizeof vdir) continue;
+        struct stat st;
+        if (lstat(vdir, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        int sn = snprintf(sdir, sizeof sdir, "%s/save", vdir);
+        if (sn > 0 && (size_t)sn < sizeof sdir) prune_save_backups_in_dir(sdir, keep);
+    }
+    closedir(rd);
+}
+
 // The render thread (vulkan/async.c, ours: no part of the game's job system that LARECOMP_PIN broke) on the fastest
 // cores. Left to the scheduler on a Galaxy Tab A9+ (Snapdragon 695: 2 x A78, 6 x A55) it sat on a little core,
 // 90 ms a frame translating the world, while the game's thread had a big one (2026-11-08). Default: on low RAM
 // (vulkan/exec.c vk_low_ram - the weak phones); LARECOMP_RENDER_BIG=1 / 0.
 void plat_render_thread_pin(void) {
+    pthread_once(&g_prune_saves_once, prune_save_backups_once);
     pthread_once(&g_topo_once, topo_init);
     int rmode = render_affinity_mode();
     if (rmode && g_topo.hetero) {
@@ -1070,7 +1213,8 @@ static int g_guest_mode, g_guest_prio_cut, g_guest_x4, g_guest_uclamp;
 static pthread_once_t g_guest_cfg_once = PTHREAD_ONCE_INIT;
 static void guest_cfg_init(void) {
     const char *e = getenv("LARECOMP_GUEST_AFFINITY");
-    if (!e || !*e || !strcmp(e, "0") || !strcmp(e, "off")) g_guest_mode = 0;
+    if (!e || !*e) g_guest_mode = 3;  // default prio (only active when g_topo.hetero)
+    else if (!strcmp(e, "0") || !strcmp(e, "off")) g_guest_mode = 0;
     else if (!strcmp(e, "big") || !strcmp(e, "1")) g_guest_mode = 1;
     else if (!strcmp(e, "x4") || !strcmp(e, "2")) g_guest_mode = 2;
     else if (!strcmp(e, "prio") || !strcmp(e, "3")) g_guest_mode = 3;
@@ -1083,6 +1227,7 @@ static void guest_cfg_init(void) {
 }
 void plat_guest_thread_init(int prio, int core) {
     (void)core;
+    pthread_once(&g_prune_saves_once, prune_save_backups_once);
     pthread_once(&g_guest_cfg_once, guest_cfg_init);
     if (!g_guest_mode && !g_guest_uclamp) return;
     pthread_once(&g_topo_once, topo_init);
@@ -1316,6 +1461,7 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
     // Target duration adjustment: default 20% margin (headroom for the governor to ramp clocks up before missing
     // vsync, target ~13.3 ms for 60 fps; LARECOMP_ADPF_MARGIN=n to change, =0 to disable; LARECOMP_ADPF_TARGET_US=n)
     // LARECOMP_ADPF_THERMAL=1: relax ADPF target at thermal level 1 (warm) / 2 (hot) to avoid X925 max-voltage heat.
+    // LARECOMP_ADPF_THERMAL=2: also use live thermal headroom (>= 0.40 -> 20 ms, >= 0.65 -> 25 ms) before status=2.
     static int target_override_us = -1, margin_pct = -1, max_extra = -1, split_extra = -1, adpf_therm = -1;
     if (target_override_us < 0) {
         const char *to = getenv("LARECOMP_ADPF_TARGET_US");
@@ -1327,18 +1473,23 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         if (max_extra < 0) max_extra = 0;
         if (max_extra > 16) max_extra = 16;
         split_extra = getenv("LARECOMP_ADPF_SPLIT_EXTRA") && atoi(getenv("LARECOMP_ADPF_SPLIT_EXTRA")) != 0;
-        adpf_therm = getenv("LARECOMP_ADPF_THERMAL") && atoi(getenv("LARECOMP_ADPF_THERMAL")) != 0;
+        const char *at = getenv("LARECOMP_ADPF_THERMAL");
+        adpf_therm = at && *at ? atoi(at) : 0;
     }
     int eff_margin = margin_pct;
     if (adpf_therm) {
         extern int framepace_thermal_level(void);
         int tl = framepace_thermal_level();
-        if (tl == 1) {
-            eff_margin = 0;
-            if (target_ns < 20000000ull) target_ns = 20000000ull;
-        } else if (tl >= 2) {
+        int hm = adpf_therm >= 2 ? atomic_load_explicit(&g_headroom_milli, memory_order_relaxed) : 0;
+        if (tl >= 2) {
             eff_margin = 0;
             if (target_ns < 33333333ull) target_ns = 33333333ull;
+        } else if (adpf_therm >= 2 && hm >= 650) {
+            eff_margin = 0;
+            if (target_ns < 25000000ull) target_ns = 25000000ull;
+        } else if (tl == 1 || (adpf_therm >= 2 && hm >= 400)) {
+            eff_margin = 0;
+            if (target_ns < 20000000ull) target_ns = 20000000ull;
         }
     }
     if (target_override_us > 0) target_ns = (uint64_t)target_override_us * 1000ull;

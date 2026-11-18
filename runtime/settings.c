@@ -10,6 +10,7 @@
 #ifdef __ANDROID__
 #include <SDL3/SDL.h>
 #include <sys/system_properties.h>
+#include <unistd.h>
 #endif
 
 #define SETTINGS_FILE settings_file()
@@ -240,9 +241,36 @@ void settings_reset_defaults(void) {
 #endif
 }
 
+#ifdef __ANDROID__
+static bool android_high_ram_mali(void) {
+    if (access("/dev/mali0", F_OK) != 0) return false;
+    long total_kb = 0;
+    FILE *mf = fopen("/proc/meminfo", "r");
+    if (mf) {
+        char buf[128];
+        while (fgets(buf, sizeof buf, mf))
+            if (sscanf(buf, "MemTotal: %ld kB", &total_kb) == 1) break;
+        fclose(mf);
+    }
+    return total_kb >= 14L * 1024 * 1024;
+}
+#endif
+
 void settings_load(void) {
     static bool loaded;
-    if (!g_have_defaults) g_defaults = g_settings, g_have_defaults = true;
+    if (!g_have_defaults) {
+#ifdef __ANDROID__
+        if (android_high_ram_mali()) {
+            g_settings.fps_mode = 4;   // 40/45 fps (matches user_crisp.ini; 120 Hz / 3 = 40 fps)
+            g_settings.sync_lag = false;
+        }
+        const char *dfps = getenv("LARECOMP_DEFAULT_FPS_MODE");
+        if (dfps && *dfps) g_settings.fps_mode = atoi(dfps);
+        const char *dlag = getenv("LARECOMP_DEFAULT_SYNC_LAG");
+        if (dlag && *dlag) g_settings.sync_lag = atoi(dlag) != 0;
+#endif
+        g_defaults = g_settings, g_have_defaults = true;
+    }
     if (loaded) return;
     loaded = true;
     FILE *f = fopen(SETTINGS_FILE, "r");

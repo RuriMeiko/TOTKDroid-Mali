@@ -398,9 +398,16 @@ static int c0_prio = -1, c0_yield_fast = -1, c0_host_yield = -1;
 static uint64_t c0_log_long_ns;
 static pthread_once_t c0_once = PTHREAD_ONCE_INIT;
 static void core0_init(void) {
+#ifdef __ANDROID__
+    enum { C0_PRIO_DEF = 1, C0_YIELD_DEF = 1 };
+#else
+    enum { C0_PRIO_DEF = 0, C0_YIELD_DEF = 0 };
+#endif
     c0_on = !getenv("LARECOMP_NO_CORE0");
-    c0_prio = getenv("LARECOMP_C0_PRIO") && atoi(getenv("LARECOMP_C0_PRIO")) != 0;
-    c0_yield_fast = getenv("LARECOMP_C0_YIELD_FAST") && atoi(getenv("LARECOMP_C0_YIELD_FAST")) != 0;
+    const char *cp = getenv("LARECOMP_C0_PRIO");
+    const char *cy = getenv("LARECOMP_C0_YIELD_FAST");
+    c0_prio = cp && *cp ? atoi(cp) != 0 : C0_PRIO_DEF;
+    c0_yield_fast = cy && *cy ? atoi(cy) != 0 : C0_YIELD_DEF;
     c0_host_yield = getenv("LARECOMP_HOST_YIELD") ? atoi(getenv("LARECOMP_HOST_YIELD")) : 0;
     const char *ll = getenv("LARECOMP_LOG_C0_LONG");
     if (ll && atoi(ll) > 0) c0_log_long_ns = (uint64_t)atoi(ll) * 1000000ull;

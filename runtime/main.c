@@ -2,6 +2,8 @@
 #include <SDL3/SDL.h>
 #ifdef __ANDROID__
 #include <SDL3/SDL_main.h>  // (main() becomes SDL_main, which SDLActivity runs)
+#include <sys/system_properties.h>
+#include <unistd.h>
 #endif
 #include <stdbool.h>
 #include <stdlib.h>
@@ -84,11 +86,27 @@ static void rtld_start_legacy(Cpu *c) {
     call_sym(c, "nnosQuickExit", true);
 }
 
+#ifdef __ANDROID__
+static bool g_ctor_bda;
+static bool android_want_mali_bda(void) {
+    const char *e = getenv("LARECOMP_MALI_BDA_HEAP");
+    if (e && *e) return atoi(e) != 0;
+    if (access("/dev/mali0", F_OK) != 0) return false;
+    char prop[PROP_VALUE_MAX] = {0};
+    __system_property_get("ro.soc.model", prop);
+    if (strcasestr(prop, "MT6991") || strcasestr(prop, "Dimensity 9400")) return true;
+    prop[0] = 0;
+    __system_property_get("ro.board.platform", prop);
+    return strcasestr(prop, "mt6991") != NULL;
+}
+#endif
+
 // Claim the guest address range before anything else can map there. The host allocator places
 // regions at random addresses in the same window; on a collision, re-exec for a fresh layout.
 __attribute__((constructor(101))) static void reserve_guest_space(void) {
 #ifdef __ANDROID__
-    bool want_bda = getenv("LARECOMP_MALI_BDA_HEAP") && atoi(getenv("LARECOMP_MALI_BDA_HEAP")) != 0;
+    bool want_bda = android_want_mali_bda();
+    g_ctor_bda = want_bda;
     uint64_t hi = want_bda ? GUEST_STATIC_HI : (GUEST_LO + 0x0320000000ull);
     g_heap_relocated = want_bda;
 #else
@@ -226,9 +244,9 @@ static void boot(const char *root) {
 #ifdef __ANDROID__
     g_heap_base = HEAP_BASE_DEFAULT;
     g_heap_max = HEAP_MAX_DEFAULT;
-    if (getenv("LARECOMP_MALI_BDA_HEAP") && atoi(getenv("LARECOMP_MALI_BDA_HEAP")) != 0) {
+    static bool fallback_reserved;
+    if (android_want_mali_bda()) {
         extern bool vk_prealloc_mali_heap(uint64_t *base_out, uint64_t *size_out);
-        static bool fallback_reserved;
         uint64_t hb = 0, hs = 0;
         if (vk_prealloc_mali_heap(&hb, &hs) && hb && hs >= 0x86000000ull) {
             g_heap_base = hb;
@@ -246,6 +264,12 @@ static void boot(const char *root) {
         }
     } else {
         g_heap_relocated = false;
+        // Constructor saw /dev/mali0 and skipped HEAP_BASE_DEFAULT before intent env LARECOMP_MALI_BDA_HEAP=0 arrived.
+        if (g_ctor_bda && !fallback_reserved) {
+            if (!plat_reserve_guest(HEAP_BASE_DEFAULT, HEAP_BASE_DEFAULT + HEAP_MAX_DEFAULT))
+                FATAL("cannot reserve fallback guest heap %#llx\n", (unsigned long long)HEAP_BASE_DEFAULT);
+            fallback_reserved = true;
+        }
     }
 #endif
     native_begin_boot();  // (Native game code: the game's own code runs, no totkgame.so - runtime/native.c)
