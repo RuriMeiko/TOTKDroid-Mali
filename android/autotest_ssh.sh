@@ -191,7 +191,7 @@ NEED_RESTORE=0
 
 sample_telemetry() {
     # Single adb shell invocation returning:
-    # SKIN CPU GPU BAT STATUS HEADROOM P0_KHZ P4_KHZ P7_KHZ
+    # SKIN CPU GPU BAT STATUS HEADROOM P0_KHZ P4_KHZ P7_KHZ CUR_MA VOL_MV
     adb_cmd shell '
         th=$(dumpsys thermalservice 2>/dev/null)
         st=$(printf "%s\n" "$th" | awk -F": " "/Thermal Status:/{print \$2; exit}")
@@ -201,7 +201,9 @@ sample_telemetry() {
         p0=$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq 2>/dev/null)
         p4=$(cat /sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq 2>/dev/null)
         p7=$(cat /sys/devices/system/cpu/cpufreq/policy7/scaling_cur_freq 2>/dev/null)
-        printf "%s %s %s %s %s %s\n" "${vals:-- - - -}" "${st:--}" "${hr:--}" "${p0:--}" "${p4:--}" "${p7:--}"
+        cma=$(cat /sys/class/power_supply/battery/current_now 2>/dev/null)
+        vmv=$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)
+        printf "%s %s %s %s %s %s %s %s\n" "${vals:-- - - -}" "${st:--}" "${hr:--}" "${p0:--}" "${p4:--}" "${p7:--}" "${cma:--}" "${vmv:--}"
     ' 2>/dev/null
 }
 
@@ -256,7 +258,7 @@ while :; do
     if [ -n "$lvl" ] && [ "$lvl" -lt "$MIN_BATT" ]; then
         echo "  battery $lvl% < $MIN_BATT%: charging (ac=$ac usb=$usb cur=$cur)"; sleep 60; continue
     fi
-    read -r skin cpu gpu bat tstat hr p0 p4 p7 < <(sample_telemetry)
+    read -r skin cpu gpu bat tstat hr p0 p4 p7 cur_ma vol_mv < <(sample_telemetry)
     if [[ $skin =~ ^[0-9.]+$ && $cpu =~ ^[0-9.]+$ ]] &&
         awk -v s="$skin" -v c="$cpu" -v S="$COOL_SKIN" -v C="$COOL_CPU" 'BEGIN{exit !(s <= S && c <= C)}'; then
         break
@@ -302,7 +304,7 @@ fi
 
 adb_cmd shell "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard" >/dev/null 2>&1 || true
 adb_cmd shell "am start -n '$ACT' --es env '$ENV' $HOTLIB_ARG" >/dev/null
-echo "t skin cpu gpu bat status headroom p0_khz p4_khz p7_khz" > "$RUN.thermal"
+echo "t skin cpu gpu bat status headroom p0_khz p4_khz p7_khz cur_ma vol_mv" > "$RUN.thermal"
 : > "$RUN.threads"
 
 start_s=$(date +%s)
