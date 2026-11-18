@@ -4409,7 +4409,7 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
                         static int inplace_nobreak = -1;
                         if (inplace_nobreak < 0) {
                             const char *nb = getenv("LARECOMP_VK_INPLACE_NOBREAK");
-                            inplace_nobreak = (!nb || atoi(nb) != 0) && !g_vk.dyn_render && vk_roaa_on();
+                            inplace_nobreak = nb && atoi(nb) != 0 && !g_vk.dyn_render && vk_roaa_on();
                         }
                         if (!inplace_nobreak && in_pass && !st.rt_dirty && (pass_written & bit))
                             st.rt_dirty = true, stat_inplace_breaks++, prof_dirty[0]++;
@@ -5145,7 +5145,7 @@ static bool ubo_direct(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out
         on = e ? (atoi(e) != 0 ? 1 : 0) : -1;
     }
     extern int vk_ab(const char *what);
-    bool en = on == 1 || AB("ubo") == 1;
+    bool en = on == 1 || (on < 0 && gmem_mali_bda) || AB("ubo") == 1;
     if (!en || !gmem_placed || !gmem_buf || addr < HEAP_BASE || addr + size > HEAP_BASE + gmem_size) return false;
     uint64_t off = addr - HEAP_BASE;
     if ((off & (g_vk.props.limits.minUniformBufferOffsetAlignment - 1)) || size > g_vk.props.limits.maxUniformBufferRange)
@@ -5682,6 +5682,7 @@ bool vk_mali_bda_heap_wanted(void) {
     const char *e = getenv("LARECOMP_MALI_BDA_HEAP");
     if (e) return atoi(e) != 0;
 #ifdef __ANDROID__
+    if (!g_vk.props.vendorID) return true;  // pre-init check from vk_prealloc_mali_heap(); confirmed after ui_window_init()
     return g_vk.props.vendorID == 0x13B5 && strstr(g_vk.props.deviceName, "G925") != NULL;
 #else
     return false;
@@ -5963,6 +5964,10 @@ bool vk_prealloc_mali_heap(uint64_t *base_out, uint64_t *size_out) {
     mali_prealloc_busy = true;
     ui_window_init();
     mali_prealloc_busy = false;
+    if (!vk_mali_bda_heap_wanted()) {
+        plat_write_tracking_enable(ALIAS_BASE, ALIAS_BASE + ALIAS_SIZE);
+        return false;
+    }
     if (gmem_buf && gmem_mali_bda) {
         *base_out = HEAP_BASE;
         *size_out = gmem_size;

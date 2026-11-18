@@ -1267,6 +1267,10 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
             }
         }
     }
+    if (b->uploaded && b->dynamic && !always_full && !restyle && !periodic && total <= (1u << 20)) {
+        prof_tex_snap_bytes += total;
+        if (texture_unchanged(b, mem, total)) return;
+    }
     bool fast = tex_fast_hash();  // (runtime/nvn/tex_hash.h; LARECOMP_TEX_FASTHASH=0: the previous hashes)
     // A large dynamic texture seen unchanged DYN_CALM full hashes in a row: hashed whole only every dyn_every frames
     // (spread by its address), and sampled in between - a sample that differs hashes it whole at once. Without page
@@ -1288,7 +1292,7 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     if (calm_linear < 0) calm_linear = getenv("LARECOMP_TEX_CALM_LINEAR") && atoi(getenv("LARECOMP_TEX_CALM_LINEAR"));
     if (calm_min_kb < 0) {
         const char *e = getenv("LARECOMP_TEX_CALM_MIN_KB");
-        calm_min_kb = e && atoi(e) > 0 ? atoi(e) : (g_vk.props.vendorID == 0x13B5 ? 256 : 2048);
+        calm_min_kb = e && atoi(e) > 0 ? atoi(e) : (g_vk.props.vendorID == 0x13B5 ? 1024 : 2048);
     }
     uint64_t calm_min = (uint64_t)calm_min_kb << 10;
     extern int vk_ab(const char *what);
@@ -1297,14 +1301,6 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     if (calm && (frame + ((uintptr_t)b >> 6)) % (uint64_t)dyn_every && tex_hash_sample(mem, total) == b->dyn_sample) {
         prof_tex_calm_bytes += total;
         return;
-    }
-    if (b->uploaded && b->dynamic && !always_full && !restyle && !periodic && total <= (1u << 20)) {
-        prof_tex_snap_bytes += total;
-        if (texture_unchanged(b, mem, total)) {
-            if (fast && total >= calm_min && !(t->flags & 0x10))
-                b->same_run = b->same_run < 0xFFFF ? b->same_run + 1 : b->same_run;
-            return;
-        }
     }
     if (!full && !restyle) {
         prof_tex_samples++;

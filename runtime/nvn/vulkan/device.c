@@ -1410,7 +1410,7 @@ bool vk_roaa_on(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("LARECOMP_VK_RASTER_ORDER");
-        on = g_vk.roaa_color && (e ? atoi(e) != 0 : g_vk.props.vendorID == 0x13B5);
+        on = g_vk.roaa_color && e && atoi(e) != 0;
     }
     return on;
 }
