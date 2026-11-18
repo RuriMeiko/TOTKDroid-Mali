@@ -92,12 +92,19 @@ static bool in_event(void) {
 
 int framepace_target(void) {
     static int forced = -2, movie = -2, menu = -2, event = -2;
-    if (forced == -2) forced = env_int("LARECOMP_FPS", -1);
+    if (forced == -2) {
+        forced = env_int("LARECOMP_FPS", -1);
+        if (forced < 0) forced = env_int("LARECOMP_TARGET_FPS", -1);
+    }
     if (movie == -2) movie = env_int("LARECOMP_MOVIE_FPS", 30);
     if (menu == -2) menu = env_int("LARECOMP_MENU_FPS", 30);
     if (event == -2) event = env_int("LARECOMP_EVENT_FPS", 30);
     // (Video > Frame rate: 30, 60; Auto is 60 here - the clock follows whatever the frames really take)
-    int fps = forced >= 0 ? forced : g_settings.fps_mode == 1 ? 30 : 60;
+    int fps = forced >= 0 ? forced : g_settings.fps_mode == 1 ? 30 : g_settings.fps_mode == 3 ? 20 : 60;
+    if (forced < 0 && g_settings.fps_mode == 4) {
+        extern int vk_between_fps(void);
+        fps = vk_between_fps();
+    }
     if (movie > 0 && __atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) > 0 && (fps == 0 || fps > movie)) fps = movie;
     if (menu > 0 && (fps == 0 || fps > menu) && in_menu()) fps = menu;
     if (event > 0 && (fps == 0 || fps > event) && in_event()) fps = event;
@@ -213,4 +220,155 @@ void rt_vfr_update(uint64_t vfr) {
         LOG("[framepace] target %d fps, %.2f ms since the last update (avg %.2f), ratio %.3f, interval %u, owed "
             "%.2f ms%s%s\n", framepace_target(), s * 1e3, smooth * 1e3, ratio, iv, (real - given) * 1e3,
             paused ? ", paused" : "", g_movie_playing > 0 ? ", movie" : "");
+}
+
+// ---- thermal cap (after BOTWRecompAndroid's 0.4.1 / totk-android's thermal_step): at 45 / 60 fps the phone heats
+// until Android lowers its clocks (a Mali-G925 reached 80-90 C in 2.5 minutes at 45 fps), and the frame rate then
+// wanders; held at 30 it runs steadier, cooler and on less power. Android's own reading once a second
+// (platform/android.c nativeDeviceStats): thermal status at THERMAL_AT or worse (default MODERATE, 2 - ColorOS reports
+// it at a ~43 C skin) or the 10 s headroom forecast at 0.95 or more -> the frame rate setting held at 30; back after 30
+// readings in a row below both (status under the line, headroom under 0.85). Only from the 60 and 45 fps modes. The
+// player's choice stays the one saved (settings.c: framepace_user_fps_mode). LARECOMP_THERMAL_CAP=0: off;
+// LARECOMP_THERMAL_AT=<n>: another status line.
+static volatile int g_thermal_hot;     // (1: capped now)
+static volatile int g_thermal_level;   // (0: cool, 1: warm proactive backoff, 2: hot cap)
+static int g_thermal_saved = -1;       // (the player's mode while capped)
+static int g_thermal_applied = -1;     // (the mode applied by the thermal cap)
+int framepace_user_fps_mode(void) {
+    return g_thermal_hot && g_thermal_saved >= 0 && g_settings.fps_mode == g_thermal_applied ? g_thermal_saved : g_settings.fps_mode;
+}
+bool framepace_thermal_capped(void) { return g_thermal_hot && g_thermal_saved >= 0; }
+int framepace_thermal_level(void) { return __atomic_load_n(&g_thermal_level, __ATOMIC_RELAXED); }
+void framepace_thermal_sample(int thermal, float headroom) {
+    static int on = -1, at = -1, step_mode = -1, warm_at = -1, no30 = -1, cool_need = -1;
+    static float warm_hr = -1, hot_hr = -1;
+    if (on < 0) {
+        on = !getenv("LARECOMP_THERMAL_CAP") || atoi(getenv("LARECOMP_THERMAL_CAP")) != 0;
+        at = getenv("LARECOMP_THERMAL_AT") ? atoi(getenv("LARECOMP_THERMAL_AT")) : 2;
+        step_mode = getenv("LARECOMP_THERMAL_STEP") && atoi(getenv("LARECOMP_THERMAL_STEP")) != 0;
+        warm_at = getenv("LARECOMP_THERMAL_WARM_AT") ? atoi(getenv("LARECOMP_THERMAL_WARM_AT")) : 1;
+        const char *wh = getenv("LARECOMP_THERMAL_WARM_HR");
+        warm_hr = wh && *wh ? (float)atof(wh) : 0.75f;
+        const char *hh = getenv("LARECOMP_THERMAL_HOT_HR");
+        hot_hr = hh && *hh ? (float)atof(hh) : 0.88f;
+        no30 = getenv("LARECOMP_THERMAL_NO30") && atoi(getenv("LARECOMP_THERMAL_NO30")) != 0;
+        cool_need = getenv("LARECOMP_THERMAL_COOL_N") ? atoi(getenv("LARECOMP_THERMAL_COOL_N")) : 20;
+        if (cool_need < 1) cool_need = 1;
+    }
+    if (!on) return;
+    static uint64_t last_ns;
+    static int cool;
+    uint64_t now = plat_now_ns();
+    if (last_ns && now - last_ns > 2000000000ull) cool = 0;
+    last_ns = now;
+    if (g_thermal_hot && g_settings.fps_mode != g_thermal_applied) {
+        // The player picked another frame rate in the menu while capped: don't clobber it later.
+        g_thermal_hot = 0;
+        g_thermal_saved = -1;
+        g_thermal_applied = -1;
+        cool = 0;
+    }
+    {   // (every 30 readings: what Android says, to tune the line - android/autotest.sh logs)
+        static unsigned n;
+        if (n++ % 30 == 0)
+            LOG("[thermal] status %d, headroom %.2f, lvl %d%s\n", thermal, headroom, g_thermal_level,
+                g_thermal_hot ? ", capped" : "");
+    }
+    bool have_hr = headroom >= 0.0f;
+    int sev_at = at > 3 ? at : 3;
+    if (!step_mode) {
+        // On Android 12+ where headroom is available, USB charging can report status 2 (MODERATE) while
+        // real SoC headroom is ~0.45-0.55; require headroom >= 0.88 (or status >= 3 SEVERE) to cap to 30 fps.
+        bool hot = (thermal >= sev_at) || (have_hr ? (headroom >= hot_hr || (thermal >= at && headroom >= 0.85f)) : (thermal >= at));
+        bool cold = (thermal >= 0 && thermal < sev_at) && (have_hr ? (headroom < 0.80f) : (thermal < at));
+        if (hot) {
+            cool = 0;
+            __atomic_store_n(&g_thermal_level, 2, __ATOMIC_RELAXED);
+            if (!g_thermal_hot && (g_settings.fps_mode == 2 || g_settings.fps_mode == 4)) {
+                g_thermal_saved = g_settings.fps_mode;
+                g_settings.fps_mode = 1;
+                g_thermal_applied = 1;
+                g_thermal_hot = 1;
+                LOG("[framepace] the phone is hot (thermal status %d, headroom %.2f): 30 fps until it cools\n", thermal, headroom);
+            }
+        } else if (cold && g_thermal_hot && ++cool >= 30) {
+            if (g_settings.fps_mode == 1 && g_thermal_saved >= 0) g_settings.fps_mode = g_thermal_saved;  // (unless changed meanwhile)
+            g_thermal_hot = 0, cool = 0, g_thermal_saved = -1, g_thermal_applied = -1;
+            __atomic_store_n(&g_thermal_level, 0, __ATOMIC_RELAXED);
+            LOG("[framepace] the phone has cooled (thermal status %d, headroom %.2f): the chosen frame rate again\n", thermal, headroom);
+        } else if (cold && !g_thermal_hot) {
+            __atomic_store_n(&g_thermal_level, 0, __ATOMIC_RELAXED);
+        }
+        return;
+    }
+
+    // Proactive multi-step governor (LARECOMP_THERMAL_STEP=1):
+    //   level 0 (cool): full performance (user fps_mode, full ADPF/X925)
+    //   level 1 (warm): headroom >= 0.75 (or status >= warm_at when no headroom) -> 40/45 (mode 4) + ADPF/X925 backoff
+    //   level 2 (hot):  thermal >= 3 (SEVERE) or headroom >= 0.88 -> 30 fps (mode 1 unless LARECOMP_THERMAL_NO30=1)
+    bool hot2 = (thermal >= sev_at) || (have_hr ? (headroom >= hot_hr || (thermal >= at && headroom >= 0.85f)) : (thermal >= at));
+    bool warm1 = (thermal >= 3) || (have_hr ? (headroom >= warm_hr) : (thermal >= warm_at));
+    bool cool1 = (thermal >= 0 && thermal < sev_at) && (have_hr ? (headroom < hot_hr - 0.08f) : (thermal < at));
+    bool cool0 = (thermal >= 0 && thermal < sev_at) && (have_hr ? (headroom < warm_hr - 0.10f) : (thermal < warm_at));
+    int lvl = __atomic_load_n(&g_thermal_level, __ATOMIC_RELAXED);
+
+    if (hot2) {
+        cool = 0;
+        if (lvl < 2) {
+            __atomic_store_n(&g_thermal_level, 2, __ATOMIC_RELAXED);
+            if (!no30 && (g_settings.fps_mode == 0 || g_settings.fps_mode == 2 || g_settings.fps_mode == 4)) {
+                if (!g_thermal_hot) g_thermal_saved = g_settings.fps_mode;
+                g_settings.fps_mode = 1;
+                g_thermal_applied = 1;
+                g_thermal_hot = 1;
+                LOG("[framepace] thermal step 2 (status %d, headroom %.2f): 30 fps\n", thermal, headroom);
+            } else {
+                LOG("[framepace] thermal step 2 (status %d, headroom %.2f): CPU/ADPF backoff (keeping mode %d)\n",
+                    thermal, headroom, g_settings.fps_mode);
+            }
+        }
+    } else if (warm1) {
+        if (lvl == 2 && cool1 && ++cool >= cool_need) {
+            cool = 0;
+            __atomic_store_n(&g_thermal_level, 1, __ATOMIC_RELAXED);
+            if (g_thermal_hot && g_thermal_applied == 1) {
+                if (g_thermal_saved == 4) {
+                    g_settings.fps_mode = 4;
+                    g_thermal_hot = 0;
+                    g_thermal_saved = -1;
+                    g_thermal_applied = -1;
+                } else {
+                    g_settings.fps_mode = 4;
+                    g_thermal_applied = 4;
+                }
+            }
+            LOG("[framepace] thermal step 2 -> 1 (status %d, headroom %.2f): 40/45 fps\n", thermal, headroom);
+        } else if (lvl == 0) {
+            cool = 0;
+            __atomic_store_n(&g_thermal_level, 1, __ATOMIC_RELAXED);
+            if (!g_thermal_hot && (g_settings.fps_mode == 0 || g_settings.fps_mode == 2)) {
+                g_thermal_saved = g_settings.fps_mode;
+                g_settings.fps_mode = 4;
+                g_thermal_applied = 4;
+                g_thermal_hot = 1;
+                LOG("[framepace] thermal step 1 (status %d, headroom %.2f): proactive 40/45 fps\n", thermal, headroom);
+            } else {
+                LOG("[framepace] thermal step 1 (status %d, headroom %.2f): proactive CPU/ADPF backoff\n", thermal, headroom);
+            }
+        } else if (lvl == 2) {
+            cool = 0;
+        }
+    } else if (lvl > 0 && cool0 && ++cool >= cool_need) {
+        cool = 0;
+        if (lvl == 2 && !cool1) return;
+        __atomic_store_n(&g_thermal_level, 0, __ATOMIC_RELAXED);
+        if (g_thermal_hot && g_thermal_saved >= 0 && g_settings.fps_mode == g_thermal_applied)
+            g_settings.fps_mode = g_thermal_saved;
+        g_thermal_hot = 0;
+        g_thermal_saved = -1;
+        g_thermal_applied = -1;
+        LOG("[framepace] thermal step -> 0 cooled (status %d, headroom %.2f): full pace\n", thermal, headroom);
+    } else if (lvl > 0 && !cool0) {
+        cool = 0;
+    }
 }

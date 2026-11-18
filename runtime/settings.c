@@ -403,7 +403,11 @@ void settings_save(void) {
 #endif
 #ifdef __ANDROID__
     fprintf(f, "touch_controls = %d\n", g_settings.touch_controls);
-    fprintf(f, "frame_rate = %s\n", g_settings.fps_mode == 1 ? "30" : g_settings.fps_mode == 2 ? "60" : g_settings.fps_mode == 3 ? "20" : g_settings.fps_mode == 4 ? "45" : "auto");
+    {   // (the player's choice, not the thermal cap's 30: hle/framepace.c)
+        extern int framepace_user_fps_mode(void);
+        int fm = framepace_user_fps_mode();
+        fprintf(f, "frame_rate = %s\n", fm == 1 ? "30" : fm == 2 ? "60" : fm == 3 ? "20" : fm == 4 ? "45" : "auto");
+    }
     fprintf(f, "shader_int32 = %d\nsync_lag = %d\nfiles_in_place = %d\nnative_code = %d\n", g_settings.shader_int32,
             g_settings.sync_lag, g_settings.files_in_place, g_settings.native_code);
     static const char *const tri[] = {"auto", "0", "1"};  // (-1 / 0 / 1)

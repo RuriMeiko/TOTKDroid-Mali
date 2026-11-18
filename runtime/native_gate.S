@@ -12,10 +12,20 @@
     .text
     .p2align 4
 
-// The calling thread's Cpu from TPIDR_EL0 (native.c g_native_tab, the same hash and probing): into \rd; \rt, \rk
-// clobbered. No flags touched.
+// The calling thread's Cpu from TPIDR_EL0 into \rd; \rt, \rk clobbered. No flags touched.
+// Fast path reads g_native_tls_offs[2] = {off1, off2} via direct Bionic TLS slot; negative off1 falls back to g_native_tab.
 .macro CPU_LOOKUP rd, rt, rk
+    adrp \rk, g_native_tls_offs
+    ldr \rk, [\rk, :lo12:g_native_tls_offs]
+    sbfx \rd, \rk, #0, #32
+    tbnz \rd, #63, 3f
     mrs \rt, tpidr_el0
+    ldr \rd, [\rt, \rd]
+    asr \rk, \rk, #32
+    tbnz \rk, #63, 9f
+    ldr \rd, [\rd, \rk]
+    b 9f
+3:  mrs \rt, tpidr_el0
     eor \rd, \rt, \rt, lsr #12
     ubfx \rd, \rd, #12, #12
     adrp \rk, g_native_tab
@@ -27,13 +37,17 @@
     add \rd, \rd, #16
     b 1b
 2:  ldr \rd, [\rd, #8]
+9:
 .endm
 
-.macro SAVE_X0_15 c
+.macro SAVE_X0_7 c
     stp x0, x1, [\c, #0]
     stp x2, x3, [\c, #16]
     stp x4, x5, [\c, #32]
     stp x6, x7, [\c, #48]
+.endm
+.macro SAVE_X0_15 c
+    SAVE_X0_7 \c
     stp x8, x9, [\c, #64]
     stp x10, x11, [\c, #80]
     stp x12, x13, [\c, #96]
@@ -90,8 +104,10 @@
     add \t, \c, #C_V
     ldp q0, q1, [\t, #0]
     ldp q2, q3, [\t, #32]
+.if \n > 4
     ldp q4, q5, [\t, #64]
     ldp q6, q7, [\t, #96]
+.endif
 .if \n > 8
     ldp q8, q9, [\t, #128]
     ldp q10, q11, [\t, #160]
@@ -315,4 +331,44 @@ native_hle_gate:
     LOAD_GUEST_X x16
     ret
     .size native_hle_gate, .-native_hle_gate
+
+// Fast HLE gate (LARECOMP_FAST_GATE=1, default): saves guest AAPCS64 argument/callee-saved state on entry
+// (skipping caller-saved scratch x8..x15), and on normal return relies on AAPCS64 host preservation of x20..x29
+// while reloading only return registers (x0..x1, q0..q3), NZCV, x18, x19, and x30.
+    .globl native_hle_gate_fast
+    .hidden native_hle_gate_fast
+    .type native_hle_gate_fast, %function
+native_hle_gate_fast:
+    sub sp, sp, #32
+    str x17, [sp]
+    str x15, [sp, #8]
+    CPU_LOOKUP x16, x17, x15
+    ldr x15, [sp, #8]
+    SAVE_X0_7 x16
+    SAVE_X18_29 x16
+    str x30, [x16, #240]
+    add x0, sp, #32
+    str x0, [x16, #C_SP]
+    mrs x0, nzcv
+    str x0, [x16, #C_NZCV]
+    SAVE_Q 8, x16, x0
+    mov x19, x16
+    ldr w1, [sp]
+    ldr x18, [x19, #C_HOST_X18]
+    ldr x0, [x19, #C_HOST_SP]
+    mov sp, x0
+    mov x0, x19
+    bl native_hle_c
+    mov x16, x19
+    ldr x0, [x16, #C_SP]
+    mov sp, x0
+    ldr x0, [x16, #C_NZCV]
+    msr nzcv, x0
+    LOAD_Q 4, x16, x0
+    ldr x30, [x16, #240]
+    ldr x18, [x16, #144]
+    ldr x19, [x16, #152]
+    ldp x0, x1, [x16, #0]
+    ret
+    .size native_hle_gate_fast, .-native_hle_gate_fast
 #endif

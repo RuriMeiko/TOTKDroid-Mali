@@ -318,7 +318,7 @@ void rt_fatal_trace(void) {
         if (!walked++) {
             uint64_t fp = c->x[29];
             fprintf(stderr, "guest frames:");
-            for (int i = 0; i < 24 && fp >= GUEST_LO && fp + 16 <= GUEST_HI && !(fp & 7); i++) {
+            for (int i = 0; i < 24 && rt_in_guest(fp, 16) && !(fp & 7); i++) {
                 uint64_t next = *(const uint64_t *)(uintptr_t)fp, ret = *(const uint64_t *)(uintptr_t)(fp + 8);
                 fprintf(stderr, " %llx", (unsigned long long)ret);
                 if (next <= fp) break;
@@ -337,9 +337,9 @@ void rt_fatal_trace(void) {
         unsigned long long off = 0, len = 0, deref = ~0ull;
         if (e && sscanf(e, "%u:%llx:%llx:%llx", &reg, &off, &len, &deref) >= 3 && reg < 31) {
             uint64_t base = c->x[reg];
-            if (deref != ~0ull && base >= GUEST_LO && base + deref < GUEST_HI) base = *(const uint64_t *)(uintptr_t)(base + deref);
+            if (deref != ~0ull && rt_in_guest(base, deref + 8)) base = *(const uint64_t *)(uintptr_t)(base + deref);
             fprintf(stderr, "guest memory at %llx + %#llx:\n", (unsigned long long)base, off);
-            for (unsigned long long k = 0; k < len && base + off + k + 8 <= GUEST_HI && base + off >= GUEST_LO; k += 8)
+            for (unsigned long long k = 0; k < len && rt_in_guest(base + off + k, 8); k += 8)
                 fprintf(stderr, "  +%#06llx %016llx\n", off + k, (unsigned long long)*(const uint64_t *)(uintptr_t)(base + off + k));
         }
     }

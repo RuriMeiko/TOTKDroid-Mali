@@ -7,12 +7,14 @@
 #include <ctype.h>
 #include <math.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "../hle.h"
 #include "../nvn/nvn.h"
 #include "../nvn/renderer.h"
+#include "../platform.h"
 #include "../settings.h"
 #include "../input_bind.h"
 
@@ -122,17 +124,9 @@ static bool test_event(const SDL_Event *e) {
 }
 
 // Scripted test runs ignore the user's own input (a key or stick touched while a test drives Link spoils it):
-// LARECOMP_NO_USER_INPUT=1, on by default whenever LARECOMP_INPUT is set
-// (or LARECOMP_HOST_INPUT / LARECOMP_BIND_TEST; LARECOMP_NO_USER_INPUT=0 lets it through again).
-bool input_user_blocked(const SDL_Event *e) {
-    static int on = -1;
-    if (on < 0) {
-        const char *v = getenv("LARECOMP_NO_USER_INPUT");
-        on = v ? atoi(v) != 0 : (getenv("LARECOMP_INPUT") || getenv("LARECOMP_HOST_INPUT") || getenv("LARECOMP_BIND_TEST"));
-        if (on) LOG("[input] scripted run: keyboard, mouse and controllers ignored\n");
-    }
-    if (!on) return false;
-    if (test_event(e)) return false;  // (LARECOMP_HOST_INPUT type: / sdlkey: / sdlpad: - the test's own presses)
+static _Atomic bool g_replay_active;
+
+static bool is_user_input_event(const SDL_Event *e) {
     switch (e->type) {
     case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: case SDL_EVENT_TEXT_INPUT: case SDL_EVENT_TEXT_EDITING:
     case SDL_EVENT_MOUSE_MOTION: case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP:
@@ -144,6 +138,25 @@ bool input_user_blocked(const SDL_Event *e) {
     default:
         return false;
     }
+}
+
+// LARECOMP_NO_USER_INPUT=1, on by default whenever LARECOMP_INPUT is set
+// (or LARECOMP_HOST_INPUT / LARECOMP_BIND_TEST; LARECOMP_NO_USER_INPUT=0 lets it through again).
+// When LARECOMP_INPUT_RECORD is active, live user input stays enabled unless LARECOMP_NO_USER_INPUT=1.
+bool input_user_blocked(const SDL_Event *e) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("LARECOMP_NO_USER_INPUT");
+        const char *rec = getenv("LARECOMP_INPUT_RECORD");
+        if (v) on = atoi(v) != 0;
+        else if (rec && *rec) on = 0;
+        else on = (getenv("LARECOMP_INPUT") || getenv("LARECOMP_HOST_INPUT") || getenv("LARECOMP_BIND_TEST"));
+        if (on) LOG("[input] scripted run: keyboard, mouse and controllers ignored\n");
+    }
+    bool block = on || atomic_load_explicit(&g_replay_active, memory_order_relaxed);
+    if (!block) return false;
+    if (test_event(e)) return false;  // (LARECOMP_HOST_INPUT type: / sdlkey: / sdlpad: - the test's own presses)
+    return is_user_input_event(e);
 }
 
 // Controller family for the button prompts (runtime/nvn/texpatch.c): 0 Nintendo / other / none, 1 Xbox, 2 PlayStation.
@@ -359,9 +372,151 @@ static void host_test_frame(uint64_t frame) {
     }
 }
 
+static int32_t clamp_axis(int32_t v) { return v > 32767 ? 32767 : v < -32767 ? -32767 : v; }
+
+typedef struct {
+    uint64_t ms, b;
+    int32_t lx, ly, rx, ry;
+} InputTraceEv;
+
+static FILE *g_rec_f;
+static uint64_t g_rec_t0_ns, g_rep_t0_ns;
+static int g_rec_count;
+static bool g_rec_started, g_rep_started;
+static InputTraceEv *g_rep_evs;
+static size_t g_rep_n, g_rep_cap, g_rep_idx;
+
+static uint64_t trace_start_frame(void) {
+    static int init;
+    static uint64_t f = 850;
+    if (!init) {
+        init = 1;
+        const char *e = getenv("LARECOMP_INPUT_START_FRAME");
+        if (e && *e) f = (uint64_t)strtoull(e, NULL, 10);
+    }
+    return f;
+}
+
+static void trace_init_once(void) {
+    static int init;
+    if (init) return;
+    init = 1;
+    const char *rec = getenv("LARECOMP_INPUT_RECORD");
+    const char *rep = getenv("LARECOMP_INPUT_REPLAY");
+    if (rec && *rec) {
+        g_rec_f = fopen(rec, "w");
+        if (g_rec_f) {
+            fprintf(g_rec_f, "# totk_input v1\n");
+            fflush(g_rec_f);
+            LOG("[input] record -> %s (start frame %llu)\n", rec, (unsigned long long)trace_start_frame());
+        } else {
+            LOG("[input] failed to open record file %s\n", rec);
+        }
+    } else if (rep && *rep) {
+        FILE *f = fopen(rep, "r");
+        if (!f) {
+            LOG("[input] failed to open replay file %s\n", rep);
+            return;
+        }
+        char line[256];
+        while (fgets(line, sizeof line, f)) {
+            if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
+            unsigned long long ms = 0, b = 0;
+            int lx = 0, ly = 0, rx = 0, ry = 0;
+            if (sscanf(line, "%llu %llx %d %d %d %d", &ms, &b, &lx, &ly, &rx, &ry) != 6) continue;
+            if (g_rep_n == g_rep_cap) {
+                size_t ncap = g_rep_cap ? g_rep_cap * 2 : 512;
+                InputTraceEv *p = realloc(g_rep_evs, ncap * sizeof *p);
+                if (!p) break;
+                g_rep_evs = p;
+                g_rep_cap = ncap;
+            }
+            g_rep_evs[g_rep_n++] = (InputTraceEv){(uint64_t)ms, (uint64_t)b, lx, ly, rx, ry};
+        }
+        fclose(f);
+        LOG("[input] replay <- %s (%zu samples, start frame %llu)\n", rep, g_rep_n,
+            (unsigned long long)trace_start_frame());
+    }
+}
+
 static uint64_t g_pad_obj;
 volatile int g_inject_plus;  // frames to hold Plus for the game (movie.c: A/B skip a skippable movie)
-RT_ON_RESET(input_reboot_reset) { g_pad_obj = 0; g_inject_plus = 0; }  // (reboot: the controller object was guest memory)
+RT_ON_RESET(input_reboot_reset) {
+    g_pad_obj = 0;
+    g_inject_plus = 0;
+    if (g_rec_f) fflush(g_rec_f);
+    g_rec_started = false;
+    g_rep_started = false;
+    g_rep_idx = 0;
+    atomic_store_explicit(&g_replay_active, false, memory_order_relaxed);
+}  // (reboot: the controller object was guest memory)
+
+// Forward decls for Android touch globals used below
+#ifdef __ANDROID__
+extern _Atomic uint64_t g_touch_buttons;  // runtime/ui/touch_controls.mm: the on-screen controls
+extern _Atomic int32_t g_touch_lx, g_touch_ly, g_touch_rx, g_touch_ry;
+#define TOUCH_BUTTONS g_touch_buttons
+#define TOUCH_LX g_touch_lx
+#define TOUCH_LY g_touch_ly
+#define TOUCH_RX g_touch_rx
+#define TOUCH_RY g_touch_ry
+#else
+#define TOUCH_BUTTONS 0
+#define TOUCH_LX 0
+#define TOUCH_LY 0
+#define TOUCH_RX 0
+#define TOUCH_RY 0
+#endif
+
+bool menu_input_captured(void);  // runtime/ui/menu.mm: overlay menu or name entry up (it has the keys / pad)
+
+static void trace_step_frame(uint64_t frame) {
+    trace_init_once();
+    if (!g_rec_f && !g_rep_n) return;
+    uint64_t sf = trace_start_frame();
+    if (frame < sf) return;
+    uint64_t now = plat_now_ns();
+    if (g_rep_n) {
+        atomic_store_explicit(&g_replay_active, true, memory_order_relaxed);
+        if (!g_rep_started) {
+            g_rep_started = true;
+            g_rep_t0_ns = now;
+            g_rep_idx = 0;
+            LOG("[input] replay started at frame %llu (%zu samples)\n", (unsigned long long)frame, g_rep_n);
+        }
+        uint64_t elapsed_ms = (now - g_rep_t0_ns) / 1000000ull;
+        while (g_rep_idx + 1 < g_rep_n && g_rep_evs[g_rep_idx + 1].ms <= elapsed_ms) g_rep_idx++;
+        if (elapsed_ms > g_rep_evs[g_rep_n - 1].ms + 500) {
+            script_buttons = 0;
+            script_lx = script_ly = script_rx = script_ry = 0;
+        } else {
+            const InputTraceEv *ev = &g_rep_evs[g_rep_idx];
+            script_buttons = ev->b;
+            script_lx = ev->lx;
+            script_ly = ev->ly;
+            script_rx = ev->rx;
+            script_ry = ev->ry;
+        }
+        return;
+    }
+    if (g_rec_f) {
+        if (!g_rec_started) {
+            g_rec_started = true;
+            g_rec_t0_ns = now;
+            LOG("[input] recording started at frame %llu\n", (unsigned long long)frame);
+        }
+        uint64_t elapsed_ms = (now - g_rec_t0_ns) / 1000000ull;
+        bool menu = menu_input_captured();
+        uint64_t b = menu ? 0 : (key_buttons | pad_buttons | TOUCH_BUTTONS);
+        int32_t lx = menu ? 0 : clamp_axis(key_lx + pad_lx + TOUCH_LX);
+        int32_t ly = menu ? 0 : clamp_axis(key_ly + pad_ly + TOUCH_LY);
+        int32_t rx = menu ? 0 : clamp_axis(key_rx + pad_rx + TOUCH_RX);
+        int32_t ry = menu ? 0 : clamp_axis(key_ry + pad_ry + TOUCH_RY);
+        fprintf(g_rec_f, "%llu %#llx %d %d %d %d\n", (unsigned long long)elapsed_ms, (unsigned long long)b, lx, ly, rx, ry);
+        if (++g_rec_count == 1 || (g_rec_count % 60) == 0) fflush(g_rec_f);
+    }
+}
+
 void input_frame(uint64_t frame) {
     if (g_pad_obj && getenv("LARECOMP_DUMP_PAD") && frame % 600 == 0) {
         const uint8_t *m = (const uint8_t *)(uintptr_t)(g_pad_obj - 0x98);
@@ -380,60 +535,46 @@ void input_frame(uint64_t frame) {
     watch_arm();
     host_test_frame(frame);
     const char *spec = getenv("LARECOMP_INPUT");
-    if (!spec) return;
-    static const char *const names[] = {"A", "B", "X", "Y", "LSTICK", "RSTICK", "L", "R", "ZL", "ZR", "PLUS",
-                                        "MINUS", "LEFT", "UP", "RIGHT", "DOWN"};
-    uint64_t b = 0;
-    int32_t lx = 0, ly = 0, rx = 0, ry = 0;
-    static char buf[16384];  // (long scripted sessions: the perf walk is ~4 KB)
-    snprintf(buf, sizeof buf, "%s", spec);
-    for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
-        unsigned long start = 0, len = 10;
-        char name[32] = "";
-        if (sscanf(tok, "%lu:%31[A-Z_0-9]:%lu", &start, name, &len) < 2) continue;
-        if (frame < start || frame >= start + len) continue;
-        if (!strcmp(name, "STICK_UP")) ly = 32767;
-        else if (!strcmp(name, "STICK_DOWN")) ly = -32767;
-        else if (!strcmp(name, "STICK_LEFT")) lx = -32767;
-        else if (!strcmp(name, "STICK_RIGHT")) lx = 32767;
-        else if (!strcmp(name, "RSTICK_UP")) ry = 32767;
-        else if (!strcmp(name, "RSTICK_DOWN")) ry = -32767;
-        else if (!strcmp(name, "RSTICK_LEFT")) rx = -32767;
-        else if (!strcmp(name, "RSTICK_RIGHT")) rx = 32767;
-        else if (!strncmp(name, "STICK_", 6) && name[6] >= '0' && name[6] <= '9') {
-            double r = atoi(name + 6) * 3.14159265358979 / 180;
-            lx = (int32_t)lround(cos(r) * 32767), ly = (int32_t)lround(sin(r) * 32767);
+    if (spec) {
+        static const char *const names[] = {"A", "B", "X", "Y", "LSTICK", "RSTICK", "L", "R", "ZL", "ZR", "PLUS",
+                                            "MINUS", "LEFT", "UP", "RIGHT", "DOWN"};
+        uint64_t b = 0;
+        int32_t lx = 0, ly = 0, rx = 0, ry = 0;
+        static char buf[16384];  // (long scripted sessions: the perf walk is ~4 KB)
+        snprintf(buf, sizeof buf, "%s", spec);
+        for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
+            unsigned long start = 0, len = 10;
+            char name[32] = "";
+            if (sscanf(tok, "%lu:%31[A-Z_0-9]:%lu", &start, name, &len) < 2) continue;
+            if (frame < start || frame >= start + len) continue;
+            if (!strcmp(name, "STICK_UP")) ly = 32767;
+            else if (!strcmp(name, "STICK_DOWN")) ly = -32767;
+            else if (!strcmp(name, "STICK_LEFT")) lx = -32767;
+            else if (!strcmp(name, "STICK_RIGHT")) lx = 32767;
+            else if (!strcmp(name, "RSTICK_UP")) ry = 32767;
+            else if (!strcmp(name, "RSTICK_DOWN")) ry = -32767;
+            else if (!strcmp(name, "RSTICK_LEFT")) rx = -32767;
+            else if (!strcmp(name, "RSTICK_RIGHT")) rx = 32767;
+            else if (!strncmp(name, "STICK_", 6) && name[6] >= '0' && name[6] <= '9') {
+                double r = atoi(name + 6) * 3.14159265358979 / 180;
+                lx = (int32_t)lround(cos(r) * 32767), ly = (int32_t)lround(sin(r) * 32767);
+            }
+            for (int i = 0; i < 16; i++) if (!strcmp(name, names[i])) b |= 1ull << i;
         }
-        for (int i = 0; i < 16; i++) if (!strcmp(name, names[i])) b |= 1ull << i;
+        script_buttons = b;
+        script_lx = lx;
+        script_ly = ly;
+        script_rx = rx;
+        script_ry = ry;
     }
-    script_buttons = b;
-    script_lx = lx;
-    script_ly = ly;
-    script_rx = rx;
-    script_ry = ry;
+    trace_step_frame(frame);
 }
 
-extern bool menu_input_captured(void);  // runtime/ui/menu.mm: overlay menu or name entry up (it has the keys / pad)
-
 // Buttons held right now (keyboard, gamepad, test script), independent of whether the game polls (movies).
-#ifdef __ANDROID__
-extern _Atomic uint64_t g_touch_buttons;  // runtime/ui/touch_controls.mm: the on-screen controls
-extern _Atomic int32_t g_touch_lx, g_touch_ly, g_touch_rx, g_touch_ry;
-#define TOUCH_BUTTONS g_touch_buttons
-#define TOUCH_LX g_touch_lx
-#define TOUCH_LY g_touch_ly
-#define TOUCH_RX g_touch_rx
-#define TOUCH_RY g_touch_ry
-#else
-#define TOUCH_BUTTONS 0
-#define TOUCH_LX 0
-#define TOUCH_LY 0
-#define TOUCH_RX 0
-#define TOUCH_RY 0
-#endif
-uint64_t input_buttons_now(void) { return (menu_input_captured() ? 0 : key_buttons | pad_buttons | TOUCH_BUTTONS) | script_buttons; }
-
-static int32_t clamp_axis(int32_t v) { return v > 32767 ? 32767 : v < -32767 ? -32767 : v; }
+uint64_t input_buttons_now(void) {
+    bool muted = menu_input_captured() || atomic_load_explicit(&g_replay_active, memory_order_relaxed);
+    return (muted ? 0 : key_buttons | pad_buttons | TOUCH_BUTTONS) | script_buttons;
+}
 
 // NpadFullKeyState / NpadHandheldState / NpadJoy*State share this layout (0x28 bytes):
 // {int64 sampling, u64 buttons, AnalogStick L {x,y}, AnalogStick R {x,y}, u32 attributes}
@@ -454,7 +595,7 @@ static void fill_state(Cpu *c) {
         g_watch_hi = c->x[1] - 8 - 0x98 + hi;
         LOG("[input] watching controller object %llx\n", c->x[1] - 8);
     }
-    bool menu = menu_input_captured();  // the overlay menu / name entry has the controls (typing there isn't for the game)
+    bool menu = menu_input_captured() || atomic_load_explicit(&g_replay_active, memory_order_relaxed);  // overlay menu or replay blocks live controls
     uint64_t b = menu ? script_buttons : key_buttons | pad_buttons | TOUCH_BUTTONS | script_buttons;
     {   // injected Plus: held for ~10 presented frames (the game polls several times per frame)
         extern uint64_t renderer_present_count(void);

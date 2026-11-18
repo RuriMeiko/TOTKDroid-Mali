@@ -145,7 +145,7 @@ static void mark_end(ChanState *cs, WaveBuf *wb, uint32_t *idx) {
     if (wb->eos) cs->played = 0;
 }
 
-static bool in_guest(uint64_t addr, uint64_t size) { return addr >= GUEST_LO && addr < GUEST_HI && size <= GUEST_HI - addr; }
+static bool in_guest(uint64_t addr, uint64_t size) { return rt_in_guest(addr, size); }
 
 // Decode up to `need` samples of channel `ch` into out; returns how many were produced.
 static int decode_voice(Voice *v, int ch, ChanState *cs, int16_t *out, int need) {

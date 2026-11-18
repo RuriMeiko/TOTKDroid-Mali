@@ -14,9 +14,11 @@
 // g_native_tab (native_gate.S). Everything the runtime does with a Cpu (kernel.c, services, NVN) is unchanged.
 #if defined(__aarch64__) && defined(__ANDROID__)
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <pthread.h>
 
@@ -31,10 +33,15 @@ typedef struct { uint64_t tp; Cpu *cpu; } NativeTabEnt;
 #define TAB_N 4096
 #define TAB_PROBES 64
 __attribute__((visibility("hidden"), aligned(64))) NativeTabEnt g_native_tab[TAB_N + TAB_PROBES];
+// Direct Bionic TLS offsets discovered once via pipe EFAULT-safe probe (LARECOMP_FAST_TLS=0 disables).
+// {off1, off2}: -1 unused; 1-level = *(tp + off1), 2-level = *(*(tp + off1) + off2).
+__attribute__((visibility("hidden"), aligned(8))) int32_t g_native_tls_offs[2] = {-1, -1};
+static pthread_key_t g_native_tls_key;
+static int g_fast_tls = -1;  // (-1: unprobed, 0: table fallback, 1: direct TLS)
 static pthread_mutex_t tab_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void native_enter(Cpu *c, uint64_t addr);  // native_gate.S
-extern char native_svc_gate[], native_hle_gate[];
+extern char native_svc_gate[], native_hle_gate[], native_hle_gate_fast[];
 
 // Chosen per boot (main.c boot). Android: always native since 2026-10-30 - the recompiled game swung its frame time
 // (a walk in the prologue cave: 27.7 fps, sd 7.4 ms, against 30.0 fps, sd 0.6 ms natively) and needed hours of build;
@@ -62,7 +69,111 @@ static NativeTabEnt *tab_find(uint64_t tp) {
         if (e[k].tp == tp) return &e[k];
     return NULL;
 }
+static bool safe_read_u64(uint64_t addr, uint64_t *out, const int pfd[2]) {
+    if (!addr || (addr & 7) || addr < 0x10000) return false;
+    const uint8_t *src = (const uint8_t *)(uintptr_t)addr;
+    size_t sent = 0;
+    while (sent < 8) {
+        ssize_t r = write(pfd[1], src + sent, 8 - sent);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) {
+            uint8_t sink[8];
+            while (sent > 0) {
+                ssize_t d = read(pfd[0], sink, sent);
+                if (d < 0 && errno == EINTR) continue;
+                if (d <= 0) break;
+                sent -= (size_t)d;
+            }
+            return false;
+        }
+        sent += (size_t)r;
+    }
+    uint8_t *dst = (uint8_t *)out;
+    size_t got = 0;
+    while (got < 8) {
+        ssize_t r = read(pfd[0], dst + got, 8 - got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        got += (size_t)r;
+    }
+    return true;
+}
+
+static void tls_slot_probe(void) {
+    const char *e = getenv("LARECOMP_FAST_TLS");
+    if (e && !atoi(e)) {
+        g_fast_tls = 0;
+        g_native_tls_offs[0] = g_native_tls_offs[1] = -1;
+        LOG("[native] fast TLS: disabled (LARECOMP_FAST_TLS=0)\n");
+        return;
+    }
+    static bool key_created;
+    static int32_t cached_off1 = -1, cached_off2 = -1;
+    if (!key_created) {
+        if (pthread_key_create(&g_native_tls_key, NULL) != 0) {
+            g_fast_tls = 0;
+            return;
+        }
+        key_created = true;
+        int pfd[2];
+        if (pipe(pfd) != 0) {
+            g_fast_tls = 0;
+            return;
+        }
+        fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+        fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+        static uint64_t s1 = 0x1122334455667788ull, s2 = 0x99AABBCCDDEEFF01ull;
+        void *prev = pthread_getspecific(g_native_tls_key);
+        pthread_setspecific(g_native_tls_key, &s1);
+        uint64_t tp = tp_now();
+        for (int o1 = 0; o1 < 512 && cached_off1 < 0; o1 += 8) {
+            uint64_t v1 = 0;
+            if (!safe_read_u64(tp + (uint64_t)o1, &v1, pfd)) continue;
+            if (v1 == (uint64_t)(uintptr_t)&s1) {
+                uint64_t chk = 0;
+                pthread_setspecific(g_native_tls_key, &s2);
+                if (safe_read_u64(tp + (uint64_t)o1, &chk, pfd) && chk == (uint64_t)(uintptr_t)&s2) {
+                    cached_off1 = o1;
+                    cached_off2 = -1;
+                    break;
+                }
+                pthread_setspecific(g_native_tls_key, &s1);
+                continue;
+            }
+            if (v1 == tp || v1 < 0x10000 || (v1 & 7)) continue;
+            for (int o2 = 0; o2 < 16384; o2 += 8) {
+                uint64_t v2 = 0;
+                if (!safe_read_u64(v1 + (uint64_t)o2, &v2, pfd)) continue;
+                if (v2 != (uint64_t)(uintptr_t)&s1) continue;
+                uint64_t chk = 0;
+                pthread_setspecific(g_native_tls_key, &s2);
+                if (safe_read_u64(v1 + (uint64_t)o2, &chk, pfd) && chk == (uint64_t)(uintptr_t)&s2) {
+                    cached_off1 = o1;
+                    cached_off2 = o2;
+                    break;
+                }
+                pthread_setspecific(g_native_tls_key, &s1);
+            }
+        }
+        pthread_setspecific(g_native_tls_key, prev);
+        close(pfd[0]);
+        close(pfd[1]);
+        if (cached_off1 >= 0)
+            LOG("[native] fast TLS: tpidr+%d%s\n", cached_off1,
+                cached_off2 >= 0 ? "" : " (1-level)");
+        if (cached_off1 >= 0 && cached_off2 >= 0)
+            LOG("[native] fast TLS 2-level: +[%d] -> +[%d]\n", cached_off1, cached_off2);
+        else if (cached_off1 < 0)
+            LOG("[native] fast TLS: probe did not match Bionic slot, using table fallback\n");
+    }
+    g_native_tls_offs[0] = cached_off1;
+    g_native_tls_offs[1] = cached_off2;
+    g_fast_tls = cached_off1 >= 0 ? 1 : 0;
+}
+
 static void native_bind(Cpu *c) {
+    if (g_fast_tls > 0 && pthread_getspecific(g_native_tls_key) != c)
+        pthread_setspecific(g_native_tls_key, c);
     uint64_t tp = tp_now();
     NativeTabEnt *e = tab_find(tp);
     if (e && e->cpu == c) return;
@@ -79,6 +190,7 @@ static void native_bind(Cpu *c) {
 }
 void native_thread_end(void) {
     if (!native_on()) return;
+    if (g_fast_tls > 0) pthread_setspecific(g_native_tls_key, NULL);
     pthread_mutex_lock(&tab_lock);
     NativeTabEnt *e = tab_find(tp_now());
     if (e) __atomic_store_n(&e->tp, 1, __ATOMIC_RELEASE);
@@ -138,8 +250,36 @@ static uint64_t stub_svc(uint32_t *s, uint64_t at, uint64_t site, uint32_t imm) 
     memcpy(&s[10], &(uint64_t){(uint64_t)(uintptr_t)native_svc_gate}, 8);
     return 80;
 }
-// mrs xN, tpidr_el0 / tpidrro_el0 (load) or msr tpidr_el0, xN (store): xN <-> [Cpu + off], the Cpu from g_native_tab
+// mrs xN, tpidr_el0 / tpidrro_el0 (load) or msr tpidr_el0, xN (store): xN <-> [Cpu + off]
 static uint64_t stub_tls(uint32_t *s, uint64_t at, uint64_t site, int n, int off, bool store) {
+    int off1 = g_native_tls_offs[0], off2 = g_native_tls_offs[1];
+    if (g_fast_tls > 0 && off1 >= 0 && off1 < 32768 && (off1 & 7) == 0 &&
+        (off2 < 0 || (off2 < 32768 && (off2 & 7) == 0))) {
+        if (!store && n != 31) {
+            int k = 0;
+            s[k++] = MRS_TPIDR | n;                          // mrs xN, tpidr_el0
+            s[k++] = enc_ldr(n, n, off1);                    // ldr xN, [xN, #off1]
+            if (off2 >= 0) s[k++] = enc_ldr(n, n, off2);     // ldr xN, [xN, #off2]
+            s[k++] = enc_ldr(n, n, off);                     // ldr xN, [xN, #off]
+            s[k] = enc_b(at + 4ull * k, site + 4);
+            k++;
+            while (k & 3) s[k++] = 0xD503201Fu;              // nop (16-aligned stubs)
+            return (uint64_t)k * 4ull;
+        }
+        int a = (n == 16) ? 17 : 16;
+        int b = (n == 15) ? 14 : 15;
+        int k = 0;
+        s[k++] = enc_stp_pre(a, b, SP, -16);
+        s[k++] = MRS_TPIDR | a;
+        s[k++] = enc_ldr(a, a, off1);
+        if (off2 >= 0) s[k++] = enc_ldr(a, a, off2);
+        s[k++] = store ? enc_str(n, a, off) : enc_ldr(n, a, off);
+        s[k++] = enc_ldp_post(a, b, SP, 16);
+        s[k] = enc_b(at + 4ull * k, site + 4);
+        k++;
+        while (k & 3) s[k++] = 0xD503201Fu;
+        return (uint64_t)k * 4ull;
+    }
     int t[3], k = 0;  // (three temporaries, none of them xN)
     for (int r = 14; r <= 17 && k < 3; r++)
         if (r != n) t[k++] = r;
@@ -514,15 +654,20 @@ static void prepare_hle(void) {
     uint32_t *t = (uint32_t *)(uintptr_t)tramp;
     t[0] = enc_ldr_lit(16, tramp, tramp + 8);
     t[1] = 0xD61F0200u;  // br x16
-    memcpy(&t[2], &(uint64_t){(uint64_t)(uintptr_t)native_hle_gate}, 8);
+    const char *ge = getenv("LARECOMP_FAST_GATE");
+    bool fast_gate = !ge || atoi(ge) != 0;
+    void *gate = fast_gate ? (void *)native_hle_gate_fast : (void *)native_hle_gate;
+    memcpy(&t[2], &(uint64_t){(uint64_t)(uintptr_t)gate}, 8);
     __builtin___clear_cache((char *)(uintptr_t)HLE_BASE, (char *)(uintptr_t)(HLE_BASE + size));
     if (mprotect((void *)(uintptr_t)HLE_BASE, size, PROT_READ | PROT_EXEC))
         FATAL("[native] the HLE slots can't be made executable (errno %d)\n", errno);
+    LOG("[native] HLE gate: %s\n", fast_gate ? "fast" : "full");
 }
 
 void native_prepare(void) {
     if (!native_on()) return;
     tick_init();
+    tls_slot_probe();
     memset(g_native_tab, 0, sizeof g_native_tab);
     for (int i = 0; i < g_nmodules; i++) prepare_module(&g_modules[i]);
     prepare_hle();
