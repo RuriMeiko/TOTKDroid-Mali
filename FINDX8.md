@@ -226,25 +226,40 @@ Gemini **SAI** ở các điểm (đã kiểm chứng trên máy thật):
 - `4391449` `platform/hle: MT6991 early BDA gate, save-backup startup pruner, and Dimensity 9400 launcher defaults`
 - `844cb52` `autotest_ssh: add SSH ServerAlive keepalive and remote adb logcat cleanup`
 - `d99c2d8` `nvn/vulkan: fix post-menu scenery flicker, 1024KB/8 calm hash, and G925 RO0+UBO_DIRECT defaults`
+- `5e4e704` `docs/FINDX8: log Wave 11 final stability 360s, icon-tap defaults, and final build hashes`
+- `8ff8421` `platform/settings: render-thread repin, ADPF fps_mode thermal clamp, and crisp_v2 sync_lag=1 migration`
+- `f10e54a` `nvn/vulkan: narrow dchain, vcache page hash, synclag vamm copy, menu drain, and vk profiler`
 
-## 11. Trạng Thái Cuối Wave 11 & Điểm Nghẽn Còn Lại (Wave 12+)
+### 10.7 Wave 12–14: Pipeline 40 FPS Ổn Định 360 s Ở 1x Native (`8ff8421`, `f10e54a`)
 
-1. **Đã xử lý triệt để trong Wave 11 (`844cb52`, `d99c2d8`):**
-   - **Bug A (Post-menu distant-scenery flicker) ĐÃ SỬA:** Tắt `VK_INPLACE_NOBREAK` mặc định (`exec.c:4412`, giữ `NO_DYNAMIC_RENDERING=1`) và đặt `texture_unchanged()` (`<= 1 MB`) trước `calm` (`1024 KB` / `DYN_EVERY=8`, `textures.c:1270-1295`). Xác nhận 0 chớp, 0 dot, 100% glyphs trong `w11b_ro0_ubo1` & `w11_final_stability_360s`.
-   - **Integration C (Zero-env icon-tap defaults + 360 s stability) ĐÃ HOÀN TẤT:** `main.c` (`MT6991`) + `exec.c:5967` (`g_vk.props` sau `ui_window_init()`) + `device.c:1409` (`VK_RASTER_ORDER=0`) + `exec.c:5152` (`UBO_DIRECT=1`) chạy tự động khi mở app bình thường. Bài `w11_final_stability_360s` (`359.5s`, `9553` frame) đạt **`26.8` mean / `27.7` median FPS**, `upload 37.2 MB/2s` (`-92%`), **`0` crash**, **`status_max=1`**.
-   - **Lưu ý icon-tap `totkrecompandroid.ini` trên máy:** file `/sdcard/Android/data/com.totkrecompandroid.dev/files/totkrecompandroid.ini` (`u0_a435 ext_data_rw`, scoped storage không cho `adb` ghi) đã sẵn `1x`, `sgsr1`, `frame_rate = 45`, `sync_lag = 0`, nhưng đang để `antialias = smaa` (nên tắt `Anti-Aliasing -> Off` 1 lần trong menu F1/Settings để khớp `user_crisp.ini` và đỡ ~2–3 ms GPU/frame).
-2. **Bottleneck còn lại cho Wave 12+ (`Vista t=50..98s`: `16.9–22.9 FPS` vs `Late/Interior 29–39.8 FPS`):**
-   - Trong cảnh vista ngoài trời rộng (`180k–196k draws/2s`, `~7388 passes/2s`), `SyncWait` chiếm `~22–33 ms/f` và `fbbreaks_2s` `264–547/2s`. Tối ưu tiếp cần profile từng pass/shader nặng bằng `LARECOMP_VK_GPU_PROF`.
+| Run | Cấu hình nổi bật | Mean | Median | Worst 2s | Peak | SyncWait | Skin Peak | Crash | Kết quả / Ghi chú |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `20261118-164249-w12_vk_prof_vista` | `LARECOMP_VK_PROF=1` | `22.5` | `23.1` | `13.4` | — | `3.3 ms/f` | `40.3°C` | `0` | Định vị `sets/cbuf 7.1`, `pre 4.2`, `vcache 2.65 GB/2s`, `gpu 23.2 ms/f` |
+| `20261118-164757-w12_bound_novcache` | `MALI_BDA_VCACHE=0` | `25.7` | `26.2` | `16.6` | — | `23.7 ms/f` | `42.8°C` | `0` | Khẳng định `VCACHE=1` cần cho pha `39.8 FPS` |
+| `20261118-165740-w12_narrow_dchain` | Narrow `rpMemBarrier` + `dchain` + `vc_page_hash` | `25.4` | `26.8` | `15.6` | — | `22.7 ms/f` | `40.6°C` | `0` | `448–645` chained dispatches (`+4.0 FPS` frame-aligned) |
+| `20261118-170049-w12_synclag1_pipe` | `SYNC_LAG=1` | `37.7` | `39.7` | `27.0` | `40.2` | **`0.0 ms/f`** | `43.5°C` | `0` | Phơi bày 3 ribbon kéo giãn, ADPF demote `Thread-5`, glitch menu `+0.1s` |
+| `20261118-170616-w12_synclag2_replay` | `SYNC_LAG=2,VK_REPLAY=1,CHUNK_US=5000` | `25.9` | `28.2` | `13.9` | — | `16.0 ms/f` | `43.9°C` | `0` | 0 ribbon, replay tách CPU tốt nhưng `cpu_peak 100.0°C` |
+| `20261118-172413-w13_40fps_clean` | `SYNC_LAG=1,GUARDS=1,RENDER_REPIN=1` + `MENU_SHOT_DIR` | `23.1` | `21.2` | `16.4` | — | `14.6 ms/f` | `42.1°C` | `0` | `menu_shots_w13/menu_02_p0..p5` (6 frame `0.00..+0.15s`) sạch 100%, `REPIN` x12 |
+| `20261118-172858-w13b_guards0` | `SYNC_LAG=1,SYNCLAG_GUARDS=0,RENDER_REPIN=1` | **`35.9`** | **`39.6`** | `22.4` | `40.0` | `0.1 ms/f` | `44.1°C` | `0` | `Late 39.60` (`39.8/39.7/39.8`), **0 ribbon**, `Thread-5 50.0%` |
+| `20261118-173920-w13_final_stability_360s` | Zero-env 360 s, BAT khởi điểm `37.2°C`, ADPF margin=20 | `27.3` | `27.7` | `18.0` | `40.1` | `33.9 ms/f` | `46.2°C` | `0` | `Q1 30.67 -> Q2 35.83 -> Q3 22.77 -> Q4 20.07` (CLIFF ColorOS tại `BAT>=38.8°C/SKIN>=45°C`) |
+| `20261118-175618-w14_cool_40fps_360s` | **Final Wave 14:** zero-env 360 s, ADPF `fps_mode` clamp (`25 ms`) + thermal floor | **`38.3`** | **`39.6`** | `19.2` | **`40.2`** | **`0.0 ms/f`** | **`42.2°C`** | **`0`** | **`Q1 32.70 -> Q2 39.20 -> Q3 39.49 -> Q4 39.49`** (`118/165 >= 39.0`), `BAT 32.1->37.1°C`, `status_max=0` |
+
+## 11. Trạng Thái Cuối Wave 14 (Sẵn Sàng Tap Icon Trên Find X8)
+
+1. **Đã chốt tối ưu Wave 12–14 (`8ff8421`, `f10e54a`):**
+   - **Icon-tap zero-env mặc định 100% crisp 1x (`settings.c` + `android.c`):** Migration sentinel `.findx8_crisp_v2` tự chuyển `totkrecompandroid.ini` trên máy (`shadow_res=0`, `far_clip=0`, `frame_rate=45`, `sync_lag=1`, `upscaler=sgsr1`, `antialias=off`, `resolution=1x`).
+   - **Pipeline 40 FPS không ribbon & không glitch pause-menu (`objects.c` + `exec.c` + `device.c`):** `SYNC_LAG=1` kèm `synclag_vamm_copy=1` + drain `!world` (`LARECOMP_LAG_SETTLE=15`) + mặc định `LARECOMP_SYNCLAG_GUARDS=0` loại bỏ hoàn toàn ribbon kéo giãn và giữ burst pause-menu (`menu_shots_w13/menu_02_p0_f974..p5_f979.png`) sạch 100%, cùng `RENDER_REPIN=1` chống ADPF đẩy render thread khỏi P-cores.
+   - **Sửa tụt FPS nhiệt Q3/Q4 (`android.c` ADPF `fps_mode` thermal clamp):** Trước Wave 14, ADPF yêu cầu `13.3 ms` (`75 FPS`) khiến `p4=2700 / p7=2900` đẩy `BAT` lên `38.8–41.4°C` / `SKIN 46.2°C` rồi sập GPU xuống `~20 FPS`. Wave 14 clamp `target_ns >= 25.0 ms` cho `fps_mode=4` (`MARGIN=0` trên `g_topo.hetero`) và `LARECOMP_ADPF_THERMAL=2` (`27.5 / 30.0 / 33.33 ms` theo headroom), giúp **`w14_cool_40fps_360s`** giữ **`Q3=39.49` & `Q4=39.49 FPS` (kết thúc `40.0 FPS` ở `t=360.8s`)**, `4810.0 mW` mean, `BAT 37.1°C`, `SKIN 42.2°C`, **`status_max=0`**, **0 crash**.
 
 ## 12. Đường Dẫn Quan Trọng & Lệnh Tái Hiện
 
 - **Thiết bị & kết nối:** OPPO Find X8 `CPH2651` (`856D59B6DAEIKZV8`), qua SSH `rurimeiko@100.117.57.37` (`~/.local/opt/scrcpy/adb`).
 - **File an toàn (KHÔNG ghi đè):**
   - Save gốc post-intro: `/home/ruri-meiko/TOTKDroid/android/out/totk_save_postintro_SAFE.zip` (`1,293,646` B, sha256 `4ad8450927e13347236b22d8e4f00026b220a8e204c1802`), bản giải nén `/home/ruri-meiko/TOTKDroid/android/out/user_postintro_save_SAFE/`, trên máy `/sdcard/Download/totk_save_postintro_SAFE.zip`.
-  - Input trace & Crisp INI: `/home/ruri-meiko/TOTKDroid/android/out/totk_trace_w2_SAFE.txt` (sha256 `5015cc1e89b45fdad52ffaafba81cac45692d914969c2a4a7e4cbd32d09979b3`), `/home/ruri-meiko/TOTKDroid/android/out/user_crisp.ini` (`/sdcard/Download/totk_w3_crisp.ini`).
-  - **Build Final Wave 11 (đang chạy live trong `code_cache/hotlib/libmain.so` trên máy):**
-    - `android/out/libmain-hydrogen-final.so` (`3,627,536` B, sha256 `8d8b802853801c8d0e9320a55258fb89064a1048d2462ffa4146a73946711eba`)
-    - `android/out/totk-dev-hydrogen-final.apk` (`24,773,489` B, sha256 `82803c3b915bf1e5c536ba1b551428a4ee68275acf97b4d120642e18504555f3`)
+  - Input trace & Crisp INI: `/home/ruri-meiko/TOTKDroid/android/out/totk_trace_w2_SAFE.txt` (sha256 `5015cc1e89b45fdad52ffaafba81cac45692d914969c2a4a7e4cbd32d09979b3`), `/home/ruri-meiko/TOTKDroid/android/out/user_crisp.ini` (`sync_lag = 1`, `/sdcard/Download/totk_w3_crisp.ini`).
+  - **Build Final Wave 14 (đang chạy live trong `code_cache/hotlib/libmain.so` trên máy):**
+    - `android/out/libmain-hydrogen-final.so` (`3,635,008` B, sha256 `3c28efd51a13fd06fe2281e46fe637c557f60980bc9e5977d588873134c4ebe6`)
+    - `android/out/totk-dev-hydrogen-final.apk` (`24,777,299` B, sha256 `6d7ef0e6a3d9c1b8efa5685e7898a13f2c63584fdfb2bf003f9767d9bd813cbb`)
 - **Lệnh build, test & benchmark:**
 ```bash
 # 1. Build APK + stripped libmain.so
@@ -254,14 +269,13 @@ cd /home/ruri-meiko/TOTKDroid/android/totkrecompandroid && bash gradlew assemble
 # 2. Chạy toàn bộ test offline ASan+UBSan+LSan
 cd /home/ruri-meiko/TOTKDroid && bash android/out/offline_tests/run_suite.sh
 
-# 3. Đẩy libmain.so không cần cài lại APK (0.012s)
+# 3. Đẩy libmain.so không cần cài lại APK (0.013s)
 ADB_MODE=ssh bash android/autotest_ssh.sh --push-lib android/out/libmain-hydrogen-final.so
 
-# 4. Benchmark 360s stability (luôn RESTORE_SAFE=1 ở lượt cuối)
-ADB_MODE=ssh RESTORE_SAFE=1 SECS=360 WARM=45 COOL_SKIN=39.0 COOL_CPU=50 SHOT_TS="15 85 200 320" \
-  INPUT_SEQ="240:A:6,330:A:6,420:A:6,510:A:6,600:A:6,690:A:6,780:A:6" \
-  bash android/autotest_ssh.sh w11_final_stability_360s \
-  "LARECOMP_SETTINGS=/sdcard/Download/totk_w3_crisp.ini,LARECOMP_INPUT_REPLAY=/sdcard/Android/data/com.totkrecompandroid.dev/files/totk_trace_w2.txt,LARECOMP_INPUT_START_FRAME=850"
+# 4. Benchmark 360s stability zero-env (luôn RESTORE_SAFE=1 ở lượt cuối)
+ADB_MODE=ssh RESTORE_SAFE=1 SECS=360 COOL_SKIN=37.5 COOL_CPU=65 SHOT_TS="15 85 200 320" \
+  bash android/autotest_ssh.sh w14_cool_40fps_360s \
+  "LARECOMP_INPUT_REPLAY=/sdcard/Android/data/com.totkrecompandroid.dev/files/totk_trace_w2.txt,LARECOMP_INPUT_START_FRAME=850"
 
 # 5. Khôi phục save gốc nếu dừng giữa chừng
 ADB_MODE=ssh bash android/autotest_ssh.sh --restore-safe
