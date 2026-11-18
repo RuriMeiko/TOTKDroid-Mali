@@ -16,6 +16,7 @@ val gen = layout.buildDirectory.dir("generated/totkrecompandroid")
 val releaseKey: File = File(System.getProperty("user.home"), ".totkrecompandroid/keystore.properties")
 
 android {
+    buildFeatures { resValues = true }
     namespace = "com.totkrecompandroid"
     compileSdk = 36
     ndkVersion = "30.0.16248370"
@@ -80,7 +81,13 @@ android {
     }
 
     buildTypes {
+        getByName("debug") {  // (local fork: installs beside the release app, its own data folder)
+            applicationIdSuffix = ".dev"
+            versionNameSuffix = "-dev"
+            resValue("string", "app_label", "TOTKDroid dev")
+        }
         getByName("release") {
+            resValue("string", "app_label", "TOTKDroid")
             isMinifyEnabled = false
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }

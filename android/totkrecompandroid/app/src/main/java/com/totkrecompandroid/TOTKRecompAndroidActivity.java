@@ -95,6 +95,43 @@ public class TOTKRecompAndroidActivity extends SDLActivity {
         return new String[] {"SDL3", "shaderc_shared", "main"};
     }
 
+    private String mHotMainPath;
+
+    @Override
+    protected String getMainSharedObject() {
+        return mHotMainPath != null ? mHotMainPath : super.getMainSharedObject();
+    }
+
+    @Override
+    public void loadLibraries() {
+        mHotMainPath = null;
+        try {
+            boolean debuggable = (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+            Intent intent = getIntent();
+            boolean disabled = "1".equals(Os.getenv("LARECOMP_NO_HOTLIB")) ||
+                    (intent != null && ("1".equals(intent.getStringExtra("no_hotlib")) ||
+                            intent.getBooleanExtra("no_hotlib", false)));
+            if (debuggable && !disabled) {
+                File hotSo = new File(new File(getCodeCacheDir(), "hotlib"), "libmain.so");
+                if (hotSo.isFile() && hotSo.length() > 0) {
+                    if (hotSo.canWrite()) hotSo.setReadOnly();
+                    for (String lib : getLibraries()) {
+                        if (!"main".equals(lib)) System.loadLibrary(lib);
+                    }
+                    String path = hotSo.getAbsolutePath();
+                    System.load(path);
+                    mHotMainPath = path;
+                    Log.i(TAG, "[hotlib] loaded " + path + " (" + hotSo.length() + " bytes)");
+                    return;
+                }
+            }
+        } catch (Throwable t) {
+            mHotMainPath = null;
+            Log.w(TAG, "[hotlib] failed, falling back to bundled libmain.so: " + t);
+        }
+        super.loadLibraries();
+    }
+
     @Override
     protected void onCreate(Bundle state) {
         try {
@@ -144,16 +181,86 @@ public class TOTKRecompAndroidActivity extends SDLActivity {
         self = this;
         setShowWhenLocked(true);
         setTurnScreenOn(true);
+        if (android.os.Build.VERSION.SDK_INT >= 31) {
+            try {
+                android.app.GameManager gm = getSystemService(android.app.GameManager.class);
+                if (gm != null) {
+                    int gmMode = gm.getGameMode();
+                    Log.i(TAG, "[android] GameManager mode=" + gmMode);
+                    String gs = Os.getenv("LARECOMP_GAME_STATE");
+                    if (android.os.Build.VERSION.SDK_INT >= 33 && gs != null && !gs.equals("0")) {
+                        gm.setGameState(new android.app.GameState(false, android.app.GameState.MODE_GAMEPLAY_UNINTERRUPTIBLE));
+                        Log.i(TAG, "[android] GameManager.setGameState(GAMEPLAY_UNINTERRUPTIBLE)");
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "GameManager: " + t);
+            }
+        }
         super.onCreate(state);
         // SDL's own immersive full screen (no status / navigation bar, the camera cutout used): SDL's onCreate asks
         // for the windowed style, and keeps the bars hidden once its full screen mode is on
         setWindowStyle(true);
+        ensureHighRefreshMode();
+        // (debuggable builds only, for scripted tests over adb - android/autotest.sh) --es import_save <zip path>: that
+        // save .zip imported at the start, as Settings > Saves > Import would (the app's folder isn't adb's to write)
+        String imp = getIntent() != null ? getIntent().getStringExtra("import_save") : null;
+        if (imp != null && (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            Log.i(TAG, "test: importing the save " + imp);
+            new Handler(Looper.getMainLooper()).postDelayed(() -> importSaveZip(Uri.fromFile(new File(imp))), 300);
+        }
+    }
+
+    private int lastDisplayModeId = -1;
+
+    private void ensureHighRefreshMode() {
+        try {
+            String f120 = Os.getenv("LARECOMP_FORCE_120HZ");
+            if ("0".equals(f120)) return;
+            android.view.Display d = android.os.Build.VERSION.SDK_INT >= 30
+                    ? getDisplay()
+                    : getWindowManager().getDefaultDisplay();
+            if (d == null) return;
+            android.view.Display.Mode active = d.getMode();
+            if (active == null) return;
+            int w = active.getPhysicalWidth(), h = active.getPhysicalHeight();
+            android.view.Display.Mode best = active;
+            for (android.view.Display.Mode m : d.getSupportedModes()) {
+                if (m.getPhysicalWidth() == w && m.getPhysicalHeight() == h &&
+                        m.getRefreshRate() > best.getRefreshRate()) {
+                    best = m;
+                }
+            }
+            android.view.Window win = getWindow();
+            if (win == null) return;
+            android.view.WindowManager.LayoutParams lp = win.getAttributes();
+            if (lp.preferredDisplayModeId != best.getModeId()) {
+                lp.preferredDisplayModeId = best.getModeId();
+                win.setAttributes(lp);
+            }
+            if (lastDisplayModeId != best.getModeId()) {
+                lastDisplayModeId = best.getModeId();
+                Log.i(TAG, String.format(java.util.Locale.US,
+                        "[android] display mode locked: %dx%d @ %.1f Hz (id=%d, active %.1f Hz)",
+                        best.getPhysicalWidth(), best.getPhysicalHeight(), best.getRefreshRate(),
+                        best.getModeId(), active.getRefreshRate()));
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "ensureHighRefreshMode: " + t);
+        }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        ensureHighRefreshMode();
         stats.post(report);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) ensureHighRefreshMode();
     }
 
     @Override

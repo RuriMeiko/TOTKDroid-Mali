@@ -20,7 +20,7 @@
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
 
     <application
-        android:label="TOTKDroid"
+        android:label="@string/app_label"
         android:icon="@mipmap/ic_launcher"
         android:appCategory="game"
         android:isGame="true"
