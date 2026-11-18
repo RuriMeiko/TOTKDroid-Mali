@@ -530,9 +530,19 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     if (depthfmt) usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     else if (format_supports(vf, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     VkImageCreateFlags flags = 0;
-    static int no_mut = -1;  // (LARECOMP_VK_NO_MUTABLE=1, a measurement: render targets without it - Turnip's UBWC)
-    if (no_mut < 0) no_mut = getenv("LARECOMP_VK_NO_MUTABLE") != NULL;
-    if (!depthfmt && !(no_mut && (t->flags & 8)))
+    static int no_mut = -1, no_mut_all = -1;  // (LARECOMP_VK_NO_MUTABLE=1, a measurement: render targets without it - Turnip's UBWC)
+    if (no_mut < 0) {
+        // (and by default on the Mali-G925: its render targets made mutable lost AFBC, the driver's framebuffer
+        // compression - a Find X8 went 23 -> 29.9 fps in android/autotest.sh with them not mutable, the same image;
+        // views in another format then take the target's own one, vk_view_format. LARECOMP_VK_NO_MUTABLE=0: mutable)
+        const char *e = getenv("LARECOMP_VK_NO_MUTABLE");
+        no_mut = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x13B5 && strstr(g_vk.props.deviceName, "G925") != NULL;
+        const char *ea = getenv("LARECOMP_VK_NO_MUTABLE_ALL_RT");
+        no_mut_all = ea ? atoi(ea) : 0;  // 0: keep MUTABLE+fmtlist on non-0x8 (preserves UNORM->SRGB twin views); 1/2: opt-in A/B
+    }
+    bool rt_nomut = no_mut && ((t->flags & 8) || (no_mut_all > 0 && b->rs_group != RS_NONE) ||
+                               (no_mut_all > 1 && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)));
+    if (!depthfmt && !rt_nomut)
         flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;  // format views (NVN texture views, raw sRGB views)
     if (type == VK_IMAGE_TYPE_2D && layers >= 6 && tw == th && samples == 1) flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     if (type == VK_IMAGE_TYPE_3D && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
@@ -567,9 +577,10 @@ static void create_image(NvnTexture *t, TexBackend *b) {
                                       .viewFormatCount = fl_fmts[1] ? 2 : 1, .pViewFormats = fl_fmts};
     b->fmt_listed = false;
     if (vk_fmt_list() && !depthfmt && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {  // (render targets: UBWC)
+        if (!(flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) fl.viewFormatCount = 1, fl_fmts[1] = VK_FORMAT_UNDEFINED;
         ci.pNext = &fl;
         b->fmt_listed = true;
-        b->fmt_twin = fl_fmts[1];
+        b->fmt_twin = fl_fmts[1];  // (not mutable: none - another format's view falls back to its own, vk_view_format)
     }
 #endif
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
@@ -588,6 +599,28 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         depthfmt = false;
     }
     b->format = vf;
+#ifdef __ANDROID__
+    if (g_vk.img_comp_ctrl && ((t->flags & 8) || b->rs_group != RS_NONE || depthfmt)) {
+        static int log_afbc = -1, nlog;
+        static PFN_vkGetImageSubresourceLayout2EXT get_layout2;
+        if (log_afbc < 0) {
+            log_afbc = getenv("LARECOMP_LOG_AFBC") && atoi(getenv("LARECOMP_LOG_AFBC")) != 0;
+            if (log_afbc) get_layout2 = (PFN_vkGetImageSubresourceLayout2EXT)vkGetDeviceProcAddr(g_vk.dev, "vkGetImageSubresourceLayout2EXT");
+        }
+        if (log_afbc && get_layout2 && nlog++ < 120) {
+            VkImageCompressionPropertiesEXT cp = {.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT};
+            VkSubresourceLayout2KHR sl = {.sType = VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_EXT, .pNext = &cp};
+            VkImageSubresource2KHR is = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2_EXT,
+                .imageSubresource = {.aspectMask = depthfmt ? aspect_of(t->format) : VK_IMAGE_ASPECT_COLOR_BIT, .mipLevel = 0, .arrayLayer = 0},
+            };
+            get_layout2(g_vk.dev, b->image, &is, &sl);
+            LOG("[afbc] %ux%ux%u fmt %#x->%d flags %#x rs %u mut %d: compFlags %#x fixed %#x size %llu\n", tw, th, layers,
+                t->format, vf, t->flags, b->rs_group, !!(ci.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT),
+                cp.imageCompressionFlags, cp.imageCompressionFixedRateFlags, (unsigned long long)sl.subresourceLayout.size);
+        }
+    }
+#endif
     if (t->format == 0x32) {  // LARECOMP_LOG_D16=1: the D16 targets as made - which became float, at what scale
         static int nlog, on = -1;
         if (on < 0) on = getenv("LARECOMP_LOG_D16") != NULL;

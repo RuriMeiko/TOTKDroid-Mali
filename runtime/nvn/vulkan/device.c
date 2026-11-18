@@ -463,6 +463,12 @@ static void create_device(void) {
     VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5_have = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR executable_have = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+    VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT roaa_have = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT};
+    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR drlr_have = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
+    VkPhysicalDeviceImageCompressionControlFeaturesEXT icc_have = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT};
     VkPhysicalDeviceFeatures2 optional = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
 #define QUERY_OPTIONAL(name, feature) do { if (has_ext(ep, ne, name)) { \
         feature.pNext = optional.pNext; optional.pNext = &feature; } } while (0)
@@ -471,10 +477,13 @@ static void create_device(void) {
     QUERY_OPTIONAL(VK_EXT_DEVICE_FAULT_EXTENSION_NAME, fault_have);
     QUERY_OPTIONAL(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, maintenance5_have);
     QUERY_OPTIONAL(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME, executable_have);
+    QUERY_OPTIONAL(VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME, roaa_have);
+    QUERY_OPTIONAL(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME, drlr_have);
+    QUERY_OPTIONAL(VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME, icc_have);
 #undef QUERY_OPTIONAL
     vkGetPhysicalDeviceFeatures2(g_vk.phys, &optional);
 #endif
-    const char *ext[32];
+    const char *ext[40];
     uint32_t n_ext = 0;
     ext[n_ext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
 #ifdef __ANDROID__
@@ -587,6 +596,24 @@ static void create_device(void) {
     if (g_vk.map_placed) {
         ext[n_ext++] = VK_KHR_MAP_MEMORY_2_EXTENSION_NAME;
         ext[n_ext++] = VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME;
+    }
+    // Mali-G925 / tile GPUs: rasterization-order attachment access + dynamic rendering local read + AFBC compression info
+    if (has_ext(ep, ne, VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME) &&
+        (roaa_have.rasterizationOrderColorAttachmentAccess || roaa_have.rasterizationOrderDepthAttachmentAccess ||
+         roaa_have.rasterizationOrderStencilAttachmentAccess) &&
+        !env_on("LARECOMP_VK_NO_ROAA")) {
+        g_vk.roaa_color = roaa_have.rasterizationOrderColorAttachmentAccess;
+        g_vk.roaa_depth = roaa_have.rasterizationOrderDepthAttachmentAccess;
+        g_vk.roaa_stencil = roaa_have.rasterizationOrderStencilAttachmentAccess;
+        ext[n_ext++] = VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME;
+    }
+    if (has_ext(ep, ne, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME) && drlr_have.dynamicRenderingLocalRead) {
+        g_vk.dyn_render_local_read = true;
+        ext[n_ext++] = VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME;
+    }
+    if (has_ext(ep, ne, VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME) && icc_have.imageCompressionControl) {
+        g_vk.img_comp_ctrl = true;
+        ext[n_ext++] = VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME;
     }
 #endif
     free(ep);
@@ -755,7 +782,7 @@ static void create_device(void) {
         f12.storageBuffer8BitAccess = h12.storageBuffer8BitAccess;
         // device addresses: shaders reach the heap placed in GPU memory through a pointer where a storage buffer's
         // range can't cover it (exec.c vk_heap_place; Turnip on Adreno 7xx: 128 MB). Required from Vulkan 1.3 on.
-        g_vk.bda = g_vk.api >= VK_API_VERSION_1_2 && h12.bufferDeviceAddress && g_vk.map_placed;
+        g_vk.bda = g_vk.api >= VK_API_VERSION_1_2 && h12.bufferDeviceAddress && (g_vk.map_placed || vk_mali_bda_heap_wanted());
         f12.bufferDeviceAddress = g_vk.bda;
         // nor 16-bit storage: no translated or built-in shader declares it, and the Adreno 610 under Turnip lacks it
         // (LAS Recomp's issue #4). LARECOMP_VK_NO_STORAGE16=1 (test): as if it lacked it.
@@ -884,6 +911,23 @@ static void create_device(void) {
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pex = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR, .pipelineExecutableInfo = VK_TRUE};
     if (g_vk.exec_stats) { pex.pNext = f.pNext; f.pNext = &pex; }
+    VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT roaa_f = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT,
+        .rasterizationOrderColorAttachmentAccess = g_vk.roaa_color,
+        .rasterizationOrderDepthAttachmentAccess = g_vk.roaa_depth,
+        .rasterizationOrderStencilAttachmentAccess = g_vk.roaa_stencil,
+    };
+    if (g_vk.roaa_color || g_vk.roaa_depth || g_vk.roaa_stencil) { roaa_f.pNext = f.pNext; f.pNext = &roaa_f; }
+    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR drlr_f = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR,
+        .dynamicRenderingLocalRead = VK_TRUE,
+    };
+    if (g_vk.dyn_render_local_read) { drlr_f.pNext = f.pNext; f.pNext = &drlr_f; }
+    VkPhysicalDeviceImageCompressionControlFeaturesEXT icc_f = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT,
+        .imageCompressionControl = VK_TRUE,
+    };
+    if (g_vk.img_comp_ctrl) { icc_f.pNext = f.pNext; f.pNext = &icc_f; }
 #endif
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.qfam,
@@ -896,6 +940,9 @@ static void create_device(void) {
     compat_aliases();
     vk_rp_install();  // (LARECOMP_VK_REPLAY: the draws' recording on a thread of its own - replay.h)
     LOG("[vk] Vulkan %u.%u device, %u extensions\n", VK_API_VERSION_MAJOR(g_vk.api), VK_API_VERSION_MINOR(g_vk.api), n_ext);
+    LOG("[vk-cap] raster-order %d/%d/%d (use %d), local-read %d, comp-ctrl %d\n",
+        g_vk.roaa_color, g_vk.roaa_depth, g_vk.roaa_stencil, vk_roaa_on(),
+        g_vk.dyn_render_local_read, g_vk.img_comp_ctrl);
 #endif
     vkGetDeviceQueue(g_vk.dev, g_vk.qfam, 0, &g_vk.queue);
 
@@ -1136,6 +1183,8 @@ static void android_frame_rate(struct ANativeWindow *aw) {
         int mult = g_settings.lsfg_mult < 2 ? 2 : g_settings.lsfg_mult > 4 ? 4 : g_settings.lsfg_mult;
         want = (float)(base * mult), fg = true;
     }
+    const char *afr = getenv("LARECOMP_ANDROID_FRAME_RATE");
+    if (afr && *afr) { want = strtof(afr, NULL); fg = false; }
     if (aw == asked_aw && want == asked) return;
     static int (*set_rate)(struct ANativeWindow *, float, int8_t);
     static int (*set_rate2)(struct ANativeWindow *, float, int8_t, int8_t);
@@ -1346,6 +1395,16 @@ void vk_frame_end(const char *shot_path) {
         for (uint64_t i = 0; i < (uint64_t)w * h; i++) px[i * 4 + 3] = 255;
         vk_save_png(shot_path, px, w, h);
     }
+}
+
+// Spec-compliant pixel dependency ordering on tile GPUs (Mali-G925); gated for A/B via LARECOMP_VK_RASTER_ORDER=0/1.
+bool vk_roaa_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_VK_RASTER_ORDER");
+        on = g_vk.roaa_color && (e ? atoi(e) != 0 : g_vk.props.vendorID == 0x13B5);
+    }
+    return on;
 }
 
 void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h) {
@@ -1638,7 +1697,7 @@ void backend_present(NvnTexture *t) {
             pe = getenv("LARECOMP_PEEK_EVERY") ? atol(getenv("LARECOMP_PEEK_EVERY")) : 300;
             if (pe <= 0) pe = 300;
         }
-        if (pa && total_frames % (unsigned long long)pe == 0 && pa >= GUEST_LO && pa + pl <= GUEST_HI)
+        if (pa && total_frames % (unsigned long long)pe == 0 && rt_in_guest(pa, pl))
             for (uint64_t k = 0; k < pl; k += 8)
                 LOG("[peek] frame %llu %llx: %016llx\n", (unsigned long long)total_frames, (unsigned long long)(pa + k),
                     (unsigned long long)*(const uint64_t *)(uintptr_t)(pa + k));
@@ -1786,13 +1845,13 @@ void backend_present(NvnTexture *t) {
         if (root && (long)total_frames == at) {
             for (int up = 0; up < 16; up++) {  // (from the topmost parent: +0x48)
                 uint64_t p = *(const uint64_t *)(uintptr_t)(root + 0x48);
-                if (p < GUEST_LO || p + 0x80 > GUEST_HI) break;
+                if (!rt_in_guest(p, 0x80)) break;
                 root = p;
             }
             struct { uint64_t h; int d; } stack[256];
             int sp = 0;
             stack[sp++].h = root, stack[0].d = 0;
-            #define GOK(a) ((a) >= GUEST_LO && (a) + 0x80 <= GUEST_HI)
+            #define GOK(a) rt_in_guest((a), 0x80)
             while (sp > 0) {
                 uint64_t h = stack[--sp].h;
                 int d = stack[sp].d;
@@ -1916,15 +1975,29 @@ bool vk_adreno_7xx_8xx(const char *name) {
 }
 bool vk_inplace_reads_on(int setting) { return setting < 0 ? vk_adreno_7xx_8xx(g_vk.props.deviceName) : setting != 0; }
 int vk_between_fps(void) {
+    static int env = -1;
+    if (env < 0) {
+        const char *e = getenv("LARECOMP_BETWEEN_FPS");
+        env = e && atoi(e) > 0 ? atoi(e) : 0;
+    }
+    if (env) return env;
     static int fps = 45;
     static uint64_t next;
     uint64_t now = SDL_GetTicksNS();
     if (now >= next) {
         next = now + 1000000000ull;
-        const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
-        float hz = m ? m->refresh_rate : 0;
-        int f = hz > 110 ? 40 : hz > 80 ? 45 : hz > 50 ? 30 : 45;
-        if (f != fps) LOG("[vk] Frame rate 40 / 45: %d fps on a %.0f Hz screen\n", f, hz);
+        SDL_DisplayID did = window ? SDL_GetDisplayForWindow(window) : SDL_GetPrimaryDisplay();
+        const SDL_DisplayMode *m = did ? SDL_GetCurrentDisplayMode(did) : NULL;
+        float cur_hz = m ? m->refresh_rate : 0, max_hz = cur_hz;
+        int nmodes = 0;
+        SDL_DisplayMode **modes = did ? SDL_GetFullscreenDisplayModes(did, &nmodes) : NULL;
+        if (modes) {
+            for (int i = 0; i < nmodes; i++)
+                if (modes[i] && modes[i]->refresh_rate > max_hz) max_hz = modes[i]->refresh_rate;
+            SDL_free(modes);
+        }
+        int f = max_hz > 110 ? 40 : max_hz > 80 ? 45 : max_hz > 50 ? 30 : 45;
+        if (f != fps) LOG("[vk] Frame rate 40 / 45: %d fps (cur %.0f Hz, max %.0f Hz, %d modes)\n", f, cur_hz, max_hz, nmodes);
         fps = f;
     }
     return fps;
@@ -2172,7 +2245,11 @@ void backend_reset(void) {
     vk_exec_reset();
     g_last_presented = NULL;
 }
-void backend_guest_memory_reset(void) {}  // (exec.c re-imports the heap on first use)
+void backend_guest_memory_reset(void) {  // (exec.c re-imports the heap on first use)
+#ifdef __ANDROID__
+    if (g_vk.dev) { extern void vk_mali_heap_flush_all(void); vk_mali_heap_flush_all(); }
+#endif
+}
 void backend_clear_window(void) {
     static const float black[4] = {0, 0, 0, 1};
 #ifdef __ANDROID__

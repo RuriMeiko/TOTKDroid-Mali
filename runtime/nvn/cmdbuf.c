@@ -60,18 +60,25 @@ int g_cmd_shadow_pages, g_cmd_host_chunks;  // (the memory mappings log: platfor
 
 static uint64_t shadow_at(uint64_t guest) {
     uint64_t page = guest / SHADOW_PAGE + 1;  // (+1: 0 marks an empty slot)
-    uint32_t i;
-    uint8_t *m = shadow_find(page, &i);
+    static __thread uint64_t tls_page;
+    static __thread uint8_t *tls_mem;
+    uint8_t *m = page == tls_page ? tls_mem : NULL;
     if (!m) {
-        pthread_mutex_lock(&g_shadow_lock);
-        if (!(m = shadow_find(page, &i))) {  // (still missing: added at the empty slot it ended on)
-            m = malloc(SHADOW_PAGE * SHADOW_K + sizeof(CmdRec));
-            if (!m) FATAL("nvn: no memory for a command shadow page\n");
-            g_cmd_shadow_pages++;
-            g_shadow[i].mem = m;
-            __atomic_store_n(&g_shadow[i].page, page, __ATOMIC_RELEASE);
+        uint32_t i;
+        m = shadow_find(page, &i);
+        if (!m) {
+            pthread_mutex_lock(&g_shadow_lock);
+            if (!(m = shadow_find(page, &i))) {  // (still missing: added at the empty slot it ended on)
+                m = malloc(SHADOW_PAGE * SHADOW_K + sizeof(CmdRec));
+                if (!m) FATAL("nvn: no memory for a command shadow page\n");
+                g_cmd_shadow_pages++;
+                g_shadow[i].mem = m;
+                __atomic_store_n(&g_shadow[i].page, page, __ATOMIC_RELEASE);
+            }
+            pthread_mutex_unlock(&g_shadow_lock);
         }
-        pthread_mutex_unlock(&g_shadow_lock);
+        tls_page = page;
+        tls_mem = m;
     }
     return (uint64_t)(uintptr_t)m + guest % SHADOW_PAGE * SHADOW_K;
 }
@@ -516,7 +523,7 @@ static void trace_draw(Cpu *c, uint64_t count) {
     if (n++ > 40) return;
     LOG("[trace] draw count %llu lr %llx chain:", (unsigned long long)count, (unsigned long long)c->x[30]);
     uint64_t fp = c->x[29];
-    for (int i = 0; i < 14 && fp >= GUEST_LO && fp < GUEST_LO + 0x1000000000ull && (fp & 7) == 0; i++) {
+    for (int i = 0; i < 14 && rt_in_guest(fp, 16) && (fp & 7) == 0; i++) {
         uint64_t next = *(uint64_t *)(uintptr_t)fp, lr = *(uint64_t *)(uintptr_t)(fp + 8);
         LOG(" %llx", (unsigned long long)lr);
         if (next <= fp) break;
@@ -634,7 +641,7 @@ PLAIN(nvnCommandBufferWaitEvent, CMD_WAIT_EVENT)
 // memory (nvnMemoryPoolGetBufferAddress). An address outside guest memory is logged (once per caller) and dropped.
 NVN(nvnCommandBufferReportCounter) {
     Snap s = snap(c);
-    if (s.x[2] && (s.x[2] < GUEST_LO || s.x[2] >= GUEST_HI)) {
+    if (s.x[2] && !rt_in_guest(s.x[2], 1)) {
         static uint64_t seen[8];
         int k = 0;
         while (k < 8 && seen[k] && seen[k] != c->x[30]) k++;
@@ -654,7 +661,7 @@ NVN(nvnCommandBufferResetCounter) { (void)c; }
 void nvn_check_handles(Cpu *c, const char *what, int n, const uint64_t *h) {
     if (!ENV("LARECOMP_CHECK_HANDLES")) return;
     for (int i = 0; i < n; i++) {
-        bool guest = h[i] >= GUEST_LO && h[i] < GUEST_HI;
+        bool guest = rt_in_guest(h[i], sizeof(CmdRec));
         bool host = h[i] >= 0x6000000000ull;  // (malloc'd overflow memory: high host addresses)
         if ((!guest && !host) || ((const CmdRec *)(uintptr_t)h[i])->op != CMD_BARRIER) {
             static int n_logged;
@@ -668,7 +675,7 @@ void nvn_check_handles(Cpu *c, const char *what, int n, const uint64_t *h) {
 }
 // LARECOMP_CHECK_HANDLES: a submitted list's records are walked first; the first that isn't one is logged with the
 // records before it.
-static bool plausible(uint64_t a) { return (a >= GUEST_LO && a < GUEST_HI) || a >= 0x6000000000ull; }
+static bool plausible(uint64_t a) { return rt_in_guest(a, sizeof(CmdRec)) || a >= 0x6000000000ull; }
 void nvn_check_list(uint64_t h, int depth) {
     if (!ENV("LARECOMP_CHECK_HANDLES") || depth > 4) return;
     uint64_t p = h, prev[8] = {0};

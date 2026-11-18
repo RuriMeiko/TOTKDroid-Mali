@@ -136,9 +136,17 @@ static void strip_names(uint32_t *spv, size_t *nwords) {
 }
 
 uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t *nwords) {
-    bool optimized = getenv("LARECOMP_VK_OPT") != NULL;
+    // Enable spirv-opt (-O) only on explicit request (LARECOMP_VK_OPT=1 or LARECOMP_VK_OPT_FRAG_CS=1), keeping
+    // STAGE_VERTEX at -O0 unless LARECOMP_VK_OPT=1 so depth pre-pass EQUAL comparisons remain bit-invariant (#31).
+    // Apply no_contraction on all optimized stages so FMA contraction never perturbs texel gather rounding or particles.
+    const char *opt_e = getenv("LARECOMP_VK_OPT");
+    const char *opt_fc = getenv("LARECOMP_VK_OPT_FRAG_CS");
+    bool frag_cs_def = stage != STAGE_VERTEX && (opt_fc && atoi(opt_fc) != 0);
+    bool optimized = opt_e ? atoi(opt_e) != 0 : frag_cs_def;
+    bool use_nc = stage == STAGE_VERTEX || optimized;
 #ifdef __ANDROID__
     uint64_t h = vk_shader_source_hash(src, stage, optimized);
+    if (optimized && stage != STAGE_VERTEX) h ^= 0x5555555555555555ull;
     uint32_t api = g_vk.api ? g_vk.api : VK_API_VERSION_1_3;  // (0: no device yet - as 1.3)
     if (api < VK_API_VERSION_1_3) h ^= (uint64_t)api << 32;  // (older SPIR-V for a device below 1.3, below)
 #else
@@ -171,7 +179,7 @@ uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t 
         memcpy(out, shaderc_result_get_bytes(r), n);
         *nwords = n / 4;
         strip_names(out, nwords);
-        if (stage == STAGE_VERTEX) out = no_contraction(out, nwords);
+        if (use_nc) out = no_contraction(out, nwords);
         if (!nocache) cache_store(h, out, *nwords);
     }
     shaderc_result_release(r);

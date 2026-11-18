@@ -1686,7 +1686,7 @@ bool rt_fps60(void) {
 // plain play (the user's cave save, 2026-10-31), which had held a Frame rate 60 game at 30 there for good.
 // LARECOMP_CUTSCENE_FPS30=0: off (cutscenes at the chosen rate). LARECOMP_LOG_CUTSCENE=1: each mark's calls every 2 s.
 static _Atomic uint64_t cutscene_ns;
-static _Atomic uint32_t cutscene_hits[4], cutscene_frame_hits[4];
+static _Atomic uint32_t cutscene_hits[4], cutscene_frame_hits[4], cutscene_streak;
 void rt_cutscene_tick(int which) {
     static _Atomic uint8_t seen[4];
     if (which < 0 || which >= 4) return;
@@ -1696,23 +1696,44 @@ void rt_cutscene_tick(int which) {
 }
 // A movie's video frame handed to the game (hle/movie.c): pre-rendered scenes (TOTK's DmT_OP_GanonWakeUp_PreRender)
 // call none of the marks, and at 60 fps the picture ran ahead of the sound.
-void rt_movie_frame(void) { atomic_store_explicit(&cutscene_ns, plat_now_ns(), memory_order_relaxed); }
+static _Atomic uint64_t movie_ns;  // (the last video frame handed to the game: rt_movie_playing)
+void rt_movie_frame(void) {
+    uint64_t now = plat_now_ns();
+    atomic_store_explicit(&cutscene_ns, now, memory_order_relaxed);
+    atomic_store_explicit(&movie_ns, now, memory_order_relaxed);
+}
+// A pre-rendered movie is on screen (a video frame within 300 ms): its picture is a layout-wide pane, which the wide
+// screen must not stretch (vulkan/exec.c cbuf_info) - a 16:9 film on a 20:9 phone came out squashed sideways
+bool rt_movie_playing(void) {
+    uint64_t t = atomic_load_explicit(&movie_ns, memory_order_relaxed);
+    return t && plat_now_ns() - t < 300000000ull;
+}
 // The scripted camera animation finished (native.c fix_camera_done): no 200 ms tail. Another mark still running
 // once or twice a frame sets the hold again at the next present.
 void rt_cutscene_done(void) {
     atomic_store_explicit(&cutscene_frame_hits[3], 0, memory_order_relaxed);
+    atomic_store_explicit(&cutscene_streak, 0, memory_order_relaxed);
     atomic_store_explicit(&cutscene_ns, 0, memory_order_relaxed);
     static _Atomic uint32_t n;
     uint32_t k = atomic_fetch_add_explicit(&n, 1, memory_order_relaxed);
     if (k < 8 || getenv("LARECOMP_LOG_CUTSCENE")) LOG("[totk] cutscene: camera animation done\n");
 }
 static void rt_cutscene_present(void) {  // (each present: the marks of the frame it ends)
+    uint32_t mask = 0, c[4];
     for (int i = 0; i < 4; i++) {
-        uint32_t n = atomic_exchange_explicit(&cutscene_frame_hits[i], 0, memory_order_relaxed);
-        if (n >= 1 && n <= 2) atomic_store_explicit(&cutscene_ns, plat_now_ns(), memory_order_relaxed);
+        c[i] = atomic_exchange_explicit(&cutscene_frame_hits[i], 0, memory_order_relaxed);
+        if (i != 2 && c[i] >= 1 && c[i] <= 2) mask |= (1u << i);
     }
     static int log = -1;
     if (log < 0) log = getenv("LARECOMP_LOG_CUTSCENE") != NULL;
+    if (mask) {
+        uint32_t s = atomic_fetch_add_explicit(&cutscene_streak, 1, memory_order_relaxed) + 1;
+        if (s >= 3) atomic_store_explicit(&cutscene_ns, plat_now_ns(), memory_order_relaxed);
+        if (log && s == 3)
+            LOG("[totk] cutscene active: mask=%#x marks=[%u %u %u %u]\n", mask, c[0], c[1], c[2], c[3]);
+    } else {
+        atomic_store_explicit(&cutscene_streak, 0, memory_order_relaxed);
+    }
     if (log) {
         static uint64_t last_log;
         uint64_t now = plat_now_ns();
@@ -1959,7 +1980,7 @@ uint32_t rt_dynres_scale(uint32_t game) {
 static float dynres_tier_scale(uint64_t ctl, uint32_t tier) {
     if (tier == 0xffffffffu) return 1.0f;
     uint64_t end = ctl + 0x150, node = *(const uint64_t *)(uintptr_t)(ctl + 0x158);
-    for (int i = 0; i < 64 && node != end && node >= GUEST_LO + 0x18 && node < GUEST_HI; i++) {
+    for (int i = 0; i < 64 && node != end && rt_in_guest(node - 0x18, 0x28); i++) {
         if (*(const uint32_t *)(uintptr_t)(node - 8) == tier) {
             float f;
             memcpy(&f, (const void *)(uintptr_t)(node - 0x14), 4);

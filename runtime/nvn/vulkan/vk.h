@@ -31,6 +31,8 @@ void vk_wait_ready(void);    // device.c: until the device exists (the window's 
 void vk_vamm_before_map(uint64_t addr, uint64_t size);
 bool vk_vamm_buffer(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off);
 void vk_vamm_reset(void);
+bool vk_mali_bda_heap_wanted(void);
+bool vk_prealloc_mali_heap(uint64_t *base_out, uint64_t *size_out);
 #endif
 const char *vk_fatal_hint(VkResult r);  // exec.c: what to change, after an out-of-memory error ("" none)
 #define VK_CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { if (r_ == VK_ERROR_DEVICE_LOST) vk_device_fault_report(); \
@@ -54,6 +56,9 @@ typedef struct {
     unsigned subgroup_stages;  // (1 << STAGE_*) the stages whose shaders may use subgroup operations (device.c)
     bool null_desc, shader_float16;  // (TOTK_LSFG) VK_EXT_robustness2's null descriptors and 16-bit floats on (framegen.c)
     bool dyn_render;              // VK_KHR_dynamic_rendering in use; without it, classic render passes (rpcompat.c)
+    bool roaa_color, roaa_depth, roaa_stencil;  // VK_EXT_rasterization_order_attachment_access supported & enabled
+    bool dyn_render_local_read;   // VK_KHR_dynamic_rendering_local_read supported & enabled
+    bool img_comp_ctrl;           // VK_EXT_image_compression_control supported & enabled
     bool sync2;                   // synchronization2 in use; without it, Vulkan 1.0 barriers (device.c sync1_*)
     bool eds;                     // extended dynamic state in use; without it, those states (and extended dynamic state
                                   // 2's) baked into pipelines (exec.c PipeKey.fx)
@@ -191,4 +196,5 @@ VkShaderModule vk_compile_glsl(const char *src, int stage, const char *name);  /
 VkShaderModule vk_builtin_shader(const char *name);  // internal shaders (clear, copy, present)
 
 // ---- device / window (device.c)
+bool vk_roaa_on(void);
 void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h);
