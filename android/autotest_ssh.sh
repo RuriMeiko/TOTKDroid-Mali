@@ -58,7 +58,8 @@ adb_cmd() {
 restore_safe_fn() {
     resolve_adb_mode
     adb_cmd shell "am force-stop $PKG" >/dev/null 2>&1 || true
-    adb_cmd logcat -c >/dev/null 2>&1 || true
+    adb_cmd logcat -G 16M >/dev/null 2>&1 || true
+adb_cmd logcat -c >/dev/null 2>&1 || true
     adb_cmd shell "am start -n '$ACT' --es import_save '$SAFE_ZIP'" >/dev/null
     local ok=0 _
     for _ in $(seq 25); do
@@ -272,7 +273,8 @@ echo "[$LABEL] cool (SKIN=$skin CPU=$cpu GPU=$gpu BAT=$bat hr=$hr batt=$lvl% ac=
 
 if [ -n "$SAVE_ZIP" ]; then
     NEED_RESTORE=1
-    adb_cmd logcat -c
+    adb_cmd logcat -G 16M >/dev/null 2>&1 || true
+adb_cmd logcat -c
     adb_cmd shell "am start -n '$ACT' --es import_save '$SAVE_ZIP'" >/dev/null
     ok=0
     for _ in $(seq 25); do
@@ -293,6 +295,7 @@ fi
 INPUT_SEQ=${INPUT_SEQ:-$(awk 'BEGIN{for (f = 240; f <= 1400; f += 90) printf "%s%d:A:6", (f > 240 ? "," : ""), f}')}
 ENV="LARECOMP_NO_LAUNCHER=1,LARECOMP_DRV_TIMES=1,LARECOMP_INPUT=$INPUT_SEQ${EXTRA:+,$EXTRA}"
 
+adb_cmd logcat -G 16M >/dev/null 2>&1 || true
 adb_cmd logcat -c
 adb_cmd logcat -v time -s TOTKRecompAndroid:I DEBUG:V libc:F > "$RUN.log" &
 LC=$!
