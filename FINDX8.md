@@ -229,6 +229,9 @@ Gemini **SAI** ở các điểm (đã kiểm chứng trên máy thật):
 - `5e4e704` `docs/FINDX8: log Wave 11 final stability 360s, icon-tap defaults, and final build hashes`
 - `8ff8421` `platform/settings: render-thread repin, ADPF fps_mode thermal clamp, and crisp_v2 sync_lag=1 migration`
 - `f10e54a` `nvn/vulkan: narrow dchain, vcache page hash, synclag vamm copy, menu drain, and vk profiler`
+- `2047ecd` `docs/FINDX8: log Waves 12-14 40fps pipeline, ADPF thermal clamp, and final build hashes`
+- `7e07cc5` `platform/adpf: add BatteryManager/sysfs temp telemetry and non-AC headroom backoff`
+- `8a697a3` `nvn/vulkan: mitigate menu-close terrain flicker, saw_world close capture, and opt-in synclag ucache`
 
 ### 10.7 Wave 12–14: Pipeline 40 FPS Ổn Định 360 s Ở 1x Native (`8ff8421`, `f10e54a`)
 
@@ -250,33 +253,46 @@ Gemini **SAI** ở các điểm (đã kiểm chứng trên máy thật):
    - **Icon-tap zero-env mặc định 100% crisp 1x (`settings.c` + `android.c`):** Migration sentinel `.findx8_crisp_v2` tự chuyển `totkrecompandroid.ini` trên máy (`shadow_res=0`, `far_clip=0`, `frame_rate=45`, `sync_lag=1`, `upscaler=sgsr1`, `antialias=off`, `resolution=1x`).
    - **Pipeline 40 FPS không ribbon & không glitch pause-menu (`objects.c` + `exec.c` + `device.c`):** `SYNC_LAG=1` kèm `synclag_vamm_copy=1` + drain `!world` (`LARECOMP_LAG_SETTLE=15`) + mặc định `LARECOMP_SYNCLAG_GUARDS=0` loại bỏ hoàn toàn ribbon kéo giãn và giữ burst pause-menu (`menu_shots_w13/menu_02_p0_f974..p5_f979.png`) sạch 100%, cùng `RENDER_REPIN=1` chống ADPF đẩy render thread khỏi P-cores.
    - **Sửa tụt FPS nhiệt Q3/Q4 (`android.c` ADPF `fps_mode` thermal clamp):** Trước Wave 14, ADPF yêu cầu `13.3 ms` (`75 FPS`) khiến `p4=2700 / p7=2900` đẩy `BAT` lên `38.8–41.4°C` / `SKIN 46.2°C` rồi sập GPU xuống `~20 FPS`. Wave 14 clamp `target_ns >= 25.0 ms` cho `fps_mode=4` (`MARGIN=0` trên `g_topo.hetero`) và `LARECOMP_ADPF_THERMAL=2` (`27.5 / 30.0 / 33.33 ms` theo headroom), giúp **`w14_cool_40fps_360s`** giữ **`Q3=39.49` & `Q4=39.49 FPS` (kết thúc `40.0 FPS` ở `t=360.8s`)**, `4810.0 mW` mean, `BAT 37.1°C`, `SKIN 42.2°C`, **`status_max=0`**, **0 crash**.
+2. **Đã chuẩn bị Offline Wave 15 (`7e07cc5`, `8a697a3`, chờ cắm USB trực tiếp để verify trên máy):**
+   - **Menu-Close Terrain Flicker (`exec.c` + `textures.c`, mặc định `LARECOMP_MENU_CLOSE_FIX=1`, hỗ trợ `=0` A/B):** Track `vk_world_frame()` (yêu cầu `RS_SCENE` + `>= 500` draws + `>= 1` dispatch, loại màn save/load) và mở cửa sổ 30 frame `vk_menu_close_warm_active()` khi quay lại thế giới (`> 5` frame away): ép `gpu_nonraster_pending = true` 3 frame đầu (`f+0..f+2`), thêm `VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT` trong `begin_pass()` cho terrain CDLOD vertex texture reads, và bỏ qua `calm` sparse texture sampling suốt 30 frame resume (`0` overhead ở trạng thái ổn định).
+   - **Menu-Close 16-Frame Diagnostic Capture (`device.c`):** `menu_shot_path()` dùng `vk_world_frame()` + `saw_world` guard và chụp 16 frame liên tiếp `close_%02d_p%02d_f%llu.png` (`0.00..0.40s`) khi bấm `B`/`PLUS` thoát menu hoặc quay lại thế giới. (`w15_close_before` xác nhận `START_FRAME=850` chạy trước `first_world_entry f895`; khi test USB local dùng `LARECOMP_INPUT_START_FRAME=920`).
+   - **Non-AC Battery-Temp ADPF Protection (`android.c`):** Đọc `g_batt_deci_c` từ `nativeDeviceStats` (kèm fallback `/sys/class/power_supply/battery/temp` 2s/lần) và lùi mượt `25.0 -> 27.5` (`>=36.2°C` / `hr>=0.34`) `-> 30.0` (`>=37.5°C` / `hr>=0.45`) `-> 33.33 ms` (`>=38.3°C` / `hr>=0.58`) trước ngưỡng DVFS `38.8°C BAT` của ColorOS.
+   - **Opt-in `sync_lag=1` UBO Cache (`exec.c`):** `LARECOMP_VK_UBO_CACHE=1` mở cho static UBO (`!dk`) — giữ mặc định `0` (cần snapshot transient UBO trước khi bật mặc định dưới `SYNC_LAG=1`).
 
 ## 12. Đường Dẫn Quan Trọng & Lệnh Tái Hiện
 
-- **Thiết bị & kết nối:** OPPO Find X8 `CPH2651` (`856D59B6DAEIKZV8`), qua SSH `rurimeiko@100.117.57.37` (`~/.local/opt/scrcpy/adb`).
+- **Thiết bị & kết nối:** OPPO Find X8 `CPH2651` (`856D59B6DAEIKZV8`), qua USB trực tiếp (`ADB_MODE=local`, `/usr/bin/adb` `37.0.1`) hoặc SSH `rurimeiko@100.117.57.37`.
 - **File an toàn (KHÔNG ghi đè):**
   - Save gốc post-intro: `/home/ruri-meiko/TOTKDroid/android/out/totk_save_postintro_SAFE.zip` (`1,293,646` B, sha256 `4ad8450927e13347236b22d8e4f00026b220a8e204c1802`), bản giải nén `/home/ruri-meiko/TOTKDroid/android/out/user_postintro_save_SAFE/`, trên máy `/sdcard/Download/totk_save_postintro_SAFE.zip`.
   - Input trace & Crisp INI: `/home/ruri-meiko/TOTKDroid/android/out/totk_trace_w2_SAFE.txt` (sha256 `5015cc1e89b45fdad52ffaafba81cac45692d914969c2a4a7e4cbd32d09979b3`), `/home/ruri-meiko/TOTKDroid/android/out/user_crisp.ini` (`sync_lag = 1`, `/sdcard/Download/totk_w3_crisp.ini`).
-  - **Build Final Wave 14 (đang chạy live trong `code_cache/hotlib/libmain.so` trên máy):**
+  - **Build Wave 14 (live gần nhất trên máy trước khi rút USB):**
     - `android/out/libmain-hydrogen-final.so` (`3,635,008` B, sha256 `3c28efd51a13fd06fe2281e46fe637c557f60980bc9e5977d588873134c4ebe6`)
     - `android/out/totk-dev-hydrogen-final.apk` (`24,777,299` B, sha256 `6d7ef0e6a3d9c1b8efa5685e7898a13f2c63584fdfb2bf003f9767d9bd813cbb`)
-- **Lệnh build, test & benchmark:**
+  - **Build Wave 15 Offline Ready (chờ `--push-lib` khi cắm USB trực tiếp):**
+    - `android/out/libmain-hydrogen-w15.so` (`3,637,200` B, sha256 `7d74c596bb89550491a2b83512ca736407e204070e47842f39f7e5f3472cca48`)
+    - `android/out/totk-dev-hydrogen-w15.apk` (`24,778,178` B, sha256 `1a5083d2942e74d081afe5c91cab18079f35153af0b24857b3d605d1fc11fe10`)
+- **Lệnh build, test & verify khi cắm USB trực tiếp (`ADB_MODE=local`):**
 ```bash
 # 1. Build APK + stripped libmain.so
 export JAVA_HOME=~/tools/jdk ANDROID_HOME=~/Android/Sdk
 cd /home/ruri-meiko/TOTKDroid/android/totkrecompandroid && bash gradlew assembleDebug --no-daemon
 
-# 2. Chạy toàn bộ test offline ASan+UBSan+LSan
+# 2. Chạy toàn bộ test offline ASan+UBSan+LSan (gồm test_wave15_invariants)
 cd /home/ruri-meiko/TOTKDroid && bash android/out/offline_tests/run_suite.sh
 
-# 3. Đẩy libmain.so không cần cài lại APK (0.013s)
-ADB_MODE=ssh bash android/autotest_ssh.sh --push-lib android/out/libmain-hydrogen-final.so
+# 3. Đẩy Wave 15 libmain.so qua USB trực tiếp
+ADB_MODE=local bash android/autotest_ssh.sh --push-lib android/out/libmain-hydrogen-w15.so
 
-# 4. Benchmark 360s stability zero-env (luôn RESTORE_SAFE=1 ở lượt cuối)
-ADB_MODE=ssh RESTORE_SAFE=1 SECS=360 COOL_SKIN=37.5 COOL_CPU=65 SHOT_TS="15 85 200 320" \
-  bash android/autotest_ssh.sh w14_cool_40fps_360s \
-  "LARECOMP_INPUT_REPLAY=/sdcard/Android/data/com.totkrecompandroid.dev/files/totk_trace_w2.txt,LARECOMP_INPUT_START_FRAME=850"
+# 4. A/B Menu-Close Flicker (BEFORE FIX=0 -> AFTER FIX=1), kéo close_*.png từ /sdcard/Android/data/...
+ADB_MODE=local SECS=60 WARM=35 COOL_SKIN=41.0 COOL_CPU=65 SHOT_TS="45 55" \
+  bash android/autotest_ssh.sh w15_close_fix1 \
+  "LARECOMP_MENU_CLOSE_FIX=1,LARECOMP_MENU_SHOT_DIR=/sdcard/Android/data/com.totkrecompandroid.dev/files/menu_close_after,LARECOMP_INPUT_REPLAY=/sdcard/Android/data/com.totkrecompandroid.dev/files/totk_trace_w2.txt,LARECOMP_INPUT_START_FRAME=920"
 
-# 5. Khôi phục save gốc nếu dừng giữa chừng
-ADB_MODE=ssh bash android/autotest_ssh.sh --restore-safe
+# 5. Benchmark 360s stability zero-env non-AC (luôn RESTORE_SAFE=1 ở lượt cuối)
+ADB_MODE=local RESTORE_SAFE=1 SECS=360 COOL_SKIN=37.5 COOL_CPU=65 SHOT_TS="15 85 200 320" \
+  bash android/autotest_ssh.sh w15_home_40fps_360s \
+  "LARECOMP_INPUT_REPLAY=/sdcard/Android/data/com.totkrecompandroid.dev/files/totk_trace_w2.txt,LARECOMP_INPUT_START_FRAME=920"
+
+# 6. Khôi phục save gốc nếu dừng giữa chừng
+ADB_MODE=local bash android/autotest_ssh.sh --restore-safe
 ```
