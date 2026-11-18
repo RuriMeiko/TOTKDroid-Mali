@@ -51,7 +51,7 @@ adb_cmd() {
         for a in "$@"; do
             printf -v args "%s %q" "$args" "$a"
         done
-        ssh -o BatchMode=yes -o ConnectTimeout=10 "$SSH_HOST" "$ADB_BIN -s $ADB_SERIAL$args"
+        ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 "$SSH_HOST" "$ADB_BIN -s $ADB_SERIAL$args"
     fi
 }
 
@@ -223,9 +223,15 @@ sample_threads() {
     " >> "$RUN.threads" 2>/dev/null
 }
 
+stop_remote_logcat() {
+    [ "${RESOLVED_MODE:-ssh}" = "ssh" ] || return 0
+    ssh -o BatchMode=yes -o ConnectTimeout=5 "$SSH_HOST" "pkill -f '[a]db -s $ADB_SERIAL logcat' >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
+}
+
 cleanup() {
     adb_cmd shell "am force-stop com.totkrecompandroid.dev; am force-stop com.totkrecompandroid" >/dev/null 2>&1 || true
     [ -n "${LC:-}" ] && kill "$LC" 2>/dev/null || true
+    stop_remote_logcat
     if [ "$RESTORE_SAFE" = "1" ] && [ "$NEED_RESTORE" = "1" ]; then
         NEED_RESTORE=0
         restore_safe_fn || true
@@ -342,6 +348,7 @@ adb_cmd exec-out screencap -p > "$RUN.png"
 adb_cmd shell "am force-stop '$PKG'" >/dev/null
 kill "$LC" 2>/dev/null || true
 wait "$LC" 2>/dev/null || true
+stop_remote_logcat
 LC=""
 
 if [ "$RESTORE_SAFE" = "1" ] && [ "$NEED_RESTORE" = "1" ]; then
