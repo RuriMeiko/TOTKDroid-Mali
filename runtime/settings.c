@@ -435,6 +435,21 @@ void settings_load(void) {
                 LOG("[settings] migrated Find X8 crisp defaults once (%s)\n", SETTINGS_FILE);
             }
         }
+        // v3: Output resolution at the screen's own lines. With Auto (1080 lines, scaled up to the screen's 1256) the
+        // inventory's blurred backdrop had coloured specks and faint lines - none at Screen, same build (Find X8,
+        // 2026-11-18: 294-664 speck pixels a frame vs 0; Wave 13's clean shots were taken with output = screen) - and
+        // it's sharper. Once, so a later choice in the menu stays.
+        if (root && *root && (size_t)snprintf(sentinel, sizeof sentinel, "%s/.findx8_output_v3", root) < sizeof sentinel &&
+            access(sentinel, F_OK) != 0) {
+            g_settings.out_lines = 0;
+            FILE *sf = fopen(sentinel, "w");
+            if (sf) {
+                fputs("1\n", sf);
+                fclose(sf);
+                settings_save();
+                LOG("[settings] Find X8: output resolution set to the screen once (%s)\n", SETTINGS_FILE);
+            }
+        }
     }
 #endif
 }
