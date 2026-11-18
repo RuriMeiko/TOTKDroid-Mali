@@ -1543,27 +1543,24 @@ static const char *menu_shot_path(uint64_t fno) {
             was_in_world = true;
             saw_world = true;
         }
-        if (in_totk_menu && !in_menu && scene_recent) {
-            if (!close_left && close_id < 8) {
-                close_left = 16;
-                close_idx = 0;
-                close_id++;
-                burst_left = 0;
-            } else if (close_left > 0 && close_left < 10) {
-                close_left = 10;
-            }
-            in_totk_menu = false;
-        } else if (saw_world && (!scene_recent || in_menu)) {
-            in_totk_menu = true;
+        // The close burst fires only on B/PLUS pressed while the game's own menu flag (framepace_in_menu: inventory,
+        // map, pause) was up the frame before. The old scene-heuristic trigger (RS_SCENE + 500 draws + a dispatch)
+        // also matched the save-load "Tip" screen, so bursts landed on loading frames (w15_close_fix0, f787).
+        (void)in_totk_menu;
+        static int close_n = -1;
+        if (close_n < 0) {
+            const char *e = getenv("LARECOMP_CLOSE_SHOTS");
+            close_n = e && *e ? atoi(e) : 16;
+            if (close_n < 1) close_n = 1;
+            if (close_n > 64) close_n = 64;
         }
-        if (in_totk_menu && close_btn && !close_left && close_id < 8) {
-            close_left = 16;
+        if (prev_menu && close_btn && !close_left && close_id < 8) {
+            close_left = close_n;
             close_idx = 0;
             close_id++;
             burst_left = 0;
         }
-        if (saw_world && !burst_left && !close_left && burst_id < 8 &&
-            ((!prev_menu && in_menu) || (was_in_world && !scene_recent))) {
+        if (saw_world && !burst_left && !close_left && burst_id < 8 && !prev_menu && in_menu) {
             burst_left = 6;
             burst_idx = 0;
             burst_id++;
