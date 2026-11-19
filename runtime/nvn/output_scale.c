@@ -156,7 +156,7 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
         if (fx < 0) {
             const char *e = getenv("LARECOMP_SCENE_SXY");
             fx = 0;
-            if (e && sscanf(e, "%lf,%lf", &fx, &fy) != 2) fx = 0;
+            if (e && sscanf(e, "%lf%*[,:x]%lf", &fx, &fy) != 2) fx = 0;  // (x,y / x:y / xXy: a launch env list is comma-separated)
         }
         if (fx > 0 && fy > 0) { o->scene_sx = fx; o->scene_sy = fy; }
         else if (forced <= 0 && mode == 1 && g_settings.scene_sx > 0 && g_settings.scene_sy > 0 && reshape) {
