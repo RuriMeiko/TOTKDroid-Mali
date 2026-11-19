@@ -5262,10 +5262,14 @@ static bool synclag_vamm_copy_on(void) {
 }
 
 static bool ubo_direct(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {
+    // (its own "read" flag: unset, on stays -1 - the auto choice - and `on < 0` as the test read the environment again
+    // on every draw: getenv + strncmp were ~15% of the render thread, the 40 fps limit, Find X8 simpleperf 2026-11-19)
     static int on = -1;
-    if (on < 0) {
+    static bool on_read;
+    if (!on_read) {
         const char *e = getenv("LARECOMP_UBO_DIRECT");
         on = e ? (atoi(e) != 0 ? 1 : 0) : -1;
+        on_read = true;
     }
     bool sl_on = sync_lag_active();
     extern int vk_ab(const char *what);
