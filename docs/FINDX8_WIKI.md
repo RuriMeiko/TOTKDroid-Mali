@@ -62,7 +62,8 @@ cd /home/ruri-meiko/TOTKDroid && git bundle create ~/TOTKDroid_KEEP_wip-aot-prew
 | `8256407` | **SGSR1 `UseEdgeDirection` (Qualcomm) + AF 8× floor** (`shaders.c`, `exec.c`, `textures.c`) | Nét cảnh xa & viền chéo rõ hơn, tổng GPU `[gpuprof]` `29.09 ms` |
 | `c282edf` | **Auto-fallback 30.43 ↔ 40.58 FPS theo Tiết kiệm pin / 60 Hz** (`platform.h`, `android.c`, `device.c`, `objects.c`) | Đọc `PowerManager.isPowerSaveMode()` qua C JNI (hotlib 100%), fix lỗi làm tròn 60 Hz & jitter ±2 µs |
 | `fb580e6` + `ce9148b` *(v16)* | **Xóa vòng đen bầu trời (`d->max_aniso > 1.0f`) + ADPF `mode_ns = 22.5 ms` + VMA BDA flag** (`textures.c`, `android.c`, `device.c`, `objects.c`, `exec.c`) | Ngoài thế giới giữ cứng **40.5–40.8 FPS suốt 60s** (`max 26 ms`, `305k–405k draws/2s`). Phát hiện 3 vấn đề mới từ log sống `v16_live.log`/`v16_live2.log` → xử lý ở v17 |
-| **Giai đoạn 1 (`v17`)** | **Sửa tụt 17–20 FPS ở 40 °C + gỡ sụt 27.5 FPS hội thoại + vá 3 lỗ hổng snapshot `nn::font`** (`objects.c`, `framepace.c`, `android.c`, `platform.h`, `exec.c`) | Đã build `libmain-v17.so`, đẩy `--push-lib`; chờ người dùng test xác nhận `[font-bda]` & nhiệt 40 °C |
+| `b992d0f` *(v17)* | **Giai đoạn 1 — Sửa vách nhiệt 40 °C + gỡ sụt 27.5 FPS hội thoại + chẩn đoán `[font-bda]`** (`objects.c`, `framepace.c`, `android.c`, `platform.h`, `exec.c`) | `thermal step 2` kích đúng ở `39.5 °C` (`wt 1226 → 17 ms`, về 30 FPS ngay). Log `[font-bda]` bắt sống lỗi **703 MB `st.sbuf[0][0]`** làm `snapped=0` và khiến SoC vọt `100.39 °C`! |
+| **Giai đoạn 2 (`v18`)** | **Diệt tận gốc bug 703 MB `nn::font` (hết nháy chữ + cắt 703 MB cache flush gây nóng 100 °C) + hạ AF floor `8× → 4×` giảm nhấp nháy địa hình xa** (`exec.c`, `textures.c`) | Đã build `libmain-v18.so`, đẩy `--push-lib`; chờ test xác nhận `snapped=1`, hết nháy chữ, nhiệt SoC giảm mạnh, và rà `[mali-big-sbuf]` / `[mali-flush]` |
 
 ---
 
@@ -77,17 +78,25 @@ cd /home/ruri-meiko/TOTKDroid && git bundle create ~/TOTKDroid_KEEP_wip-aot-prew
   - `framepace.c`: theo dõi liên tiếp 3 nhịp (~3s) `thermal >= 2` HOẶC `plat_batt_deci_c() >= 395 && thermal >= 1` → hạ êm xuống `mode 1` (**30.43 FPS**, `121.74 Hz ÷ 4`, ADPF `33.3 ms`) để cắt ~35–40% công suất, dập xoáy tụt xung trước khi chạm mức 13–20 FPS; tự nâng lại **40.58 FPS** sau 20s khi `thermal <= 1 && batt <= 38.5 °C`.
   - `objects.c`: tắt mặc định `LARECOMP_SYNCLAG_UI_SAFE=0` để không làm `wt` vọt lên `1,269 ms` lúc hội thoại / mở ống nhòm.
 
-### 4.2. Chữ hội thoại / nhiệm vụ nháy (`nn::font` — bằng chứng frame 633 `worst_dlg.png`)
-- **Bằng chứng (`17f67c393cfbdef2.spv`):**
-  - Shader đỉnh `nn::font` dùng `OpCapability PhysicalStorageBufferAddresses` (BDA), đọc trực tiếp 13 uint32/glyph (`x, y, w, h, u, v, color`) từ **`st.sbuf[0][0]` (`cb0[17]`)** qua `GHeapAddr` (binding 17).
-  - Trong `v16`, `ui_gmem_prepare()` có 3 lỗi khiến nó **trượt qua** draw chữ:
-    1. Gọi ở `exec.c:10037` **trước `begin_pass()`** (`L10044`) → `pass_is_out` còn `false` ở draw đầu tiên.
-    2. Chỉ kích hoạt khi `pass_is_out == true`, bỏ sót các pass vẽ chữ vào **texture layout off-screen** của TOTK (`!pass_is_out`).
-    3. Giới hạn `<= 256 KB` → bỏ qua nếu `st.sbuf[0][0]` là pool lớn hơn.
-- **Giải pháp (`v17`):**
-  - Dời `ui_gmem_prepare()` **sau `begin_pass()`** (ngay trước `stage_set` của vertex stage).
-  - Nhận diện `font_draw` khi fragment shader bind font glyph atlas (`ft->flags & 0x10`, `2048×4096 R8`).
-  - Kích hoạt cả `ui_gmem_prepare()` lẫn `snap_ui` cho `pass_is_out || font_draw`, tăng giới hạn lên **2 MB** (kèm memo 8 slot theo `(pend, lo, sz)` với buffer `> 64 KB`), và in tối đa 8 dòng log `[font-bda]` để xác minh 100% trên máy thật.
+### 4.2. Chữ hội thoại / nhiệm vụ nháy + Quả bom nhiệt 703 MB (`nn::font` — đã bắt sống 100% ở `v17_live.log`!)
+- **Bằng chứng `[font-bda]` trong `v17_live.log`:**
+  ```
+  [font-bda] stage 0 out=0 rt=570x105   sbuf=5f4a9e2100+737022208 outside=0 snapped=0
+  [font-bda] stage 0 out=1 rt=1920x1080 sbuf=5f4a9e2600+737020928 outside=0 snapped=0
+  [font-bda] stage 0 out=0 rt=570x105   sbuf=5f4a9e2900+737020160 outside=0 snapped=0
+  [font-bda] stage 0 out=1 rt=1920x1080 sbuf=5f4a9e2e00+737018880 outside=0 snapped=0
+  ```
+  - Shader đỉnh `nn::font` ([17f67c393cfbdef2.spv](file:///home/ruri-meiko/.gemini/antigravity-cli/brain/806e2e9c-f267-4849-b37f-f41d2e7be80a/scratch/17f67c393cfbdef2.spv)) đọc 13 uint32/glyph từ `st.sbuf[0][0]` qua BDA `GHeapAddr`, vẽ xen kẽ vào target off-screen `570×105` (`out=0`) và `1920×1080` (`out=1`).
+  - **Phát hiện chấn động:** Mỗi draw chữ chỉ đọc `0x300..0x500` byte (~1 KB), **NHƯNG TOTK truyền `st.sbuf[0][0].size = pool_end - addr = 737,022,208 byte` (703 MB!!)**. Hậu quả kép:
+    1. `ui_gmem_prepare()` thấy `703 MB > 2 MB` nên **luôn bỏ qua (`snapped=0`)** → chữ vẫn nháy!
+    2. `mali_note_sbufs(0)` ghi nhận nguyên **703 MB** vào `vkFlushMappedMemoryRanges()` **trên mọi submission** (~200 lần/giây!) → CPU/SLC phải chạy `DC CVAC` hàng trăm GB/giây, đẩy SoC lên tới **`100.39 °C` (`mStatus = 5`)** khiến FPS rơi về 18–21 FPS dù đã hạ 30 FPS!
+- **Giải pháp (`v18`):**
+  - `exec.c` (`ui_gmem_prepare`): với `font_draw`, kẹp vùng snapshot vào đúng kích thước thực tế `(draw_count + 16) * inst * 64` (giới hạn `16–128 KB`) → **100% draw chữ `snapped=1`** vào `vk_transient` coherent (diệt triệt để race `sync_lag=1` lẫn non-coherent DRAM).
+  - `exec.c` (`draw`): dời `mali_note_sbufs(0/1)` **sau** `ui_gmem_prepare(0/1)` và **không gọi** khi đã có `ui_gaddr` → cắt đứt ngay 703 MB cache flush mỗi submission! Kèm log `[mali-big-sbuf]` & `[mali-flush]` để phát hiện nếu còn shader khác bind pool lớn tương tự.
+
+### 4.3. Địa hình ở xa bị nhấp nháy (`v18`)
+- Nghi phạm #1: `LARECOMP_MIN_ANISO = 8.0` ở `textures.c:2312` ép lọc bất đẳng hướng 8× lên terrain tile atlas `5120×5120` (chỉ có viền 4-texel, cộng thêm SGSR1 EdgeDirection sharpening khi tắt AA) → gây nhấp nháy / lấp lánh mip ở góc nghiêng xa.
+- Đã hạ sàn `LARECOMP_MIN_ANISO` xuống **`4.0`** trong `v18`. Nếu sau `v18` địa hình xa vẫn còn chớp mảng lớn (khác với lấp lánh mip), nghi phạm #2 là `ROAA=2` (`inplace_nobreak` trên pass 8-color G-buffer khi `texture()` đọc lại attachment mà không có `inplace_barrier`).
 
 ### 4.3. Các hiện tượng đồ họa đã kiểm chứng
 - **Vòng tròn tối đồng tâm trên bầu trời (`sky_ring_t16.png`):** Do ép AF 8× lên sampler `max_aniso == 1` của sky dome / atmosphere LUT. Đã sửa ở `v16` (`textures.c:2305`, chặn `d->max_aniso > 1.0f`).

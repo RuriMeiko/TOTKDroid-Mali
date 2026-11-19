@@ -2309,7 +2309,7 @@ static VkSampler make_sampler(const NvnSamplerDesc *d, bool compare) {
         if (min_aniso < 0.0f) {
             const char *e = getenv("LARECOMP_MIN_ANISO");
             bool mali_g925 = g_vk.props.vendorID == 0x13B5 && strstr(g_vk.props.deviceName, "G925") != NULL;
-            min_aniso = e ? (float)atof(e) : (mali_g925 ? 8.0f : 0.0f);
+            min_aniso = e ? (float)atof(e) : (mali_g925 ? 4.0f : 0.0f);
         }
         if (d->max_aniso > 1.0f && min_aniso > aniso && mf >= 3 && !d->compare_mode) aniso = min_aniso;
     }

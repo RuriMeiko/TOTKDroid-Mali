@@ -6590,17 +6590,32 @@ static uint64_t vk_transient_bda(VkSpan sp) {
 // bound sbuf span into vk_transient (HOST_COHERENT) + redirect GHeapAddr so neither Frame N+1 CPU writes under
 // sync_lag=1 nor Mali non-coherent HEAP_BASE cache lines can corrupt Frame N's text.
 // Spans > 64 KB (up to 2 MB) are memoized once per submission (pend, lo, sz) to avoid redundant ring traffic.
-static void ui_gmem_prepare(int stage, const ShaderInfo *si, bool ui_or_font, bool font_draw) {
+static void ui_gmem_prepare(int stage, const ShaderInfo *si, bool ui_or_font, bool font_draw,
+                            uint64_t draw_count, uint64_t draw_inst) {
     int sg = stage == 1 ? 1 : 0;
     ui_gaddr[sg] = (VkDescriptorBufferInfo){0};
     if (!gmem_mali_bda || !ui_or_font || !si || !si->uses_gmem || si->uses_gmem_store || !si->gmem_bda) return;
     static int on = -1;
     if (on < 0) on = env_flag("LARECOMP_UI_GMEM_SNAP", true);
     if (!on) return;
+    // TOTK's nn::font binds st.sbuf[0][0].size = remaining NVN memory pool (~703 MB!) even though each draw reads
+    // only ~1-32 KB of glyph structs from st.sbuf[0][0].addr. Clamp the snapshot window for font_draw to the actual
+    // draw footprint (16-128 KB) so 100% of font draws snapshot cleanly AND avoid a 703 MB cache flush per submit!
+    uint64_t font_cap = 0;
+    if (font_draw) {
+        uint64_t inst = draw_inst ? draw_inst : 1;
+        uint64_t cnt = draw_count ? draw_count : 64;
+        if (cnt > 65536) cnt = 65536;
+        if (inst > 4096) inst = 4096;
+        font_cap = (cnt + 16ull) * inst * 64ull;
+        if (font_cap < 16384ull) font_cap = 16384ull;
+        if (font_cap > 131072ull) font_cap = 131072ull;
+    }
     uint64_t lo = ~0ull, hi = 0;
     for (int i = 0; i < 16; i++) {
         uint64_t a = st.sbuf[stage][i].addr, sz = st.sbuf[stage][i].size;
         if (!a || !sz || a < HEAP_BASE || a - HEAP_BASE >= gmem_size) continue;
+        if (font_cap && sz > font_cap) sz = font_cap;
         if (sz > gmem_size - (a - HEAP_BASE)) sz = gmem_size - (a - HEAP_BASE);
         if (a < lo) lo = a;
         if (a + sz > hi) hi = a + sz;
@@ -6841,16 +6856,29 @@ static int mali_flush_compact(void) {
 static void mali_flush_bound_now(void) {
     if (!mali_nflush || !gmem_mem) { mali_nflush = 0; return; }
     int n = mali_flush_compact();
+    uint64_t t0 = plat_now_ns(), sum_b = 0, max_b = 0;
     VkMappedMemoryRange mr[64];
     int nr = 0;
     for (int i = 0; i < n; i++) {
         uint64_t cur_lo = mali_flush_ents[i].lo, cur_hi = mali_flush_ents[i].hi;
         if (cur_hi <= cur_lo) continue;
+        uint64_t len = cur_hi - cur_lo;
+        sum_b += len;
+        if (len > max_b) max_b = len;
         mr[nr++] = (VkMappedMemoryRange){.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = gmem_mem,
-                                         .offset = cur_lo, .size = (cur_hi == gmem_mem_size) ? VK_WHOLE_SIZE : (cur_hi - cur_lo)};
+                                         .offset = cur_lo, .size = (cur_hi == gmem_mem_size) ? VK_WHOLE_SIZE : len};
         if (nr == 64) { vkFlushMappedMemoryRanges(g_vk.dev, (uint32_t)nr, mr); nr = 0; }
     }
     if (nr) vkFlushMappedMemoryRanges(g_vk.dev, (uint32_t)nr, mr);
+    uint64_t dt_ns = plat_now_ns() - t0;
+    static uint64_t fl_cnt, fl_bytes, fl_ns, fl_max_b;
+    fl_cnt++; fl_bytes += sum_b; fl_ns += dt_ns;
+    if (max_b > fl_max_b) fl_max_b = max_b;
+    if (fl_cnt % 600 == 0) {
+        LOG("[mali-flush] 600 submits: %.1f MB total (max range %.1f MB), %.1f ms (%.3f ms/sub)\n",
+            fl_bytes / (1024.0 * 1024.0), fl_max_b / (1024.0 * 1024.0), fl_ns / 1e6, fl_ns / 600e6);
+        fl_bytes = 0; fl_ns = 0; fl_max_b = 0;
+    }
     mali_nflush = 0;
 }
 
@@ -6883,6 +6911,14 @@ static void mali_note_sbufs(int stage) {
         if (a >= HEAP_BASE && sz && a - HEAP_BASE < gmem_size) {
             uint64_t off = a - HEAP_BASE;
             if (sz > gmem_size - off) sz = gmem_size - off;
+            if (sz > (16ull << 20)) {
+                static int nbig;
+                if (nbig < 8) {
+                    nbig++;
+                    LOG("[mali-big-sbuf] stage %d slot %d addr=%llx sz=%.1f MB\n",
+                        stage, i, (unsigned long long)a, sz / (1024.0 * 1024.0));
+                }
+            }
             mali_gpu_read_note(off, sz);
         }
     }
@@ -10069,8 +10105,6 @@ static void draw_(CmdRec *r, bool indexed) {
     if (gmem_mali_bda) {
         ui_gaddr[0] = (VkDescriptorBufferInfo){0};
         ui_gaddr[1] = (VkDescriptorBufferInfo){0};
-        if (pr->vi->uses_gmem) mali_note_sbufs(0);
-        if (pr->fi->uses_gmem) mali_note_sbufs(1);
     }
     if (gcopy_mode && (pr->vi->uses_gmem_store || pr->fi->uses_gmem_store) && (pr->vi->uses_gmem_map || pr->fi->uses_gmem_map))
         gres_premerge((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u));  // (before the pass opens)
@@ -10398,9 +10432,15 @@ static void draw_(CmdRec *r, bool indexed) {
             if (ft && (ft->flags & 0x10)) { font_draw = true; break; }
         }
     }
-    if (gmem_mali_bda && (pass_is_out || font_draw)) {
-        if (pr->vi->uses_gmem) ui_gmem_prepare(0, pr->vi, true, font_draw);
-        if (pr->fi->uses_gmem) ui_gmem_prepare(1, pr->fi, true, font_draw);
+    if (gmem_mali_bda) {
+        if (pass_is_out || font_draw) {
+            uint64_t dcnt = (uint32_t)r->x[2];
+            uint64_t dinst = indexed ? (uint32_t)r->x[6] : (uint32_t)r->x[4];
+            if (pr->vi->uses_gmem) ui_gmem_prepare(0, pr->vi, true, font_draw, dcnt, dinst);
+            if (pr->fi->uses_gmem) ui_gmem_prepare(1, pr->fi, true, font_draw, dcnt, dinst);
+        }
+        if (pr->vi->uses_gmem && !ui_gaddr[0].buffer) mali_note_sbufs(0);
+        if (pr->fi->uses_gmem && !ui_gaddr[1].buffer) mali_note_sbufs(1);
     }
 #endif
     VkDescriptorSet vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, NULL, 0, 0, 0, NULL, dyn, &ndv);
