@@ -2590,12 +2590,13 @@ static VkRect2D scissor_rect(void);
 // images of its own), the rest of the frame goes in one submission at the present. Mid-frame submits after that drew
 // the quest title "Main Quests" as "Main  onstu" for a frame or two, more often as the phone heated (Find X8,
 // screenrecord 2026-11-19). Turning the chunks off altogether cost the world its 40 fps (replay: 33.3 -> 29.5 fps,
-// frames at 38+ 29% -> 1%), so only the frame's text part waits. LARECOMP_TEXT_CHUNKS=1: chunks as before.
+// frames at 38+ 29% -> 1%), so only the frame's text part would wait. It did not remove the glitch (play sessions,
+// 2026-11-19), so it is opt-in: LARECOMP_TEXT_HOLD=1.
 static uint64_t text_hold_frame = ~0ull;
 static bool no_chunks_now(void) {
     static int keep = -1, keep_text = -1;
     if (keep < 0) keep = getenv("LARECOMP_MENU_CHUNKS") && atoi(getenv("LARECOMP_MENU_CHUNKS"));
-    if (keep_text < 0) keep_text = getenv("LARECOMP_TEXT_CHUNKS") && atoi(getenv("LARECOMP_TEXT_CHUNKS"));
+    if (keep_text < 0) keep_text = !(getenv("LARECOMP_TEXT_HOLD") && atoi(getenv("LARECOMP_TEXT_HOLD")));
     extern bool framepace_in_menu(void);
     if (!keep_text && text_hold_frame == renderer_present_count()) return true;
     return !keep && framepace_in_menu();
