@@ -391,6 +391,7 @@ void settings_load(void) {
             g_settings.out_lines = !strcmp(val, "auto") ? OUT_AUTO : n == 1080 || n == 900 || n == 720 ? n : 0;
             output_key = true;
         }
+        else if (!strcmp(key, "scene_scale")) g_settings.scene_scale = (float)atof(val);
         else if (!strcmp(key, "output_resolution") && !output_key) {  // (0.1.11 and before: "screen" was only the default,
             int n = atoi(val);                                         // written by every save - read as Auto now)
             g_settings.out_lines = n == 1080 || n == 900 || n == 720 ? n : g_defaults.out_lines;
@@ -433,6 +434,20 @@ void settings_load(void) {
                 fclose(sf);
                 settings_save();
                 LOG("[settings] migrated Find X8 crisp defaults once (%s)\n", SETTINGS_FILE);
+            }
+        }
+        // v4: the scene at 1080 lines (scene_scale 1.2 on 1x) instead of the Switch's 900: same fps and temperatures on
+        // the Find X8 once ubo_direct stopped calling getenv per draw (150 s replay, 2026-11-19: 39.4 / 39.6 fps, skin
+        // 43.4 C vs 39.3 / 39.6, 44.3 C at 900) - the render thread is its limit, the GPU has room - and visibly sharper.
+        if (root && *root && (size_t)snprintf(sentinel, sizeof sentinel, "%s/.findx8_scene_v4", root) < sizeof sentinel &&
+            access(sentinel, F_OK) != 0) {
+            if (g_settings.scene_scale <= 0) g_settings.scene_scale = 1.2f;
+            FILE *sf = fopen(sentinel, "w");
+            if (sf) {
+                fputs("1\n", sf);
+                fclose(sf);
+                settings_save();
+                LOG("[settings] Find X8: scene at 1080 lines once (scene_scale %.2f)\n", g_settings.scene_scale);
             }
         }
         // v3: Output resolution at the screen's own lines. With Auto (1080 lines, scaled up to the screen's 1256) the
@@ -516,6 +531,7 @@ void settings_save(void) {
                                    g_settings.upscaler == UPSCALE_SGSR1 ? "sgsr1" : "bilinear");
     if (g_settings.out_lines > 0) fprintf(f, "output = %d\n", g_settings.out_lines);
     else fprintf(f, "output = %s\n", g_settings.out_lines == OUT_AUTO ? "auto" : "screen");
+    if (g_settings.scene_scale > 0) fprintf(f, "scene_scale = %.2f\n", g_settings.scene_scale);
     fprintf(f, "antialias = %s\n", g_settings.antialias == AA_SMAA ? "smaa" : g_settings.antialias == AA_FXAA ? "fxaa" : "off");
     if (g_settings.res_mode == RES_DYNAMIC) fprintf(f, "resolution = dynamic\n");
     else if (g_settings.res_mode == RES_Q75) fprintf(f, "resolution = 75%%\n");
