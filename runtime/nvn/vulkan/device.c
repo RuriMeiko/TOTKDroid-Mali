@@ -1423,6 +1423,7 @@ static struct {
     uint64_t anchor;            // the latest vsync seen (a frame's actual present time): the display's phase
     uint64_t last_slot, last_g; // the last game frame's vsync slot and its grid time
     bool resync;                // (the delay changed: the next frame takes a fresh slot)
+    uint64_t no_lower_until;    // (after a raise the delay isn't lowered for a while: it went 49 <-> 66 ms every ~15 s)
     uint32_t id, cooldown_id;
     int seen, late, early, logged;
 } pt;
@@ -1473,11 +1474,12 @@ static void present_timing_feedback(void) {
     uint64_t prev = pt.delay;
     if (pt.seen >= 24 && pt.late >= 3) {  // sustained lateness: add 1 refresh (up to 4) + cooldown in-flight presents
         if (pt.delay < 4 * pt.refresh) pt.delay += pt.refresh;
+        pt.no_lower_until = plat_now_ns() + 60000000000ull;
         pt.seen = pt.late = pt.early = 0, pt.min_margin = ~0ull;
         pt.cooldown_id = pt.id + 12;
     } else if (pt.seen >= 160) {
         if (pt.late == 0 && pt.early >= 120 && pt.min_margin != ~0ull &&
-            pt.min_margin > pt.refresh + pt.refresh / 2 && pt.delay > pt.refresh) {
+            pt.min_margin > pt.refresh + pt.refresh / 2 && pt.delay > pt.refresh && plat_now_ns() >= pt.no_lower_until) {
             pt.delay -= pt.refresh;
             pt.cooldown_id = pt.id + 12;
         }
