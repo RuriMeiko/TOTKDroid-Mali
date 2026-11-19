@@ -11298,15 +11298,18 @@ static void post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *src
 }
 
 // Hardware textureLod + textureGather SGSR1 on Mali-G925 (replaces 20 texelFetch + clamp + mix per pixel);
-// software texelFetch remains the default on Turnip/Adreno where A2B10G10R10 textureGather had artifacts.
+// UseEdgeDirection (LARECOMP_SGSR1_EDGE=1) smooths diagonal aliasing along edges while preserving sharpness.
 static const char *sgsr1_shader(void) {
-    static int hw = -1;
-    if (hw < 0) {
+    static int mode = -1;  // 0 = software, 1 = hw isotropic, 2 = hw edge-directed
+    if (mode < 0) {
         bool mali_g925 = g_vk.props.vendorID == 0x13B5 && strstr(g_vk.props.deviceName, "G925") != NULL;
-        hw = env_flag("LARECOMP_SGSR1_HW", mali_g925);
-        LOG("[post] sgsr1 sampler: %s\n", hw ? "hardware (textureLod+textureGather)" : "software (texelFetch)");
+        int hw = env_flag("LARECOMP_SGSR1_HW", mali_g925);
+        int edge = hw ? env_flag("LARECOMP_SGSR1_EDGE", mali_g925) : 0;
+        mode = !hw ? 0 : edge ? 2 : 1;
+        LOG("[post] sgsr1 sampler: %s\n",
+            mode == 2 ? "hardware + edge-direction" : mode == 1 ? "hardware (isotropic)" : "software (texelFetch)");
     }
-    return hw ? "sgsr1_hw.frag" : "sgsr1.frag";
+    return mode == 2 ? "sgsr1_hw_edge.frag" : mode == 1 ? "sgsr1_hw.frag" : "sgsr1.frag";
 }
 
 // The view the present samples: the game image, or its anti-aliased / upscaled version. ow x oh: the whole image's
