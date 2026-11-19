@@ -1920,3 +1920,54 @@ void plat_adpf_stats(PlatAdpfStats *out) {
     out->render_cpu = s_render_cpu;
     pthread_mutex_unlock(&adpf_lock);
 }
+
+// Maximum refresh rate supported by the active Android display (Display.getSupportedModes), cached once.
+// SDL_GetFullscreenDisplayModes() returns 0 modes on Android, which caused 120 Hz LTPO panels starting at 60 Hz
+// to be misdetected as 60 Hz-only displays (trapping mode 4 at 30 fps and never waking 120 Hz).
+float plat_display_max_hz(void) {
+    static int cached_mhz;  // millihertz; > 0 once queried
+    int c = __atomic_load_n(&cached_mhz, __ATOMIC_RELAXED);
+    if (c > 0) return c / 1000.0f;
+    float best = 0.0f;
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (env && act && (*env)->PushLocalFrame(env, 32) == 0) {
+        jclass ac = (*env)->GetObjectClass(env, act);
+        jmethodID m_disp = ac ? (*env)->GetMethodID(env, ac, "getDisplay", "()Landroid/view/Display;") : NULL;
+        jobject disp = m_disp ? (*env)->CallObjectMethod(env, act, m_disp) : NULL;
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); disp = NULL; }
+        if (!disp && ac) {
+            jmethodID m_wm = (*env)->GetMethodID(env, ac, "getWindowManager", "()Landroid/view/WindowManager;");
+            jobject wm = m_wm ? (*env)->CallObjectMethod(env, act, m_wm) : NULL;
+            if (wm) {
+                jclass wmc = (*env)->GetObjectClass(env, wm);
+                jmethodID m_def = wmc ? (*env)->GetMethodID(env, wmc, "getDefaultDisplay", "()Landroid/view/Display;") : NULL;
+                if (m_def) disp = (*env)->CallObjectMethod(env, wm, m_def);
+            }
+            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); disp = NULL; }
+        }
+        if (disp) {
+            jclass dc = (*env)->GetObjectClass(env, disp);
+            jmethodID m_modes = dc ? (*env)->GetMethodID(env, dc, "getSupportedModes", "()[Landroid/view/Display$Mode;") : NULL;
+            jobjectArray modes = m_modes ? (jobjectArray)(*env)->CallObjectMethod(env, disp, m_modes) : NULL;
+            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); modes = NULL; }
+            if (modes) {
+                jsize n = (*env)->GetArrayLength(env, modes);
+                jclass mc = (*env)->FindClass(env, "android/view/Display$Mode");
+                jmethodID m_hz = mc ? (*env)->GetMethodID(env, mc, "getRefreshRate", "()F") : NULL;
+                for (jsize i = 0; i < n && m_hz; i++) {
+                    jobject mo = (*env)->GetObjectArrayElement(env, modes, i);
+                    if (!mo) continue;
+                    float hz = (*env)->CallFloatMethod(env, mo, m_hz);
+                    if (hz > best) best = hz;
+                    (*env)->DeleteLocalRef(env, mo);
+                }
+            }
+        }
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        (*env)->PopLocalFrame(env, NULL);
+    }
+    if (act && env) (*env)->DeleteLocalRef(env, act);
+    if (best > 0.0f) __atomic_store_n(&cached_mhz, (int)(best * 1000.0f + 0.5f), __ATOMIC_RELAXED);
+    return best;
+}

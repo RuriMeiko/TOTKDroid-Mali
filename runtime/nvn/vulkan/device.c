@@ -1452,6 +1452,38 @@ void vk_present_timing_reset(void) {
 static void present_timing_feedback(void) {
     if (!pt.refresh) vk_present_timing_reset();
     if (!pt.refresh || !vkGetPastPresentationTimingGOOGLE) return;
+    // Periodically re-check the display refresh cycle: on LTPO Android panels the display may boot at 60 Hz
+    // (16.43 ms) and step up to 120 Hz (8.21 ms) once ANativeWindow_setFrameRate requests 40/120 fps.
+    if (vkGetRefreshCycleDurationGOOGLE) {
+        static uint64_t next_rc;
+        uint64_t now = plat_now_ns();
+        if (now >= next_rc) {
+            next_rc = now + 1000000000ull;
+            VkRefreshCycleDurationGOOGLE rc = {0};
+            if (vkGetRefreshCycleDurationGOOGLE(g_vk.dev, g_vk.swapchain, &rc) == VK_SUCCESS &&
+                rc.refreshDuration >= 4000000ull && rc.refreshDuration <= 25000000ull) {
+                int64_t diff = (int64_t)rc.refreshDuration - (int64_t)pt.refresh;
+                if (diff < 0) diff = -diff;
+                if (diff > 500000) {
+                    uint64_t old_r = pt.refresh;
+                    pt.refresh = rc.refreshDuration;
+                    atomic_store_explicit(&g_display_refresh_ns, pt.refresh, memory_order_relaxed);
+                    uint64_t max_d = 4 * pt.refresh;
+                    if (max_d > 50000000ull) {
+                        uint64_t cap = (50000000ull / pt.refresh) * pt.refresh;
+                        max_d = cap < 2 * pt.refresh ? 2 * pt.refresh : cap;
+                    }
+                    pt.delay = 2 * pt.refresh;
+                    if (pt.delay > max_d) pt.delay = max_d;
+                    pt.resync = true;
+                    pt.seen = pt.late = pt.early = 0, pt.min_margin = ~0ull;
+                    pt.cooldown_id = pt.id + 12;
+                    LOG("[vk] display timing: refresh %.2f -> %.2f ms (%.2f Hz), delay %.1f ms\n",
+                        old_r / 1e6, pt.refresh / 1e6, 1e9 / (double)pt.refresh, pt.delay / 1e6);
+                }
+            }
+        }
+    }
     VkPastPresentationTimingGOOGLE past[16];
     uint32_t n = 16;
     if (vkGetPastPresentationTimingGOOGLE(g_vk.dev, g_vk.swapchain, &n, past) < 0) return;
@@ -2317,6 +2349,9 @@ int vk_between_fps(void) {
                 if (modes[i] && modes[i]->refresh_rate > max_hz) max_hz = modes[i]->refresh_rate;
             SDL_free(modes);
         }
+        extern float plat_display_max_hz(void);
+        float jmax = plat_display_max_hz();
+        if (jmax > max_hz) max_hz = jmax;
         int f = max_hz > 110 ? 40 : max_hz > 80 ? 45 : max_hz > 50 ? 30 : 45;
         if (f != fps) LOG("[vk] Frame rate 40 / 45: %d fps (cur %.0f Hz, max %.0f Hz, %d modes)\n", f, cur_hz, max_hz, nmodes);
         fps = f;
