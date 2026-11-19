@@ -8030,7 +8030,12 @@ static uint64_t vc_hash_page_crc32(const uint8_t *p) {
         c = __crc32cd(c, w[2]);
         d = __crc32cd(d, w[3]);
     }
-    return ((uint64_t)(a ^ c) << 32) | (uint64_t)(b ^ d);
+    // (the lanes are mixed with a multiply, not XORed: CRC is linear, so equal changes in two lanes - the shared
+    // corners of a text / UI quad - cancelled in a ^ c and the page looked unchanged: stale buffers, flicker)
+    uint64_t h0 = ((uint64_t)a << 32) | b, h1 = ((uint64_t)c << 32) | d;
+    h1 *= 0x9E3779B97F4A7C15ull;
+    h1 ^= h1 >> 29;
+    return (h0 ^ h1) * 0xC2B2AE3D27D4EB4Full ^ h1;
 }
 #endif
 static uint64_t vc_hash_page(const uint8_t *p) {
@@ -8652,7 +8657,7 @@ void vc_flush(void) {
                 const char *he = getenv("LARECOMP_MALI_VCACHE_HASH");
                 vc_hash_on = he ? atoi(he) != 0 : 1;
                 const char *ce = getenv("LARECOMP_MALI_VCACHE_CALM");
-                vc_calm_on = ce ? atoi(ce) != 0 : 1;
+                vc_calm_on = ce ? atoi(ce) != 0 : 0;  // opt-in: skipping the hash between a frame's chunk submits served stale buffers
             }
             if (n < 0 && !in_alias && gmem_mali_bda && mali_bda_bound_flush && vc_hash_on) {
                 if (!vc_page_hash && vc_total_pages) vc_page_hash = calloc(vc_total_pages, sizeof *vc_page_hash);
