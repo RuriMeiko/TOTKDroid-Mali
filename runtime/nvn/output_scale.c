@@ -133,6 +133,36 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
     }
     hs = fmax(hs, 0.1);
     o->scene_sx = hs * shape; o->scene_sy = hs;
+    {   // The scene's scale per axis snapped to a quarter: every image of its chain (1600x896 down to 100x56) is then a
+        // whole number of pixels at exactly that scale. Rounded each on its own (1600x896 at 1.48 x 1.2 -> 2373x1075, its
+        // 400x224 -> 593x269, 200x112 -> 296x134), they were enlarged by slightly different factors; the shaders work in
+        // the game's pixels (the translator rescales gl_FragCoord by the pass's scale) and look up per-tile data and
+        // smaller buffers by them, so every few dozen pixels a lookup fell on the neighbouring texel: a brick grid of
+        // thin lines over TOTK's ground (Find X8, 2026-11-19; 1.25 x 1.25, 1.5 x 1.25, 1.5 x 1.5, 1.75 x 1.5 and 2 x 1
+        // all clean at the same spot, 1.48 x 1.2 ~100 line segments a frame). LARECOMP_SCENE_SNAP=0: as before.
+        static int snap = -1;
+        if (snap < 0) snap = !getenv("LARECOMP_SCENE_SNAP") || atoi(getenv("LARECOMP_SCENE_SNAP")) != 0;
+        if (snap) {
+            double qx = round(o->scene_sx * 4) / 4, qy = round(o->scene_sy * 4) / 4;
+            o->scene_sx = qx >= 0.25 ? qx : 0.25;
+            o->scene_sy = qy >= 0.25 ? qy : 0.25;
+        }
+    }
+    {   // LARECOMP_SCENE_SXY=<x>,<y> (test): the scene's scale per axis, apart from the screen's shape - whole numbers keep
+        // the game's texel grid (the scene is drawn into 900-line targets N times over and stretched to the screen at the
+        // end, its camera still the screen's shape). With 1.48 x 1.2 a pass on 64-pixel tiles left a brick pattern of
+        // lines over TOTK's grass (Find X8, 2026-11-19), gone at 1 x 1 (Original aspect).
+        static double fx = -1, fy;
+        if (fx < 0) {
+            const char *e = getenv("LARECOMP_SCENE_SXY");
+            fx = 0;
+            if (e && sscanf(e, "%lf,%lf", &fx, &fy) != 2) fx = 0;
+        }
+        if (fx > 0 && fy > 0) { o->scene_sx = fx; o->scene_sy = fy; }
+        else if (forced <= 0 && mode == 1 && g_settings.scene_sx > 0 && g_settings.scene_sy > 0 && reshape) {
+            o->scene_sx = g_settings.scene_sx; o->scene_sy = g_settings.scene_sy;
+        }
+    }
     double scap = fmin(MAX_TEX / (1920.0 * o->scene_sx), MAX_TEX / (1080.0 * o->scene_sy));
     if (scap < 1.0) { o->scene_sx *= scap; o->scene_sy *= scap; }
     // where the image goes in the window: fills it when reshaped, else a fitted 16:9 box

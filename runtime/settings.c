@@ -212,6 +212,8 @@ void settings_reset_defaults(void) {
     g_settings.fullscreen = d->fullscreen;
     g_settings.res_mode = d->res_mode;
     g_settings.scene_scale = d->scene_scale;
+    g_settings.scene_sx = d->scene_sx;
+    g_settings.scene_sy = d->scene_sy;
     g_settings.pad_menu_combo = d->pad_menu_combo;
     g_settings.upscaler = d->upscaler;
     g_settings.out_lines = d->out_lines;
@@ -395,6 +397,7 @@ void settings_load(void) {
             output_key = true;
         }
         else if (!strcmp(key, "pad_menu_combo")) g_settings.pad_menu_combo = atoi(val) != 0;
+        else if (!strcmp(key, "scene_sxy")) { float x = 0, y = 0; if (sscanf(val, "%f,%f", &x, &y) == 2) g_settings.scene_sx = x, g_settings.scene_sy = y; }
         else if (!strcmp(key, "scene_scale")) g_settings.scene_scale = (float)atof(val);
         else if (!strcmp(key, "output_resolution") && !output_key) {  // (0.1.11 and before: "screen" was only the default,
             int n = atoi(val);                                         // written by every save - read as Auto now)
@@ -452,6 +455,35 @@ void settings_load(void) {
                 fclose(sf);
                 settings_save();
                 LOG("[settings] Find X8: scene at 1080 lines once (scene_scale %.2f)\n", g_settings.scene_scale);
+            }
+        }
+        // v6: the scene 2 x 1 times the game's 1600x900 (scene_sxy) instead of scene_scale 1.2 on a 2.2:1 screen (1.48 x
+        // 1.2): a pass of the game's on 64-pixel tiles left a brick pattern of thin lines over the grass at any scale that
+        // isn't a whole number on an axis - the screen's shape alone (1.235 x 1) left the vertical ones. Whole numbers per
+        // axis keep its texel grid; the camera stays the screen's shape and the scene is stretched to it at the end.
+        // 2 x 1 (2.88 Mpx) costs about what 1.48 x 1.2 (2.56) did (Find X8, user's save at the spot, 2026-11-19: 0 lines).
+        if (root && *root && (size_t)snprintf(sentinel, sizeof sentinel, "%s/.findx8_scene_v6", root) < sizeof sentinel &&
+            access(sentinel, F_OK) != 0) {
+            g_settings.scene_sx = 2.0f, g_settings.scene_sy = 1.0f, g_settings.scene_scale = 0;
+            FILE *sf = fopen(sentinel, "w");
+            if (sf) {
+                fputs("1\n", sf);
+                fclose(sf);
+                settings_save();
+                LOG("[settings] Find X8: scene 2 x 1 once (scene_sxy)\n");
+            }
+        }
+        // v7: back to scene_scale 1.2 (sharper than 2 x 1's 900 lines, the user's eye) now that output_scale.c snaps the
+        // scene's scale to quarters: 1.48 x 1.2 becomes 1.5 x 1.25 (2400x1120), without the ground's brick lines
+        if (root && *root && (size_t)snprintf(sentinel, sizeof sentinel, "%s/.findx8_scene_v7", root) < sizeof sentinel &&
+            access(sentinel, F_OK) != 0) {
+            g_settings.scene_sx = g_settings.scene_sy = 0, g_settings.scene_scale = 1.2f;
+            FILE *sf = fopen(sentinel, "w");
+            if (sf) {
+                fputs("1\n", sf);
+                fclose(sf);
+                settings_save();
+                LOG("[settings] Find X8: scene_scale 1.2 once (snapped to 1.5 x 1.25)\n");
             }
         }
         // v3: Output resolution at the screen's own lines. With Auto (1080 lines, scaled up to the screen's 1256) the
@@ -536,6 +568,7 @@ void settings_save(void) {
     if (g_settings.out_lines > 0) fprintf(f, "output = %d\n", g_settings.out_lines);
     else fprintf(f, "output = %s\n", g_settings.out_lines == OUT_AUTO ? "auto" : "screen");
     fprintf(f, "pad_menu_combo = %d\n", g_settings.pad_menu_combo);
+    if (g_settings.scene_sx > 0 && g_settings.scene_sy > 0) fprintf(f, "scene_sxy = %g,%g\n", g_settings.scene_sx, g_settings.scene_sy);
     if (g_settings.scene_scale > 0) fprintf(f, "scene_scale = %.2f\n", g_settings.scene_scale);
     fprintf(f, "antialias = %s\n", g_settings.antialias == AA_SMAA ? "smaa" : g_settings.antialias == AA_FXAA ? "fxaa" : "off");
     if (g_settings.res_mode == RES_DYNAMIC) fprintf(f, "resolution = dynamic\n");
