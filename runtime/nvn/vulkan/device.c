@@ -492,10 +492,11 @@ static void create_device(void) {
 #ifdef __ANDROID__
     {   // VK_GOOGLE_display_timing (Android's swapchain): vk_frame_end asks for each frame's time on the screen
         extern bool g_display_timing;
+        // opt-in (LARECOMP_PRESENT_TIMING=1): presenting at the grid's hand-picked times made the Find X8 flicker (text, tooltips, objects; bisected 2026-11-19)
         g_display_timing = has_ext(ep, ne, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) &&
-                           !(getenv("LARECOMP_PRESENT_TIMING") && !atoi(getenv("LARECOMP_PRESENT_TIMING")));
+                           getenv("LARECOMP_PRESENT_TIMING") && atoi(getenv("LARECOMP_PRESENT_TIMING"));
         if (g_display_timing) ext[n_ext++] = VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME;
-        LOG("[vk] display timing: %s\n", g_display_timing ? "on" : has_ext(ep, ne, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) ? "off (LARECOMP_PRESENT_TIMING=0)" : "not offered");
+        LOG("[vk] display timing: %s\n", g_display_timing ? "on" : has_ext(ep, ne, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) ? "off (opt-in: LARECOMP_PRESENT_TIMING=1)" : "not offered");
     }
     // (below 1.3: pick_device checked the required ones are there; an optional group goes in only whole - dynamic
     // rendering's three, for one). Test switches, each that group's other way on any driver (below 1.3 also as if its
