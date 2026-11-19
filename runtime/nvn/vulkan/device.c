@@ -492,11 +492,10 @@ static void create_device(void) {
 #ifdef __ANDROID__
     {   // VK_GOOGLE_display_timing (Android's swapchain): vk_frame_end asks for each frame's time on the screen
         extern bool g_display_timing;
-        // opt-in (LARECOMP_PRESENT_TIMING=1): presenting at the grid's hand-picked times made the Find X8 flicker (text, tooltips, objects; bisected 2026-11-19)
         g_display_timing = has_ext(ep, ne, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) &&
-                           getenv("LARECOMP_PRESENT_TIMING") && atoi(getenv("LARECOMP_PRESENT_TIMING"));
+                           !(getenv("LARECOMP_PRESENT_TIMING") && !atoi(getenv("LARECOMP_PRESENT_TIMING")));
         if (g_display_timing) ext[n_ext++] = VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME;
-        LOG("[vk] display timing: %s\n", g_display_timing ? "on" : has_ext(ep, ne, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) ? "off (opt-in: LARECOMP_PRESENT_TIMING=1)" : "not offered");
+        LOG("[vk] display timing: %s\n", g_display_timing ? "on" : has_ext(ep, ne, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) ? "off (LARECOMP_PRESENT_TIMING=0)" : "not offered");
     }
     // (below 1.3: pick_device checked the required ones are there; an optional group goes in only whole - dynamic
     // rendering's three, for one). Test switches, each that group's other way on any driver (below 1.3 also as if its
@@ -1416,11 +1415,15 @@ uint64_t vk_presented_images(void) { return g_presented_images; }
 bool g_display_timing;
 uint64_t g_frame_grid_ns;    // (the game frame being presented: when the frame cap let it out - async.c sets it)
 static bool frame_is_game;   // (vk_present_now: the next vk_frame_end is the game's frame, not a generated one)
+static uint64_t g_gen_desired_ns;  // (a generated frame's time on the same grid as the game frame it leads up to; 0: none)
 static _Atomic uint64_t g_display_refresh_ns;
 uint64_t vk_display_refresh_ns(void) { return atomic_load_explicit(&g_display_refresh_ns, memory_order_relaxed); }
 
 static struct {
     uint64_t refresh, delay, min_margin;
+    uint64_t anchor;            // the latest vsync seen (a frame's actual present time): the display's phase
+    uint64_t last_slot, last_g; // the last game frame's vsync slot and its grid time
+    bool resync;                // (the delay changed: the next frame takes a fresh slot)
     uint32_t id, cooldown_id;
     int seen, late, early, logged;
 } pt;
@@ -1454,9 +1457,13 @@ static void present_timing_feedback(void) {
     if (vkGetPastPresentationTimingGOOGLE(g_vk.dev, g_vk.swapchain, &n, past) < 0) return;
     for (uint32_t i = 0; i < n; i++) {
         if (!past[i].desiredPresentTime || !past[i].actualPresentTime) continue;
+        if (past[i].actualPresentTime > pt.anchor) pt.anchor = past[i].actualPresentTime;
         if (past[i].presentID <= pt.cooldown_id) continue;  // ignore pre-change / startup frames
         pt.seen++;
-        if (past[i].actualPresentTime > past[i].desiredPresentTime + pt.refresh / 2) {
+        // (a frame asks for half a refresh before its vsync slot - present_slot - so on time it shows refresh / 2
+        // after that. The old test, half a refresh after an unaligned time, counted half the frames on time as late:
+        // the delay crept up to 4 refreshes and back, each step shifting every frame by one refresh)
+        if (past[i].actualPresentTime > past[i].desiredPresentTime + pt.refresh + pt.refresh / 4) {
             // Huge spikes (> 4 refreshes, e.g. shader compiles / loads) are not steady-state latency: ignore them.
             if (past[i].actualPresentTime - past[i].desiredPresentTime <= 4 * pt.refresh) pt.late++;
         } else {
@@ -1477,8 +1484,33 @@ static void present_timing_feedback(void) {
         }
         pt.seen = pt.late = pt.early = 0, pt.min_margin = ~0ull;
     }
-    if (pt.delay != prev && pt.logged++ < 40)
-        LOG("[vk] display timing: delay %.1f -> %.1f ms\n", prev / 1e6, pt.delay / 1e6);
+    if (pt.delay != prev) {
+        pt.resync = true;
+        if (pt.logged++ < 40) LOG("[vk] display timing: delay %.1f -> %.1f ms\n", prev / 1e6, pt.delay / 1e6);
+    }
+}
+
+// The vsync a game frame (grid time g) goes out on. Frames keep the grid's whole-refresh spacing from one slot to
+// the next - not each its own g + delay, which sat anywhere inside a refresh: a millisecond's jitter near a vsync
+// moved a frame to the one before or after (16 / 50 ms instead of 33, and TOTK's frame-alternating dither showed as
+// flicker). The slot snaps to the display's phase (pt.anchor); it starts again after a hitch or a delay change.
+static uint64_t present_slot(uint64_t g, bool commit) {
+    uint64_t r = pt.refresh, target = g + pt.delay, slot = 0;
+    bool fresh = true;
+    if (!pt.resync && pt.last_slot && pt.last_g && g > pt.last_g) {
+        uint64_t k = (g - pt.last_g + r / 2) / r;
+        slot = pt.last_slot + (k ? k : 1) * r;
+        fresh = slot + r < target || slot > target + r;  // (off the target by over a refresh: a hitch - start again)
+    }
+    if (fresh) slot = target;
+    if (pt.anchor) {
+        uint64_t d = (slot >= pt.anchor ? slot - pt.anchor : r - (pt.anchor - slot) % r) % r;
+        if (fresh) slot += d ? r - d : 0;                // (fresh: the first vsync at or after the target)
+        else slot = d < r / 2 ? slot - d : slot + (r - d);  // (else the nearest: drift only)
+    }
+    if (pt.last_slot && slot < pt.last_slot + r) slot = pt.last_slot + r;  // (never two frames on one vsync)
+    if (commit) pt.last_slot = slot, pt.last_g = g, pt.resync = false;
+    return slot;
 }
 
 // End rendering into the window image and present it. shot_path: also save the window image as PNG.
@@ -1502,18 +1534,23 @@ void vk_frame_end(const char *shot_path) {
 #ifdef __ANDROID__
     VkPresentTimeGOOGLE ptime;
     VkPresentTimesInfoGOOGLE ptinfo;
-    if (g_display_timing && frame_is_game) {
+    if (g_display_timing && (frame_is_game || g_gen_desired_ns)) {
         uint64_t now = plat_now_ns(), g = g_frame_grid_ns;
         // (only a grid time from the frame cap, and a recent one: menus, loading and other modes go out at once)
         if (g && g + 200000000ull > now && g < now + 200000000ull) {
             present_timing_feedback();
-            ptime = (VkPresentTimeGOOGLE){.presentID = ++pt.id, .desiredPresentTime = g + pt.delay};
+            // (a generated frame goes out on the same grid, an equal share of the game's interval ahead of the game
+            // frame it leads up to - not on its own clock: with it the interpolated frame was held 2 refreshes and
+            // the game's 1, and the interpolation's warp of text / UI showed as flicker)
+            uint64_t want = frame_is_game ? present_slot(g, true) - pt.refresh / 2 : g_gen_desired_ns;
+            ptime = (VkPresentTimeGOOGLE){.presentID = ++pt.id, .desiredPresentTime = want};
             ptinfo = (VkPresentTimesInfoGOOGLE){.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1,
                                                 .pTimes = &ptime};
             pi.pNext = &ptinfo;
         }
     }
     frame_is_game = false;
+    g_gen_desired_ns = 0;
     uint64_t trace_start = vk_timing_trace_on() ? SDL_GetTicksNS() : 0;
 #endif
     VkResult r = vkQueuePresentKHR(g_vk.queue, &pi);
@@ -1758,15 +1795,26 @@ void backend_present(NvnTexture *t) {
         int ng = vk_fg_frame(b, &hold, gen);
         if (g_fg_layout[2] <= 0 || g_fg_layout[3] <= 0) ng = 0;  // (no game frame placed yet)
         static uint64_t last_shown;
+        // (display timing: this frame's grid time is known - the generated frames get theirs, no sleeping between)
+        bool timed = false;
+        if (g_display_timing && ng && hold > 0) {
+            uint64_t now = plat_now_ns(), gg = g_frame_grid_ns;
+            timed = gg && gg + 200000000ull > now && gg < now + 200000000ull;
+        }
         for (int g = 0; g < ng; g++) {
-            if (g && hold > 0) plat_sleep_until_ns(last_shown + (uint64_t)(hold * 1e9));
+            if (!timed && g && hold > 0) plat_sleep_until_ns(last_shown + (uint64_t)(hold * 1e9));
             if (!vk_frame_begin(black)) break;
             vk_present_draw(vk_cmd(), gen[g], g_fg_layout[0], g_fg_layout[1], g_fg_layout[2], g_fg_layout[3], g_fg_pv);
             menu_render_again((void *)vk_cmd());
+            if (timed && pt.refresh) {  // (whole refreshes before the game frame's slot, each an equal share)
+                uint64_t r = pt.refresh, share = (uint64_t)(hold * 1e9), lead = ((ng - g) * share + r / 2) / r;
+                uint64_t game_at = present_slot(g_frame_grid_ns, false);
+                g_gen_desired_ns = game_at - (lead ? lead : 1) * r - r / 2;
+            }
             vk_frame_end(NULL);
             last_shown = SDL_GetTicksNS();
         }
-        if (ng && hold > 0) plat_sleep_until_ns(last_shown + (uint64_t)(hold * 1e9));
+        if (!timed && ng && hold > 0) plat_sleep_until_ns(last_shown + (uint64_t)(hold * 1e9));
     }
 #endif
     bool have = vk_frame_begin(black);
