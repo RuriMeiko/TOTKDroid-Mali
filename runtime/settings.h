@@ -29,6 +29,7 @@ typedef struct {
     bool fullscreen;
     int res_mode;        // RES_MATCH, 1..4 (N x the Switch's 1080p), RES_DYNAMIC, RES_Q75/50/25 (share of the display)
     int upscaler;        // UPSCALE_*: how a lower internal resolution reaches the window (MetalFX: macOS, FSR 1: Windows)
+    bool pad_menu_combo;  // Minus + Plus (Back + Start) on a controller opens the overlay menu (Guide always does)
     float scene_scale;   // (ini only) the 3D scene at 900 x this many lines when Internal resolution is 1x; 0: 1x as is
     int out_lines;       // Output resolution: the final image (scene + HUD) at most this many lines, scaled up to the
                          // screen at the end (0: the screen's own; 1080 / 900 / 720; OUT_AUTO: 1080 on taller

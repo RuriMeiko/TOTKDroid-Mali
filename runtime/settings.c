@@ -64,6 +64,7 @@ Settings g_settings = {
 #else
     .show_fps = false,
 #endif
+    .pad_menu_combo = true,
 #ifdef __ANDROID__
     .upscaler = UPSCALE_SGSR1,  // (one pass: ~1 ms on the Adreno 830 to 2560x1440, FSR 1's two ~2.7 ms; 40 fps against 38)
     .native_code = true,        // (the game's own code on the CPU, runtime/native.c. Same walk in the prologue cave, 2026-10-30:
@@ -210,6 +211,8 @@ void settings_reset_defaults(void) {
     g_settings.aspect = d->aspect;
     g_settings.fullscreen = d->fullscreen;
     g_settings.res_mode = d->res_mode;
+    g_settings.scene_scale = d->scene_scale;
+    g_settings.pad_menu_combo = d->pad_menu_combo;
     g_settings.upscaler = d->upscaler;
     g_settings.out_lines = d->out_lines;
     g_settings.antialias = d->antialias;
@@ -391,6 +394,7 @@ void settings_load(void) {
             g_settings.out_lines = !strcmp(val, "auto") ? OUT_AUTO : n == 1080 || n == 900 || n == 720 ? n : 0;
             output_key = true;
         }
+        else if (!strcmp(key, "pad_menu_combo")) g_settings.pad_menu_combo = atoi(val) != 0;
         else if (!strcmp(key, "scene_scale")) g_settings.scene_scale = (float)atof(val);
         else if (!strcmp(key, "output_resolution") && !output_key) {  // (0.1.11 and before: "screen" was only the default,
             int n = atoi(val);                                         // written by every save - read as Auto now)
@@ -448,6 +452,19 @@ void settings_load(void) {
                 fclose(sf);
                 settings_save();
                 LOG("[settings] Find X8: scene at 1080 lines once (scene_scale %.2f)\n", g_settings.scene_scale);
+            }
+        }
+        // v5: Minus + Plus no longer opens the overlay menu (TOTK presses both often: it opened mid-play and during
+        // replays, 2026-11-19); Guide still does, and the touch controls' menu button
+        if (root && *root && (size_t)snprintf(sentinel, sizeof sentinel, "%s/.findx8_padmenu_v5", root) < sizeof sentinel &&
+            access(sentinel, F_OK) != 0) {
+            g_settings.pad_menu_combo = false;
+            FILE *sf = fopen(sentinel, "w");
+            if (sf) {
+                fputs("1\n", sf);
+                fclose(sf);
+                settings_save();
+                LOG("[settings] Find X8: Minus + Plus menu combo off once\n");
             }
         }
         // v3: Output resolution at the screen's own lines. With Auto (1080 lines, scaled up to the screen's 1256) the
@@ -531,6 +548,7 @@ void settings_save(void) {
                                    g_settings.upscaler == UPSCALE_SGSR1 ? "sgsr1" : "bilinear");
     if (g_settings.out_lines > 0) fprintf(f, "output = %d\n", g_settings.out_lines);
     else fprintf(f, "output = %s\n", g_settings.out_lines == OUT_AUTO ? "auto" : "screen");
+    fprintf(f, "pad_menu_combo = %d\n", g_settings.pad_menu_combo);
     if (g_settings.scene_scale > 0) fprintf(f, "scene_scale = %.2f\n", g_settings.scene_scale);
     fprintf(f, "antialias = %s\n", g_settings.antialias == AA_SMAA ? "smaa" : g_settings.antialias == AA_FXAA ? "fxaa" : "off");
     if (g_settings.res_mode == RES_DYNAMIC) fprintf(f, "resolution = dynamic\n");

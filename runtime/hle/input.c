@@ -773,10 +773,23 @@ void input_rumble_tick(void) {
     if (log) LOG("[rumble] left %d right %d of 255 (%s)\n", amp[0], amp[1], npads ? "controller" : "phone");
     if (!on) return;
     uint32_t ms = amp[0] || amp[1] ? 300 : 0;
-    if (npads) {
-        for (int p = 0; p < npads; p++) SDL_RumbleGamepad(pads[p], (uint16_t)(amp[0] * 257), (uint16_t)(amp[1] * 257), ms);
-        return;
+    // A controller without motors (SDL's rumble capability false: many phone-clip and Bluetooth pads) took the rumble
+    // and nothing moved: the phone's vibrator plays it instead, the controller still drives the game
+    bool pad_rumbled = false;
+    for (int p = 0; p < npads; p++) {
+        SDL_PropertiesID pr = SDL_GetGamepadProperties(pads[p]);
+        if (!pr || !SDL_GetBooleanProperty(pr, SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false)) continue;
+        SDL_RumbleGamepad(pads[p], (uint16_t)(amp[0] * 257), (uint16_t)(amp[1] * 257), ms);
+        pad_rumbled = true;
     }
+    {
+        static int last = -1;
+        if (npads && last != (int)pad_rumbled) {
+            last = pad_rumbled;
+            LOG("[rumble] %d controller(s), %s\n", npads, pad_rumbled ? "rumble on the controller" : "none with motors: on the phone");
+        }
+    }
+    if (pad_rumbled) return;
     int m = amp[0] > amp[1] ? amp[0] : amp[1];
 #ifdef __ANDROID__
     phone_rumble(m, (int)ms);
