@@ -454,19 +454,6 @@ void settings_load(void) {
                 LOG("[settings] Find X8: scene at 1080 lines once (scene_scale %.2f)\n", g_settings.scene_scale);
             }
         }
-        // v5: Minus + Plus no longer opens the overlay menu (TOTK presses both often: it opened mid-play and during
-        // replays, 2026-11-19); Guide still does, and the touch controls' menu button
-        if (root && *root && (size_t)snprintf(sentinel, sizeof sentinel, "%s/.findx8_padmenu_v5", root) < sizeof sentinel &&
-            access(sentinel, F_OK) != 0) {
-            g_settings.pad_menu_combo = false;
-            FILE *sf = fopen(sentinel, "w");
-            if (sf) {
-                fputs("1\n", sf);
-                fclose(sf);
-                settings_save();
-                LOG("[settings] Find X8: Minus + Plus menu combo off once\n");
-            }
-        }
         // v3: Output resolution at the screen's own lines. With Auto (1080 lines, scaled up to the screen's 1256) the
         // inventory's blurred backdrop had coloured specks and faint lines - none at Screen, same build (Find X8,
         // 2026-11-18: 294-664 speck pixels a frame vs 0; Wave 13's clean shots were taken with output = screen) - and
