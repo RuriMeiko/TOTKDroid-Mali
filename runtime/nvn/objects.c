@@ -382,11 +382,11 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
         if (!world_since || !world || (!settled_once && now - world_since < BOOT_SETTLE) ||
             (menu_resumed_at && now - menu_resumed_at < (uint64_t)resume_need))
             lag = 0;
-        // Disable sync_lag during NPC dialogue, cutscenes, quests/mission screens, and menus where minimap is hidden:
-        // nn::font reads per-glyph data from live HEAP_BASE via BDA LDG, so returning 1 frame early lets Frame N+1
-        // overwrite Frame N's dialogue/mission text ring buffer mid-draw (and dialogue is already held at 30 fps).
+        // Opt-in only (LARECOMP_SYNCLAG_UI_SAFE=1): forcing lag=0 when !widescreen_world_play() || rt_cutscene()
+        // spiked SyncWait from 25 ms to 1,269 ms/2s (27.5 fps in dialogue, 18.8-28.2 fps when minimap hidden)
+        // without fixing nn::font text flicker (handled directly via BDA/vtx snapshotting in exec.c).
         static int ui_safe = -1;
-        if (ui_safe < 0) ui_safe = env_flag("LARECOMP_SYNCLAG_UI_SAFE", true);
+        if (ui_safe < 0) ui_safe = env_flag("LARECOMP_SYNCLAG_UI_SAFE", false);
         if (lag > 0 && ui_safe) {
             extern bool widescreen_world_play(void);
             if (!widescreen_world_play() || rt_cutscene()) lag = 0;

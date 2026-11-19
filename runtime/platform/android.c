@@ -1657,9 +1657,9 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         const char *bw = getenv("LARECOMP_ADPF_BATT_WARM_DC");
         const char *bh = getenv("LARECOMP_ADPF_BATT_HOT_DC");
         const char *bc = getenv("LARECOMP_ADPF_BATT_CRIT_DC");
-        batt_warm_dc = bw && *bw ? atoi(bw) : 415;
-        batt_hot_dc  = bh && *bh ? atoi(bh) : 430;
-        batt_crit_dc = bc && *bc ? atoi(bc) : 445;
+        batt_warm_dc = bw && *bw ? atoi(bw) : 392;
+        batt_hot_dc  = bh && *bh ? atoi(bh) : 400;
+        batt_crit_dc = bc && *bc ? atoi(bc) : 410;
     }
     if (!target_override_us) {
         int fm = __atomic_load_n(&g_settings.fps_mode, __ATOMIC_RELAXED);
@@ -1688,7 +1688,7 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             if (target_ns < 28500000ull) target_ns = 28500000ull;
         } else if (tl == 1 || (adpf_therm >= 2 && (hm >= 750 || (bt > 0 && bt >= batt_warm_dc)))) {
             eff_margin = 0;
-            uint64_t warm_ns = adpf_therm >= 2 ? 25000000ull : 20000000ull;
+            uint64_t warm_ns = adpf_therm >= 2 ? 24000000ull : 20000000ull;
             if (target_ns < warm_ns) target_ns = warm_ns;
         }
     }
@@ -1985,6 +1985,8 @@ float plat_display_max_hz(void) {
 // Query Android PowerManager.isPowerSaveMode() via JNI (1 Hz poll from render thread; lock-free cached read).
 // Allows mode 4 (40/45 fps) to drop cleanly to 30 fps (60/2) when Battery Saver locks the display to 60 Hz,
 // and immediately wake 120 Hz / 40 fps when Battery Saver is turned off — without requiring an APK rebuild.
+int plat_batt_deci_c(void) { return atomic_load_explicit(&g_batt_deci_c, memory_order_relaxed); }
+
 static int g_power_save;
 bool plat_power_save(void) { return __atomic_load_n(&g_power_save, __ATOMIC_RELAXED) != 0; }
 bool plat_power_save_poll(void) {

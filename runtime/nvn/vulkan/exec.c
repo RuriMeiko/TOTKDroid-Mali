@@ -6585,13 +6585,15 @@ static uint64_t vk_transient_bda(VkSpan sp) {
     return 0;
 }
 
-// For UI/HUD/dialogue/mission draws in pass_is_out that read HEAP_BASE via BDA LDG (read-only), snapshot their
-// bound sbuf span into vk_transient + redirect GHeapAddr so Frame N+1 CPU writes under sync_lag=1 cannot corrupt
-// Frame N's text. If any UBO holds a HEAP_BASE pointer outside the sbuf span, flush its cache lines safely instead.
-static void ui_gmem_prepare(int stage, const ShaderInfo *si) {
+// For UI/HUD/dialogue/mission/font draws (in pass_is_out OR sampling a linear CPU-written font glyph atlas
+// flags & 0x10, including off-screen layout images) that read HEAP_BASE via BDA LDG (read-only), snapshot their
+// bound sbuf span into vk_transient (HOST_COHERENT) + redirect GHeapAddr so neither Frame N+1 CPU writes under
+// sync_lag=1 nor Mali non-coherent HEAP_BASE cache lines can corrupt Frame N's text.
+// Spans > 64 KB (up to 2 MB) are memoized once per submission (pend, lo, sz) to avoid redundant ring traffic.
+static void ui_gmem_prepare(int stage, const ShaderInfo *si, bool ui_or_font, bool font_draw) {
     int sg = stage == 1 ? 1 : 0;
     ui_gaddr[sg] = (VkDescriptorBufferInfo){0};
-    if (!gmem_mali_bda || !pass_is_out || !si || !si->uses_gmem || si->uses_gmem_store || !si->gmem_bda) return;
+    if (!gmem_mali_bda || !ui_or_font || !si || !si->uses_gmem || si->uses_gmem_store || !si->gmem_bda) return;
     static int on = -1;
     if (on < 0) on = env_flag("LARECOMP_UI_GMEM_SNAP", true);
     if (!on) return;
@@ -6627,15 +6629,48 @@ static void ui_gmem_prepare(int stage, const ShaderInfo *si) {
             }
         }
     }
-    if (!outside_ptr && lo < hi && hi - lo <= 262144) {
+    bool snapped = false;
+    uint64_t max_snap = font_draw ? (2ull << 20) : (512ull << 10);
+    if (!outside_ptr && lo < hi && hi - lo <= max_snap) {
         uint64_t sz = hi - lo;
-        VkSpan data = vk_transient_copy((const void *)(uintptr_t)lo, sz, 256);
-        uint64_t bda = vk_transient_bda(data);
-        if (bda) {
-            uint32_t hdr[8] = {(uint32_t)bda, (uint32_t)(bda >> 32), (uint32_t)lo, (uint32_t)(lo >> 32),
-                               (uint32_t)sz,  (uint32_t)(sz >> 32),  0,            0};
-            VkSpan hs = vk_transient_copy(hdr, 32, 256);
-            ui_gaddr[sg] = (VkDescriptorBufferInfo){hs.buf, hs.off, 32};
+        uint64_t pend = vk_pending_seq();
+        static struct { uint64_t seq, lo, sz; VkDescriptorBufferInfo hdr; } memo[8];
+        static int memo_next;
+        if (sz > 65536) {
+            for (int m = 0; m < 8; m++) {
+                if (memo[m].seq == pend && memo[m].lo == lo && memo[m].sz == sz) {
+                    ui_gaddr[sg] = memo[m].hdr;
+                    snapped = true;
+                    break;
+                }
+            }
+        }
+        if (!snapped) {
+            VkSpan data = vk_transient_copy((const void *)(uintptr_t)lo, sz, 256);
+            uint64_t bda = vk_transient_bda(data);
+            if (bda) {
+                uint32_t hdr[8] = {(uint32_t)bda, (uint32_t)(bda >> 32), (uint32_t)lo, (uint32_t)(lo >> 32),
+                                   (uint32_t)sz,  (uint32_t)(sz >> 32),  0,            0};
+                VkSpan hs = vk_transient_copy(hdr, 32, 256);
+                ui_gaddr[sg] = (VkDescriptorBufferInfo){hs.buf, hs.off, 32};
+                snapped = true;
+                if (sz > 65536) {
+                    memo[memo_next & 7] = (typeof(memo[0])){pend, lo, sz, ui_gaddr[sg]};
+                    memo_next++;
+                }
+            }
+        }
+    }
+    if (font_draw) {
+        static int nlog;
+        if (nlog < 8) {
+            nlog++;
+            uint32_t rw = st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->width : 0;
+            uint32_t rh = st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->height : 0;
+            LOG("[font-bda] stage %d out=%d rt=%ux%u sbuf=%llx+%llu outside=%d snapped=%d\n",
+                stage, pass_is_out ? 1 : 0, rw, rh,
+                (unsigned long long)(lo < hi ? lo : 0), (unsigned long long)(lo < hi ? hi - lo : 0),
+                outside_ptr ? 1 : 0, snapped ? 1 : 0);
         }
     }
 }
@@ -10034,8 +10069,8 @@ static void draw_(CmdRec *r, bool indexed) {
     if (gmem_mali_bda) {
         ui_gaddr[0] = (VkDescriptorBufferInfo){0};
         ui_gaddr[1] = (VkDescriptorBufferInfo){0};
-        if (pr->vi->uses_gmem) mali_note_sbufs(0), ui_gmem_prepare(0, pr->vi);
-        if (pr->fi->uses_gmem) mali_note_sbufs(1), ui_gmem_prepare(1, pr->fi);
+        if (pr->vi->uses_gmem) mali_note_sbufs(0);
+        if (pr->fi->uses_gmem) mali_note_sbufs(1);
     }
     if (gcopy_mode && (pr->vi->uses_gmem_store || pr->fi->uses_gmem_store) && (pr->vi->uses_gmem_map || pr->fi->uses_gmem_map))
         gres_premerge((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u));  // (before the pass opens)
@@ -10355,6 +10390,19 @@ static void draw_(CmdRec *r, bool indexed) {
     uint32_t dyn[64], ndv = 0, ndf = 0;  // (the sets' dynamic uniform buffer offsets: vertex, then fragment)
     if (cbw_patch[0].m[0]) memset(&cbw_patch[0], 0, sizeof cbw_patch[0]);
     if (cbw_patch[1].m[0]) memset(&cbw_patch[1], 0, sizeof cbw_patch[1]);
+    bool font_draw = false;
+#ifdef __ANDROID__
+    if (g_game_version == 143 && pr->fi->ntex > 0 && pr->fi->ntex <= 8) {
+        for (int i = 0; i < pr->fi->ntex; i++) {
+            NvnTexture *ft = shader_texture_object(1, &pr->fi->tex[i]);
+            if (ft && (ft->flags & 0x10)) { font_draw = true; break; }
+        }
+    }
+    if (gmem_mali_bda && (pass_is_out || font_draw)) {
+        if (pr->vi->uses_gmem) ui_gmem_prepare(0, pr->vi, true, font_draw);
+        if (pr->fi->uses_gmem) ui_gmem_prepare(1, pr->fi, true, font_draw);
+    }
+#endif
     VkDescriptorSet vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, NULL, 0, 0, 0, NULL, dyn, &ndv);
     PROF_ADD(prof_sets);
     VkDescriptorImageInfo fii[64];
@@ -10467,7 +10515,7 @@ static void draw_(CmdRec *r, bool indexed) {
     bool use_index = indexed || !native;
     static int ui_vtx_snap = -1;
     if (ui_vtx_snap < 0) ui_vtx_snap = env_flag("LARECOMP_UI_VTX_SNAP", true);
-    bool snap_ui = ui_vtx_snap && pass_is_out;  // snapshot UI/dialogue/mission vertices & indices at draw() time
+    bool snap_ui = ui_vtx_snap && (pass_is_out || font_draw);  // snapshot UI/dialogue/mission/off-screen font vertices & indices at draw() time
     const void *scan_src = NULL;  // deferred index scan (direct index buffer)
     uint32_t scan_isz = 0, scan_restart = 0;
     if (!indexed) {

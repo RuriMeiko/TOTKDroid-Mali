@@ -117,6 +117,7 @@ void plat_thread_unpin(void);
 void plat_render_follow_clock(void);  // (Android: the render thread on the cores clocked higher now)
 bool plat_power_save(void);           // cached Android PowerManager.isPowerSaveMode() (lock-free)
 bool plat_power_save_poll(void);      // 1 Hz JNI poll on render thread
+int plat_batt_deci_c(void);           // cached Android BatteryManager temp in 0.1 deg C (0 if unavailable)
 #endif
 #endif
 

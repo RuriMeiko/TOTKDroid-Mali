@@ -346,11 +346,28 @@ void framepace_thermal_sample(int thermal, float headroom) {
     // Proactive multi-step governor (LARECOMP_THERMAL_STEP=1):
     //   level 0 (cool): full performance (user fps_mode, full ADPF/X925)
     //   level 1 (warm): headroom >= 0.75 (or status >= warm_at when no headroom) -> 40/45 (mode 4) + ADPF/X925 backoff
-    //   level 2 (hot):  thermal >= 3 (SEVERE) or headroom >= 0.88 -> 30 fps (mode 1 unless LARECOMP_THERMAL_NO30=1)
-    bool hot2 = (thermal >= sev_at) || (have_hr ? (headroom >= hot_hr || (thermal >= at && headroom >= 0.85f)) : (thermal >= at));
-    bool warm1 = (thermal >= 3) || (have_hr ? (headroom >= warm_hr) : (thermal >= warm_at));
-    bool cool1 = (thermal >= 0 && thermal < sev_at) && (have_hr ? (headroom < hot_hr - 0.08f) : (thermal < at));
-    bool cool0 = (thermal >= 0 && thermal < sev_at) && (have_hr ? (headroom < warm_hr - 0.10f) : (thermal < warm_at));
+    //   level 2 (hot):  thermal >= 3 (SEVERE), headroom >= 0.88, OR sustained thermal >= at (2 = ColorOS SKIN 40.0 C
+    //                   hard GPU throttle cliff, where headroom still reads ~0.50) / battery >= 39.5 C -> cleanly step
+    //                   down 40.58 -> 30.43 fps to cut ~35-40% power and prevent ColorOS's 13-20 fps emergency clamp.
+    static int hot_streak, hot_need = -1, batt_hot_at = -1, batt_cool_at = -1;
+    if (hot_need < 0) {
+        hot_need = getenv("LARECOMP_THERMAL_HOT_N") ? atoi(getenv("LARECOMP_THERMAL_HOT_N")) : 3;
+        if (hot_need < 1) hot_need = 1;
+        batt_hot_at = getenv("LARECOMP_THERMAL_BATT_HOT_DC") ? atoi(getenv("LARECOMP_THERMAL_BATT_HOT_DC")) : 395;
+        batt_cool_at = getenv("LARECOMP_THERMAL_BATT_COOL_DC") ? atoi(getenv("LARECOMP_THERMAL_BATT_COOL_DC")) : 385;
+    }
+#ifdef __ANDROID__
+    int batt_dc = plat_batt_deci_c();
+#else
+    int batt_dc = 0;
+#endif
+    bool skin_cliff = (thermal >= at) || (batt_dc > 0 && batt_dc >= batt_hot_at && thermal >= 1);
+    hot_streak = skin_cliff ? (hot_streak < 1000 ? hot_streak + 1 : hot_streak) : 0;
+    bool hot2 = (thermal >= sev_at) || (have_hr && headroom >= hot_hr) || (hot_streak >= hot_need);
+    bool warm1 = (thermal >= sev_at) || (have_hr ? (headroom >= warm_hr) : (thermal >= warm_at));
+    bool batt_ok = batt_dc <= 0 || batt_dc <= batt_cool_at;
+    bool cool1 = (thermal >= 0 && thermal < at) && batt_ok && (!have_hr || headroom < hot_hr - 0.08f);
+    bool cool0 = (thermal >= 0 && thermal < at) && batt_ok && (!have_hr || headroom < warm_hr - 0.10f);
     int lvl = __atomic_load_n(&g_thermal_level, __ATOMIC_RELAXED);
 
     if (hot2) {
@@ -362,10 +379,11 @@ void framepace_thermal_sample(int thermal, float headroom) {
                 g_settings.fps_mode = 1;
                 g_thermal_applied = 1;
                 g_thermal_hot = 1;
-                LOG("[framepace] thermal step 2 (status %d, headroom %.2f): 30 fps\n", thermal, headroom);
+                LOG("[framepace] thermal step 2 (status %d, headroom %.2f, batt %.1fC): 30 fps\n",
+                    thermal, headroom, batt_dc / 10.0f);
             } else {
-                LOG("[framepace] thermal step 2 (status %d, headroom %.2f): CPU/ADPF backoff (keeping mode %d)\n",
-                    thermal, headroom, g_settings.fps_mode);
+                LOG("[framepace] thermal step 2 (status %d, headroom %.2f, batt %.1fC): CPU/ADPF backoff (keeping mode %d)\n",
+                    thermal, headroom, batt_dc / 10.0f, g_settings.fps_mode);
             }
         }
     } else if (warm1) {
