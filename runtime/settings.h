@@ -4,6 +4,11 @@
 enum { OVERLAY_FPS = 1, OVERLAY_THROTTLE = 2, OVERLAY_GPU = 4, OVERLAY_CPU = 8, OVERLAY_BATTERY = 16, OVERLAY_MEMORY = 32,
        OVERLAY_ALL = 63 };
 #include <stdbool.h>
+#include <stdlib.h>
+
+// A LARECOMP_* switch: unset -> def, set -> its number != 0 (one reading for all of them: =0 turns a default-on
+// feature off, =1 turns an opt-in one on)
+static inline bool env_flag(const char *name, bool def) { const char *v = getenv(name); return v ? atoi(v) != 0 : def; }
 
 enum { ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1 };
 enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9, RES_Q75 = 10, RES_Q25 = 11, RES_Q50 = 12 };

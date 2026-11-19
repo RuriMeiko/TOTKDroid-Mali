@@ -2143,6 +2143,13 @@ static void bg_wait(void) {
 // The 40/45 fps cap's grid: when the present going out now is due, and its period (vulkan/device.c shows it then)
 _Atomic uint64_t g_present_grid_ns, g_present_grid_period;
 
+// The 30 / 40 fps cap on a grid of whole display refreshes (TOTK 1.4.3, modes 1 and 4). LARECOMP_PACE_GRID=0: off.
+static bool pace_grid_on(void) {
+    static int on = -1;
+    if (on < 0) on = env_flag("LARECOMP_PACE_GRID", true);
+    return on;
+}
+
 NVN(nvnQueuePresentTexture) {
     NvnWindow *w = HOST(NvnWindow, A(1));
     int i = (int)A(2);
@@ -2162,10 +2169,10 @@ NVN(nvnQueuePresentTexture) {
         // tab's cap (Frame rate 30: 2, 60: 1; Auto: 2 for now, TOTK's 1 - its controller picks 1 or 2, rt_fps60).
         // Without it the menus ran at ~200 fps and the world ran fast whenever a frame came in under 33 ms.
         // LARECOMP_PRESENT_WAIT=0: off.
-        static int on = -1, grid = -1;
+        static int on = -1;
         static uint64_t last_vs;
         if (on < 0) on = !getenv("LARECOMP_PRESENT_WAIT") || atoi(getenv("LARECOMP_PRESENT_WAIT"));
-        if (grid < 0) grid = !getenv("LARECOMP_PACE_GRID") || atoi(getenv("LARECOMP_PACE_GRID"));
+        bool grid = pace_grid_on();
         extern volatile uint64_t g_vsync_count;
         extern __thread uint64_t g_blocked_ns;  // (kernel.c: the pacer counts this as idle, not frame work)
         int cap = g_settings.fps_mode == 2 || (!g_settings.fps_mode && rt_fps60()) ? 1 : 2;
@@ -2223,8 +2230,7 @@ NVN(nvnQueuePresentTexture) {
         if (pace_grid_handled || mode == 4) {
             extern int vk_between_fps(void);
             extern __thread uint64_t g_blocked_ns;
-            static int grid = -1;
-            if (grid < 0) grid = !getenv("LARECOMP_PACE_GRID") || atoi(getenv("LARECOMP_PACE_GRID"));
+            bool grid = pace_grid_on();
             int want_fps = (mode == 1 || rt_cutscene()) ? 30 : vk_between_fps();
             if (want_fps < 15) want_fps = 30;
             uint64_t period = 1000000000ull / (uint64_t)want_fps;

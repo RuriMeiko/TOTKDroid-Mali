@@ -493,7 +493,7 @@ static void create_device(void) {
     {   // VK_GOOGLE_display_timing (Android's swapchain): vk_frame_end asks for each frame's time on the screen
         extern bool g_display_timing;
         g_display_timing = has_ext(ep, ne, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) &&
-                           !(getenv("LARECOMP_PRESENT_TIMING") && !atoi(getenv("LARECOMP_PRESENT_TIMING")));
+                           env_flag("LARECOMP_PRESENT_TIMING", true);
         if (g_display_timing) ext[n_ext++] = VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME;
         LOG("[vk] display timing: %s\n", g_display_timing ? "on" : has_ext(ep, ne, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) ? "off (LARECOMP_PRESENT_TIMING=0)" : "not offered");
     }
@@ -643,8 +643,7 @@ static void create_device(void) {
         }
     }
     {
-        const char *ve = getenv("LARECOMP_VRS");
-        bool want_vrs = ve && atoi(ve) != 0;  // opt-in only (preserves 100% native shading quality by default)
+        bool want_vrs = env_flag("LARECOMP_VRS", false);  // opt-in only (preserves 100% native shading quality by default)
         if (want_vrs && has_ext(ep, ne, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) && fsr_have.pipelineFragmentShadingRate) {
             g_vk.fsr_pipe = true;
             ext[n_ext++] = VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME;

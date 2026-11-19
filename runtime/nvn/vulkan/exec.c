@@ -2975,7 +2975,7 @@ static void begin_pass(void) {
     // Skipping their tile store saves Mali DRAM write-back bandwidth and heat with zero visual change.
     if (g_vk.store_op_none && g_cur_rec && ((const CmdRec *)g_cur_rec)->op != CMD_CLEAR_TEXTURE) {
         static int snone_off = -1;
-        if (snone_off < 0) snone_off = !(getenv("LARECOMP_VK_STORE_NONE") && atoi(getenv("LARECOMP_VK_STORE_NONE")) != 0);  // opt-in: the look-ahead guess lost tile contents (flicker: text, objects) on the Find X8
+        if (snone_off < 0) snone_off = !env_flag("LARECOMP_VK_STORE_NONE", false);  // opt-in: the look-ahead guess lost tile contents (flicker: text, objects) on the Find X8
         if (!snone_off) {
             uint8_t lds[8];
             memcpy(lds, st.ds, 8);
@@ -4229,6 +4229,12 @@ static uint32_t aot_prog_slot(uint64_t vh, uint64_t fh) {
     return (uint32_t)(h ^ (h >> 32)) & (AOT_PROG_TAB - 1);
 }
 
+static bool aot_on(void) {  // (LARECOMP_AOT_PIPELINES=0: off; vk_aot_start also needs the RAM for pre-warming)
+    static int on = -1;
+    if (on < 0) on = env_flag("LARECOMP_AOT_PIPELINES", true);
+    return on;
+}
+
 static uint64_t aot_prog_key_hash(const Prog *p) {
     size_t l0 = p->cmax[0] < 0x10000 ? p->cmax[0] : 0x10000;
     size_t l1 = p->cmax[1] < 0x10000 ? p->cmax[1] : 0x10000;
@@ -4263,9 +4269,7 @@ static void aot_prec_index_insert(uint64_t kh, uint32_t idx) {  // aot_lock held
 
 static void aot_prog_record(const Prog *p) {
     if (!p || !p->prog_key_hash || !p->vs_spv_hash || !p->fs_spv_hash || !p->vi || !p->fi) return;
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("LARECOMP_AOT_PIPELINES"); on = !e || atoi(e) != 0; }
-    if (!on) return;
+    if (!aot_on()) return;
     pthread_mutex_lock(&aot_lock);
     if (!aot_precs) aot_precs = calloc(AOT_PROG_CAP, sizeof *aot_precs);
     if (!aot_prec_idx) aot_prec_idx = calloc(AOT_PROG_TAB, sizeof *aot_prec_idx);
@@ -4294,9 +4298,7 @@ static void aot_prog_record(const Prog *p) {
 }
 
 static bool aot_try_adopt_prog(Prog *p) {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("LARECOMP_AOT_PIPELINES"); on = !e || atoi(e) != 0; }
-    if (!on) return false;
+    if (!aot_on()) return false;
     // Skip adoption if diagnostic/override flags need raw GLSL text
     if (getenv("LARECOMP_DUMP_FS") || getenv("LARECOMP_SHADER_SUBST") || getenv("LARECOMP_SAVE_MSL")) return false;
     uint64_t kh = aot_prog_key_hash(p);
@@ -4350,9 +4352,7 @@ static bool aot_try_adopt_prog(Prog *p) {
 
 static void aot_record(uint64_t vh, uint64_t fh, const PipeKey *k) {
     if (!vh || !fh) return;
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("LARECOMP_AOT_PIPELINES"); on = !e || atoi(e) != 0; }
-    if (!on) return;
+    if (!aot_on()) return;
     uint64_t ph = pipe_pod_hash(k);
     pthread_mutex_lock(&aot_lock);
     if (!aot_recs) aot_recs = calloc(AOT_CAP, sizeof *aot_recs);
@@ -4599,12 +4599,11 @@ static void *aot_loader_thread(void *arg) {
 }
 
 void vk_aot_start(void) {
-    const char *e = getenv("LARECOMP_AOT_PIPELINES");
-    if (e && !atoi(e)) return;
+    if (!aot_on()) return;
     extern bool vk_low_ram(void);
     if (vk_low_ram()) return;
     uint64_t phys_bytes = (uint64_t)sysconf(_SC_PHYS_PAGES) * (uint64_t)sysconf(_SC_PAGESIZE);
-    if (!e && phys_bytes < (11ull << 30)) return;
+    if (!getenv("LARECOMP_AOT_PIPELINES") && phys_bytes < (11ull << 30)) return;  // (=1 pre-warms with less RAM too)
     pthread_t t;
     if (pthread_create(&t, NULL, aot_loader_thread, NULL) == 0) pthread_detach(t);
 }
@@ -8085,8 +8084,7 @@ static uint64_t vc_hash_page(const uint8_t *p) {
 #if defined(__ANDROID__) && defined(__aarch64__)
     static int has_crc = -1;
     if (has_crc < 0) {
-        const char *e = getenv("LARECOMP_MALI_VCACHE_CRC");
-        has_crc = (!e || atoi(e) != 0) && ((getauxval(AT_HWCAP) & HWCAP_CRC32) != 0);
+        has_crc = env_flag("LARECOMP_MALI_VCACHE_CRC", true) && ((getauxval(AT_HWCAP) & HWCAP_CRC32) != 0);
     }
     if (has_crc) return vc_hash_page_crc32(p);
 #endif
@@ -8699,8 +8697,7 @@ void vc_flush(void) {
             if (vc_hash_on < 0) {
                 const char *he = getenv("LARECOMP_MALI_VCACHE_HASH");
                 vc_hash_on = he ? atoi(he) != 0 : 1;
-                const char *ce = getenv("LARECOMP_MALI_VCACHE_CALM");
-                vc_calm_on = ce ? atoi(ce) != 0 : 0;  // opt-in: skipping the hash between a frame's chunk submits served stale buffers
+                vc_calm_on = env_flag("LARECOMP_MALI_VCACHE_CALM", false);  // opt-in: skipping the hash between a frame's chunk submits served stale buffers
             }
             if (n < 0 && !in_alias && gmem_mali_bda && mali_bda_bound_flush && vc_hash_on) {
                 if (!vc_page_hash && vc_total_pages) vc_page_hash = calloc(vc_total_pages, sizeof *vc_page_hash);

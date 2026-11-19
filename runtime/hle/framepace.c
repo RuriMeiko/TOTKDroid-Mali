@@ -253,7 +253,7 @@ static void thermal_res_sample(int thermal, float headroom) {
     static float hr_down = 0.72f, hr_up = 0.55f;
     static uint64_t last_change;
     if (on < 0) {
-        on = getenv("LARECOMP_THERMAL_RES") && atoi(getenv("LARECOMP_THERMAL_RES")) != 0;  // opt-in: keep crisp scene res by default
+        on = env_flag("LARECOMP_THERMAL_RES", false);  // opt-in: keep crisp scene res by default
         const char *e = getenv("LARECOMP_THERMAL_RES_HR");
         if (e) sscanf(e, "%f%*[,:]%f", &hr_down, &hr_up);
     }
