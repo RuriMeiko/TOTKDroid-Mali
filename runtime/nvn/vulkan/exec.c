@@ -2585,10 +2585,19 @@ static VkRect2D scissor_rect(void);
 // by then the game was writing its next frame's text - the menus' letters were those of other words, a frame at a time
 // (Galaxy Tab A9+, 2026-11-13: none in 640 frames without them; the map's flickering buttons, #304 too). In the world
 // they keep the GPU busy while the frame is still being translated. LARECOMP_MENU_CHUNKS=1: kept in menus too.
+// TOTK has no menu flag here (framepace_in_menu is BOTW 1.8.2's), and its text isn't only in menus: once the frame has
+// drawn from a linear texture the CPU writes (flags 0x10 - the font's glyph cache; the game lays new text out into
+// images of its own), the rest of the frame goes in one submission at the present. Mid-frame submits after that drew
+// the quest title "Main Quests" as "Main  onstu" for a frame or two, more often as the phone heated (Find X8,
+// screenrecord 2026-11-19). Turning the chunks off altogether cost the world its 40 fps (replay: 33.3 -> 29.5 fps,
+// frames at 38+ 29% -> 1%), so only the frame's text part waits. LARECOMP_TEXT_CHUNKS=1: chunks as before.
+static uint64_t text_hold_frame = ~0ull;
 static bool no_chunks_now(void) {
-    static int keep = -1;
+    static int keep = -1, keep_text = -1;
     if (keep < 0) keep = getenv("LARECOMP_MENU_CHUNKS") && atoi(getenv("LARECOMP_MENU_CHUNKS"));
+    if (keep_text < 0) keep_text = getenv("LARECOMP_TEXT_CHUNKS") && atoi(getenv("LARECOMP_TEXT_CHUNKS"));
     extern bool framepace_in_menu(void);
+    if (!keep_text && text_hold_frame == renderer_present_count()) return true;
     return !keep && framepace_in_menu();
 }
 static void begin_pass(void) {
@@ -3464,7 +3473,7 @@ static void translate_program(void *arg) {
         for (const char *e = want; e && *e && !match && strcmp(want, "txd");) {
             char *end;
             match = strtoull(e, &end, 16) == h;
-            if (*end != ',') break;
+            if (*end != ',' && *end != '+') break;  // ('+' too: the launch intent's env list is comma-separated)
             e = end + 1;
         }
         if (match) {
@@ -5000,6 +5009,33 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
             int n = 0;
             for (int i = 0; i < 40 && i * 4 < (int)size; i++) n += snprintf(line + n, sizeof line - n, "%s%.3f", i % 4 ? " " : " | ", f[i]);
             LOG("[cbuf] vs %llx size %llx:%s\n", (unsigned long long)r.addr, (unsigned long long)size, line);
+        }
+    }
+    if (g_debug_frame && (pass_sx > 1.001f || pass_sy > 1.001f) && getenv("LARECOMP_SCAN_SIZES")) {
+        // (diagnosis) LARECOMP_SCAN_SIZES=1 with LARECOMP_DEBUG_FRAME: in a scaled pass, every constant of every bound
+        // buffer that equals a guest image size of the scene's chain or a tile/page size, or its reciprocal - the texel
+        // grids a non-integer scene scale leaves behind (TOTK terrain seams, 2026-11-19). Once per fs/stage/cb/offset.
+        static const float sizes[] = {1600, 896, 900, 800, 448, 450, 400, 224, 225, 200, 112, 100, 56, 260, 256, 5120, 2560, 1280, 640, 64, 128, 32};
+        static uint64_t seen[4096];
+        const float *f = (const float *)(uintptr_t)r.addr;
+        uint64_t n = (size < 0x2000 ? size : 0x2000) / 4;
+        for (uint64_t i = 0; i < n; i++) {
+            float v = f[i];
+            if (!(v > 0) || !isfinite(v)) continue;
+            int hit = -1, rec = 0;
+            for (int s = 0; s < (int)(sizeof sizes / sizeof *sizes) && hit < 0; s++) {
+                if (v == sizes[s]) hit = s;
+                else if (fabsf(v * sizes[s] - 1.0f) < 1e-5f) hit = s, rec = 1;
+            }
+            if (hit < 0 || (sizes[hit] <= 128 && !rec)) continue;  // (small integers alone: too common)
+            uint64_t key = g_cur_fs_hash ^ ((uint64_t)stage << 60) ^ ((uint64_t)k << 52) ^ (i << 40);
+            uint32_t sl = (uint32_t)(key * 0x9E3779B97F4A7C15ull >> 52);
+            if (seen[sl] == key) continue;
+            seen[sl] = key;
+            uint64_t b = i & ~3ull;
+            LOG("[scan] fs %016llx stage %d cb%d word %llu = %s%g | vec4 %g %g %g %g | pass s %.3f %.3f\n",
+                (unsigned long long)g_cur_fs_hash, stage, k, (unsigned long long)i, rec ? "1/" : "", sizes[hit],
+                b < n ? f[b] : 0, b + 1 < n ? f[b + 1] : 0, b + 2 < n ? f[b + 2] : 0, b + 3 < n ? f[b + 3] : 0, pass_sx, pass_sy);
         }
     }
     if (up_fix.sx > 0 && (stage == 0 || stage == 1)) {  // (a scaled scene's half-size upsample: up_fix - before the
@@ -8177,6 +8213,18 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
     if (h && st.tpool && tic < (uint32_t)st.tpool->count) {
         NvnTexEntry *e = &((NvnTexEntry *)st.tpool->entries)[tic];
         bound = e->tex;
+        if (e->tex && (e->tex->flags & 0x10) && g_game_version == 143) {
+            uint64_t f = renderer_present_count();
+            if (text_hold_frame != f) {
+                text_hold_frame = f;
+                static uint64_t holds;  // (LARECOMP_LOG_TEXT_HOLD=1: how far into the frame the first such draw came)
+                static int log = -1;
+                if (log < 0) log = getenv("LARECOMP_LOG_TEXT_HOLD") != NULL;
+                if (log && holds++ % 120 == 0)
+                    LOG("[text-hold] frame %llu: chunks held from draw %llu of the frame (%ux%u fmt %#x)\n", (unsigned long long)f,
+                        (unsigned long long)stat_draws, e->tex->width, e->tex->height, e->tex->format);
+            }
+        }
         if (e->tex) {
             // Per-frame memo: ~2400 lookups per overworld frame recomputed the view (format / range math, cache
             // probe). The first lookup of a frame still runs vk_view (upload check); a view that may have been
