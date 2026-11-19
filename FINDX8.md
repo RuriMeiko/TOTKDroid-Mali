@@ -311,3 +311,25 @@ Kiểm chứng trên máy (screenrecord + simpleperf + PNG lossless), mọi số
 - Bẫy đo: `framepace_in_menu()` chỉ có cho BOTW 1.8.2 → luôn false ở TOTK; burst menu giờ theo phím PLUS/B. MENU_SHOT_DIR encode PNG ~300 ms/frame (game khựng, replay lệch) → quay lỗi bằng `adb shell screenrecord` (`android/autotest_abrec.sh`), profile bằng `android/autotest_perfrec.sh` (simpleperf `--app`). Đừng pipe autotest vào `tail` (logcat nền giữ pipe).
 - Còn lại: trace replay hầu như không xoay camera → chưa đo tụt FPS theo góc camera (user báo). Cần trace có xoay camera 360° ở cảnh rộng + simpleperf/GPU counters ở góc tệ.
 - Lib: `android/out/libmain-w16d.so` (đang chạy trên máy). Bản W14 Gemini giữ ở `~/TOTKDroid_KEEP_w14_gemini/` + tag `w14-gemini-sharp-smooth`.
+
+## 14. Gói 1/2 + v3 của Gemini (agy 806e2e9c) → chuẩn hoá (Claude, 2026-11-19 tối, nhánh `wip/aot-prewarm-v3`)
+
+Gemini thêm cùng lúc nhiều tính năng rủi ro, không A/B từng cái. Khi lỗi xuất hiện (mờ, nứt đất, vỡ, mất chữ) thì không biết tính năng nào gây ra. Bảng dưới là trạng thái sau khi rà lại. Cờ đọc qua `env_flag()` (settings.h): không đặt → mặc định; đặt → số ≠ 0.
+
+| Tính năng | Mặc định | Cờ | Trạng thái |
+|---|---|---|---|
+| Lưới pacing theo refresh thật (objects.c) | bật | `LARECOMP_PACE_GRID=0` | đúng |
+| VK_GOOGLE_display_timing | bật | `LARECOMP_PRESENT_TIMING=0` | sửa `1fb938e`: khoá slot vsync; tiêu chí "trễ" cũ đếm ~½ frame đúng giờ → delay leo 33→66 ms. A/B 30 fps (v7): 33 ms 94,3% (bật) vs 85,1% (tắt) |
+| AOT program + pipeline cache | bật (≥11 GB RAM) | `LARECOMP_AOT_PIPELINES=0/1` | sửa `7e3d6b2` + `8d879d4`: khoá thiếu vùng hằng số, build id, chế độ gmem → nạp shader sai từ cache |
+| 4 luồng dịch song song | bật | — | **lỗi gốc mất chữ / ánh sáng sai** (`8d879d4`): cờ bộ dịch chốt 1 lần ở shader đầu, trước khi heap Mali BDA được đặt (gcopy→bda) → shader sau sai chế độ gmem; ngẫu nhiên theo lần mở game |
+| vcache hash CRC32C | bật | `LARECOMP_MALI_VCACHE_CRC=0` | sửa `3fe6d1e`: gộp lane bằng XOR (CRC tuyến tính) có thể triệt tiêu |
+| vcache calm skip | tắt | `LARECOMP_MALI_VCACHE_CALM=1` | không an toàn: bỏ kiểm tra buffer ghi giữa frame |
+| STORE_OP_NONE look-ahead | tắt | `LARECOMP_VK_STORE_NONE=1` | chưa kiểm chứng (bị tắt lúc bisect nhiễu) — cần A/B |
+| ASTC decode mode UNORM8 | bật | `LARECOMP_VK_NO_ASTC_UNORM=1` | chưa thấy lỗi |
+| FP16 ALU, VRS, hạ res theo nhiệt | tắt | `LARECOMP_FP16_ALU`, `LARECOMP_VRS`, `LARECOMP_THERMAL_RES` | user muốn đồ hoạ cao; VRS từng làm bóng đổ thành khối |
+
+Bài học:
+- Lỗi phụ thuộc thời điểm (lần mở game) làm bisect bằng mắt user bị nhiễu: kết luận "display timing gây nháy" (`a868294`) là sai, đo lại bằng SF timestats thì display timing giúp. Bisect phải lặp ≥2 lần/biến thể hoặc dùng số đo khách quan.
+- Ảnh chụp autotest không có chữ / UI → không bắt được lỗi mất chữ. Cần một ảnh chụp ở màn có HUD / hội thoại.
+- Đổi đồng thời hoá (bỏ lock) phải rà cả trạng thái mà lock đó bảo vệ, không chỉ biến static.
+- Cache lưu kết quả dịch phải băm mọi thứ ảnh hưởng tới kết quả (input, cài đặt runtime, phiên bản bộ dịch).
