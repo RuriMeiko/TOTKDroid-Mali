@@ -4123,7 +4123,7 @@ static VkResult make_graphics_pipeline(const PipeKey *k, VkShaderModule vs_mod, 
 // LARECOMP_AOT_PIPELINES=0: off; LARECOMP_AOT_MAX=<n>: cap pre-warmed pipelines (default 2500 on >=11 GB RAM).
 #define AOT_MAGIC      0x544F4150u
 #define AOT_PROG_MAGIC 0x52504F41u
-#define AOT_VER        2u
+#define AOT_VER        3u  // 3: program key also hashes the constant region; env flags carry the build id
 #define AOT_CAP        3000
 #define AOT_TAB        8192  // power of 2
 #define AOT_PROG_CAP   2048
@@ -4164,7 +4164,9 @@ static uint32_t aot_env_flags(void) {
     bool bit_half = getenv("LARECOMP_BITWISE_HALF") != NULL;
     bool safe_math = getenv("LARECOMP_SAFE_MATH") != NULL;
     bool dyn_off = getenv("LARECOMP_NO_DYN_UBO") != NULL;
-    return (g_vk.dyn_render ? 1u : 0u) | (g_vk.eds ? 2u : 0u) | (g_vk.eds2 ? 4u : 0u) |
+    // (the translator / runtime build: a cache written by another build may hold GLSL this one would not make)
+    uint32_t build = (uint32_t)hash_words(0xcbf29ce484222325ull, __DATE__ __TIME__, sizeof __DATE__ __TIME__) << 11;
+    return build | (g_vk.dyn_render ? 1u : 0u) | (g_vk.eds ? 2u : 0u) | (g_vk.eds2 ? 4u : 0u) |
            (g_vk.fsr_pipe ? 8u : 0u) | (vk_roaa_on() ? 16u : 0u) | (fp16 ? 32u : 0u) |
            (no_i64 ? 64u : 0u) | (bit_half ? 128u : 0u) | (safe_math ? 256u : 0u) |
            (dyn_off ? 512u : 0u) | (structure_on() ? 1024u : 0u);
@@ -4199,6 +4201,11 @@ static uint64_t aot_prog_key_hash(const Prog *p) {
     h = hash_words(h, &fk, sizeof fk);
     h = hash_words(h, (const void *)(uintptr_t)p->code[0], l0);
     h = hash_words(h, (const void *)(uintptr_t)p->code[1], l1);
+    // (the constants after the code - branch tables - are translated in too: same code, other constants = other GLSL)
+    for (int i = 0; i < 2; i++) {
+        size_t cb = p->const_bytes[i] < 0x10000 ? p->const_bytes[i] : 0x10000;
+        if (cb && rt_in_guest(p->code[i] + p->cmax[i], cb)) h = hash_words(h, (const void *)(uintptr_t)(p->code[i] + p->cmax[i]), cb);
+    }
     return h ? h : 1;
 }
 
