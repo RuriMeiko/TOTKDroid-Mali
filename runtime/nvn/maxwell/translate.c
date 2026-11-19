@@ -38,6 +38,7 @@ bool maxwell_gfind_cache = true;  // (gfind: the last range found first; LARECOM
 bool maxwell_no_switch;
 bool maxwell_no_local_struct;
 bool maxwell_native_half;
+bool maxwell_fp16_alu;
 bool maxwell_fast_minmax;
 bool maxwell_cb_window;
 const uint8_t *maxwell_dbg_code;
@@ -82,6 +83,7 @@ typedef struct {
     uint32_t in_attr_mask, out_attr_mask;
     uint32_t vs_in_comp[32];
     bool uses_branches, uses_cc, uses_local, uses_vid, uses_iid, uses_frag_coord, uses_front_facing, uses_lane;
+    bool uses_half;
     bool uses_rscale;  // resolution-scale table (fragment/compute only)
     uint32_t flat_mask;           // fragment inputs using constant (flat) interpolation
     uint32_t noperspective_mask;  // fragment inputs using pass (linear) interpolation
@@ -449,6 +451,7 @@ static bool emit_half(Ctx *c, uint64_t w) {
         }
         sprintf(t, kind == 0 ? "(%s + %s)" : "(%s * %s)", HS(R(a), swa, nega, absa), HS(bv, swb, negb, absb));
         hstore(c, d, t, merge, sat);
+        c->uses_half = true;
         return true;
     }
     // ---- HFMA2 (reg 5d00, cr 70xx|0x80, rc 60xx|0x80, imm 70xx, 32I 28)
@@ -492,6 +495,7 @@ static bool emit_half(Ctx *c, uint64_t w) {
         }
         sprintf(t, "fma(%s, %s, %s)", HS(R(a), swa, false, false), HS(bv, swb, negb, false), HS(cv, swc, negc, false));
         hstore(c, d, t, merge, sat);
+        c->uses_half = true;
         return true;
     }
     // ---- HSETP2 / HSET2 (reg forms)
@@ -502,7 +506,7 @@ static bool emit_half(Ctx *c, uint64_t w) {
         int cop = (int)bits(w, 35, 4), bop = (int)bits(w, 45, 2);
         const char *pp = P((int)bits(w, 39, 3), bits(w, 42, 1));
         char lx[512], ly[512];
-        sp(&c->body, "    { float2 hx_ = %s, hy_ = %s; bool pp = %s;\n", x, y, pp);
+        sp(&c->body, "    { float2 hx_ = float2(%s), hy_ = float2(%s); bool pp = %s;\n", x, y, pp);
         fcmp_expr(lx, cop, "hx_.x", "hy_.x");
         fcmp_expr(ly, cop, "hx_.y", "hy_.y");
         sp(&c->body, "      bool l = %s, h = %s;\n", lx, ly);
@@ -526,6 +530,7 @@ static bool emit_half(Ctx *c, uint64_t w) {
             }
         }
         sp(&c->body, "    }\n");
+        c->uses_half = true;
         return true;
     }
     return false;
@@ -607,8 +612,8 @@ static void write_tex_result(Ctx *c, int slot, const char *call, uint32_t mask, 
 
 // Integer texel coordinates in guest units -> the (possibly larger) allocation of texture slot `slot`.
 static const char *RSC2(Ctx *c, int slot, const char *fmt, ...) {
-    static char bufs[4][1024];
-    static int bi;
+    static __thread char bufs[4][1024];
+    static __thread int bi;
     char *o = bufs[bi++ & 3];
     char inner[700];
     va_list ap;
@@ -624,8 +629,8 @@ static const char *RSC2(Ctx *c, int slot, const char *fmt, ...) {
 // Texel offsets are in guest texels: a scaled allocation (render-target scaling) has scale as many per guest texel,
 // so an offset moves the coordinates by offset * scale / allocated size (rscale[1 + slot])
 static const char *off_scale(Ctx *c, int slot, int comps) {
-    static char bufs[4][48];
-    static int bi;
+    static __thread char bufs[4][48];
+    static __thread int bi;
     char *o = bufs[bi++ & 3];
     c->uses_rscale = true;
     snprintf(o, 48, " * rscale[%d].%s", slot + 1, comps == 1 ? "x" : "xy");
@@ -676,7 +681,7 @@ static void glsl_sample(Ctx *c, char *out, int slot, const char *const *co, cons
         // that texel exactly, while the Adreno's finer weights blended in a trace of the next one - the edges' heights
         // differed and the ground showed a grid of dotted cracks, denser at higher resolutions (issue #21; with nearest
         // filtering they were gone, 2026-10-27). LARECOMP_NO_VS_SNAP=1: not rounded.
-        static int snap = -1, fs_snap = -1;
+        static __thread int snap = -1, fs_snap = -1;
         if (snap < 0) snap = getenv("LARECOMP_NO_VS_SNAP") == NULL;
         if (fs_snap < 0) fs_snap = getenv("LARECOMP_FS_SNAP") != NULL;  // (diagnosis: fragment lookups too, at level 0's texels)
         if ((snap && c->stage == STAGE_VERTEX && !t->shadow && lod_kind == 1) ||
@@ -736,7 +741,7 @@ static void glsl_gather(Ctx *c, char *out, int slot, const char *const *co, cons
         // that way: by the blades of grass it shaded dark dots, in rows and columns across the screen where the
         // interpolation's error changes sign (2026-10-28; the dots on grassy ground at more than 50% resolution, in
         // both modes, and also in Switch emulators on Adreno). LARECOMP_NO_GATHER_SNAP=1: not rounded.
-        static int snap = -1;
+        static __thread int snap = -1;
         if (snap < 0) snap = getenv("LARECOMP_NO_GATHER_SNAP") == NULL;
         if (snap) {
             char raw[1600];
@@ -752,7 +757,7 @@ static void glsl_gather(Ctx *c, char *out, int slot, const char *const *co, cons
     // (an array's compare rounds its reference to D16 as glsl_sample's does: TOTK's cascades, gathered for their soft
     // edges - left in full float, lit ground failed its own compare in blocks, black squares on the Great Sky Island's
     // grass in a grid around Link, 2026-10-31. LARECOMP_NO_GATHER_DREF_ROUND=1: not rounded)
-    static int no_round = -1;
+    static __thread int no_round = -1;
     if (no_round < 0) no_round = getenv("LARECOMP_NO_GATHER_DREF_ROUND") != NULL;
     char dr[200];
     if (t->shadow && layer && dref && !no_round) snprintf(dr, sizeof dr, "round(%s * 65535.0f) / 65535.0f", dref);
@@ -1004,7 +1009,7 @@ static void emit_txd(Ctx *c, uint64_t w) {
                   a, a + 1, a + 2, slot);
     // (tests: LARECOMP_TXD_ORDER=1 the derivatives as du/dx, dv/dx, du/dy, dv/dy instead; LARECOMP_NO_TXD=1 untranslated,
     // the draws skipped as before 14e824e - the Depths' ceiling drew as streaks, #37 #52)
-    static int order = -1, off = -1;
+    static __thread int order = -1, off = -1;
     if (order < 0) order = getenv("LARECOMP_TXD_ORDER") ? atoi(getenv("LARECOMP_TXD_ORDER")) : 0;
     if (off < 0) off = getenv("LARECOMP_NO_TXD") != NULL;
     if (off) { fail(c, "TXD (LARECOMP_NO_TXD)"); return; }
@@ -1247,7 +1252,7 @@ static void emit_tmml(Ctx *c, uint64_t w, bool bindless, uint32_t pc) {
                 if ((tex || texs) && (int)bits(x, 8, 8) == a) index = (uint32_t)bits(x, 36, 13), found = true;
             }
         if (!found) {  // no texture to ask: LOD 0 (the finest level) rather than no draw at all
-            static int told;
+            static __thread int told;
             if (!told++) fprintf(stderr, "[shader] TMML.B with no known texture (pc %#x): LOD 0\n", pc);
             int n = 0;
             for (int i = 0; i < 4; i++)
@@ -2726,7 +2731,7 @@ static const char glsl_prelude[] =
     " return uintBitsToFloat(s | ((e + 112u) << 23) | (m << 13)); }\n"
     "vec2 unpack_h2(uint v) { return vec2(h2f(v & 0xFFFFu), h2f(v >> 16)); }\n"
     "vec2 hx(uint v, uint swz) { if (swz == 1u) return vec2(uintBitsToFloat(v)); vec2 h = unpack_h2(v); return swz == 2u ? h.xx : (swz == 3u ? h.yy : h); }\n"
-    "uint hpack(vec2 r, uint merge, uint old) { if (merge == 1u) return floatBitsToUint(r.x); uint lo = packHalf2x16(vec2(r.x, 0.0f)), hi = packHalf2x16(vec2(r.y, 0.0f)); if (merge == 2u) return (old & 0xFFFF0000u) | lo; if (merge == 3u) return (old & 0xFFFFu) | (hi << 16); return lo | (hi << 16); }\n"
+    "uint hpack(vec2 r, uint merge, uint old) { if (merge == 0u) return packHalf2x16(r); if (merge == 1u) return floatBitsToUint(r.x); uint p = packHalf2x16(r); if (merge == 2u) return (old & 0xFFFF0000u) | (p & 0xFFFFu); return (old & 0xFFFFu) | (p & 0xFFFF0000u); }\n"
     // doubles (DADD / DMUL / DFMA / ... and F64 conversions) in fp32: a register pair's bits to a float and back.
     // Mobile GPUs have no shaderFloat64 (Adreno: none); the results keep fp32's 24-bit mantissa.
     "float d2f(uint lo, uint hi) { uint s = hi & 0x80000000u; int e = int((hi >> 20) & 0x7FFu);"
@@ -3285,8 +3290,10 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     if (c->fail) { free(body.buf); free(c->body.buf); free(c); return info; }
     int set = stage == STAGE_FRAGMENT ? 1 : 0;
     Str s = {0};
+    bool fp16_alu = maxwell_fp16_alu && stage == STAGE_FRAGMENT && c->uses_half;
     sp(&s, "#version 460\n");
     if (!maxwell_no_int64) sp(&s, "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n");
+    if (fp16_alu) sp(&s, "#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require\n");
     if (c->uses_vote) sp(&s, "#extension GL_KHR_shader_subgroup_vote : require\n#extension GL_KHR_shader_subgroup_ballot : require\n");
     if (info->uses_gmem && maxwell_gmem_bda)
         sp(&s, "#extension GL_EXT_buffer_reference : require\n#extension GL_EXT_buffer_reference_uvec2 : require\n");
@@ -3297,17 +3304,33 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         // the positions a depth pre-pass and its colour pass must agree on) is a dozen operations with branches per
         // half, and the overworld's lit pass converts ~300 of them, half inside its light loop. For the code after
         // here only (the prelude's own functions keep theirs).
-        sp(&s, "float h2fn(uint h) { return unpackHalf2x16(h).x; }\n"
-               "vec2 hxn(uint v, uint swz) { if (swz == 1u) return vec2(uintBitsToFloat(v)); vec2 h = unpackHalf2x16(v); "
-               "return swz == 2u ? h.xx : (swz == 3u ? h.yy : h); }\n"
-               "#define h2f h2fn\n#define unpack_h2 unpackHalf2x16\n#define hx hxn\n");
+        if (fp16_alu) {
+            sp(&s, "float h2fn(uint h) { return unpackHalf2x16(h).x; }\n"
+                   "f16vec2 hxn16(uint v, uint swz) { if (swz == 1u) return f16vec2(float16_t(uintBitsToFloat(v))); "
+                   "f16vec2 h = unpackFloat2x16(v); return swz == 2u ? h.xx : (swz == 3u ? h.yy : h); }\n"
+                   "uint hpack16(f16vec2 r, uint merge, uint old) { if (merge == 1u) return floatBitsToUint(float(r.x)); "
+                   "uint p = packFloat2x16(r); if (merge == 2u) return (old & 0xFFFF0000u) | (p & 0xFFFFu); "
+                   "if (merge == 3u) return (old & 0xFFFFu) | (p & 0xFFFF0000u); return p; }\n"
+                   "#define h2f h2fn\n#define unpack_h2 unpackHalf2x16\n#define hx hxn16\n#define hpack hpack16\n");
+        } else {
+            sp(&s, "float h2fn(uint h) { return unpackHalf2x16(h).x; }\n"
+                   "vec2 hxn(uint v, uint swz) { if (swz == 1u) return vec2(uintBitsToFloat(v)); vec2 h = unpackHalf2x16(v); "
+                   "return swz == 2u ? h.xx : (swz == 3u ? h.yy : h); }\n"
+                   "#define h2f h2fn\n#define unpack_h2 unpackHalf2x16\n#define hx hxn\n");
+        }
     }
     if (maxwell_fast_minmax) {
         // (maxwell_fast_minmax) the GPU's own min / max / saturation: on Adreno, as in D3D, min and max return the
         // operand that isn't NaN and a clamp to [0, 1] is the saturate modifier (NaN to 0) - the Maxwell semantics
         // the helpers spell out with NaN tests (two tests and selects per fmin / fmax, ~40 in the lit pass's light
         // loop). For the code after here only.
-        sp(&s, "#define fmin min\n#define fmax max\n#define saturate(x) clamp((x), 0.0f, 1.0f)\n");
+        sp(&s, "#define fmin min\n#define fmax max\n"
+               "float saturate_f(float x) { return clamp(x, 0.0f, 1.0f); }\n"
+               "vec2 saturate_f(vec2 x) { return clamp(x, vec2(0.0f), vec2(1.0f)); }\n");
+        if (fp16_alu) sp(&s, "f16vec2 saturate_f(f16vec2 x) { return clamp(x, f16vec2(0.0hf), f16vec2(1.0hf)); }\n");
+        sp(&s, "#define saturate saturate_f\n");
+    } else if (fp16_alu) {
+        sp(&s, "f16vec2 saturate(f16vec2 x) { return clamp(x, f16vec2(0.0hf), f16vec2(1.0hf)); }\n");
     }
     for (int i = 0; i < 18; i++) {
         if (!(info->cbuf_mask & (1u << i))) continue;
@@ -3596,7 +3619,7 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
     }
     // translate
     bool dbg = maxwell_dbg_code && blob == maxwell_dbg_code && stage == STAGE_FRAGMENT;
-    static int annotate = -1;
+    static __thread int annotate = -1;
     if (annotate < 0) annotate = getenv("LARECOMP_SAVE_MSL") != NULL;
     c->branchy = any_branch;
     if (c->glsl && any_branch && maxwell_static_stacks) {

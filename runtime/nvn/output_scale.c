@@ -163,6 +163,14 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
             o->scene_sx = g_settings.scene_sx; o->scene_sy = g_settings.scene_sy;
         }
     }
+    {   // thermal resolution notches (hle/framepace.c): a quarter off both axes each, not under 1 x 1 (or the setting)
+        extern int framepace_res_notch(void);
+        int n = framepace_res_notch();
+        if (n > 0) {
+            double fx = fmax(fmin(o->scene_sx, 1.0), o->scene_sx - 0.25 * n), fy = fmax(fmin(o->scene_sy, 1.0), o->scene_sy - 0.25 * n);
+            o->scene_sx = fx, o->scene_sy = fy;
+        }
+    }
     double scap = fmin(MAX_TEX / (1920.0 * o->scene_sx), MAX_TEX / (1080.0 * o->scene_sy));
     if (scap < 1.0) { o->scene_sx *= scap; o->scene_sy *= scap; }
     // where the image goes in the window: fills it when reshaped, else a fitted 16:9 box

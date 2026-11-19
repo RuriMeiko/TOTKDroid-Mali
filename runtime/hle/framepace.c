@@ -239,7 +239,42 @@ int framepace_user_fps_mode(void) {
 }
 bool framepace_thermal_capped(void) { return g_thermal_hot && g_thermal_saved >= 0; }
 int framepace_thermal_level(void) { return __atomic_load_n(&g_thermal_level, __ATOMIC_RELAXED); }
+// ---- thermal resolution steps: hold the phone at ColorOS's status 1 (light) at most, at 40 fps. Before the frame
+// rate goes to 30 (level 2 above) the scene's resolution comes down a notch - each a quarter of the Switch's docked
+// scene off both axes (output_scale.c: 1.5 x 1.25 -> 1.25 x 1 -> 1 x 1, whole quarters, no brick seams): about a third
+// of the GPU's pixels a notch, so the clocks Android would have taken it lowers itself, and the frame rate stays. Down a
+// notch after 3 readings (~3 s) at status 2 or more or a 10 s headroom forecast of HR_DOWN (0.72) or more; up again
+// after 60 readings in a row at status 0 under HR_UP (0.55), at most once a minute (each change reallocates the
+// scene's targets: a short hitch). LARECOMP_THERMAL_RES=0: off; LARECOMP_THERMAL_RES_HR=<down>,<up>.
+static volatile int g_res_notch;
+int framepace_res_notch(void) { return __atomic_load_n(&g_res_notch, __ATOMIC_RELAXED); }
+static void thermal_res_sample(int thermal, float headroom) {
+    static int on = -1, down, up;
+    static float hr_down = 0.72f, hr_up = 0.55f;
+    static uint64_t last_change;
+    if (on < 0) {
+        on = getenv("LARECOMP_THERMAL_RES") && atoi(getenv("LARECOMP_THERMAL_RES")) != 0;  // opt-in: keep crisp scene res by default
+        const char *e = getenv("LARECOMP_THERMAL_RES_HR");
+        if (e) sscanf(e, "%f%*[,:]%f", &hr_down, &hr_up);
+    }
+    if (!on || thermal < 0) return;
+    bool have_hr = headroom >= 0.0f;
+    bool hotter = thermal >= 2 || (have_hr && headroom >= hr_down);
+    bool cooler = thermal == 0 && (!have_hr || headroom < hr_up);
+    down = hotter ? down + 1 : 0;
+    up = cooler ? up + 1 : 0;
+    uint64_t now = plat_now_ns();
+    int n = g_res_notch;
+    if (down >= 3 && n < 2 && (!last_change || now - last_change > 20000000000ull)) n++;
+    else if (up >= 60 && n > 0 && now - last_change > 60000000000ull) n--;
+    else return;
+    LOG("[framepace] thermal resolution notch %d -> %d (status %d, headroom %.2f)\n", g_res_notch, n, thermal, headroom);
+    __atomic_store_n(&g_res_notch, n, __ATOMIC_RELAXED);
+    last_change = now, down = up = 0;
+}
+
 void framepace_thermal_sample(int thermal, float headroom) {
+    thermal_res_sample(thermal, headroom);
     static int on = -1, at = -1, step_mode = -1, warm_at = -1, no30 = -1, cool_need = -1;
     static float warm_hr = -1, hot_hr = -1;
     if (on < 0) {

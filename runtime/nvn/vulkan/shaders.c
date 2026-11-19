@@ -135,7 +135,12 @@ static void strip_names(uint32_t *spv, size_t *nwords) {
     *nwords = o;
 }
 
-uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t *nwords) {
+uint32_t *vk_spirv_cache_load(uint64_t h, size_t *nwords) {
+    if (!h || getenv("LARECOMP_VK_NO_SPIRV_CACHE") != NULL) return NULL;
+    return cache_load(h, nwords);
+}
+
+uint32_t *vk_glsl_to_spirv_h(const char *src, int stage, const char *name, size_t *nwords, uint64_t *hash_out) {
     // Enable spirv-opt (-O) only on explicit request (LARECOMP_VK_OPT=1 or LARECOMP_VK_OPT_FRAG_CS=1), keeping
     // STAGE_VERTEX at -O0 unless LARECOMP_VK_OPT=1 so depth pre-pass EQUAL comparisons remain bit-invariant (#31).
     // Apply no_contraction on all optimized stages so FMA contraction never perturbs texel gather rounding or particles.
@@ -153,6 +158,7 @@ uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t 
 #else
     uint64_t h = src_hash(src, stage);
 #endif
+    if (hash_out) *hash_out = h;
     bool nocache = getenv("LARECOMP_VK_NO_SPIRV_CACHE") != NULL;
     uint32_t *out = nocache ? NULL : cache_load(h, nwords);
     if (out) return out;
@@ -185,6 +191,10 @@ uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t 
     }
     shaderc_result_release(r);
     return out;
+}
+
+uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t *nwords) {
+    return vk_glsl_to_spirv_h(src, stage, name, nwords, NULL);
 }
 
 VkShaderModule vk_module(const uint32_t *spv, size_t nwords) {

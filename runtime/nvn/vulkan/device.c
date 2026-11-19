@@ -469,6 +469,8 @@ static void create_device(void) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
     VkPhysicalDeviceImageCompressionControlFeaturesEXT icc_have = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT};
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR fsr_have = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
     VkPhysicalDeviceFeatures2 optional = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
 #define QUERY_OPTIONAL(name, feature) do { if (has_ext(ep, ne, name)) { \
         feature.pNext = optional.pNext; optional.pNext = &feature; } } while (0)
@@ -480,13 +482,21 @@ static void create_device(void) {
     QUERY_OPTIONAL(VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME, roaa_have);
     QUERY_OPTIONAL(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME, drlr_have);
     QUERY_OPTIONAL(VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME, icc_have);
+    QUERY_OPTIONAL(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME, fsr_have);
 #undef QUERY_OPTIONAL
     vkGetPhysicalDeviceFeatures2(g_vk.phys, &optional);
 #endif
-    const char *ext[40];
+    const char *ext[64];
     uint32_t n_ext = 0;
     ext[n_ext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
 #ifdef __ANDROID__
+    {   // VK_GOOGLE_display_timing (Android's swapchain): vk_frame_end asks for each frame's time on the screen
+        extern bool g_display_timing;
+        g_display_timing = has_ext(ep, ne, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) &&
+                           !(getenv("LARECOMP_PRESENT_TIMING") && !atoi(getenv("LARECOMP_PRESENT_TIMING")));
+        if (g_display_timing) ext[n_ext++] = VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME;
+        LOG("[vk] display timing: %s\n", g_display_timing ? "on" : has_ext(ep, ne, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) ? "off (LARECOMP_PRESENT_TIMING=0)" : "not offered");
+    }
     // (below 1.3: pick_device checked the required ones are there; an optional group goes in only whole - dynamic
     // rendering's three, for one). Test switches, each that group's other way on any driver (below 1.3 also as if its
     // extensions were missing, as on Mali's): LARECOMP_NO_DYNAMIC_RENDERING=1, LARECOMP_NO_SYNC2=1, LARECOMP_NO_EDS=1
@@ -618,6 +628,27 @@ static void create_device(void) {
     if (has_ext(ep, ne, VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME) && icc_have.imageCompressionControl) {
         g_vk.img_comp_ctrl = true;
         ext[n_ext++] = VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME;
+    }
+    if (has_ext(ep, ne, VK_EXT_ASTC_DECODE_MODE_EXTENSION_NAME) && !env_on("LARECOMP_VK_NO_ASTC_UNORM")) {
+        g_vk.astc_decode_mode = true;
+        ext[n_ext++] = VK_EXT_ASTC_DECODE_MODE_EXTENSION_NAME;
+    }
+    if (!env_on("LARECOMP_VK_NO_STORE_NONE")) {
+        if (has_ext(ep, ne, VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME)) {
+            g_vk.store_op_none = true;
+            ext[n_ext++] = VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME;
+        } else if (has_ext(ep, ne, VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME)) {
+            g_vk.store_op_none = true;
+            ext[n_ext++] = VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME;
+        }
+    }
+    {
+        const char *ve = getenv("LARECOMP_VRS");
+        bool want_vrs = ve && atoi(ve) != 0;  // opt-in only (preserves 100% native shading quality by default)
+        if (want_vrs && has_ext(ep, ne, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) && fsr_have.pipelineFragmentShadingRate) {
+            g_vk.fsr_pipe = true;
+            ext[n_ext++] = VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME;
+        }
     }
 #endif
     free(ep);
@@ -932,6 +963,11 @@ static void create_device(void) {
         .imageCompressionControl = VK_TRUE,
     };
     if (g_vk.img_comp_ctrl) { icc_f.pNext = f.pNext; f.pNext = &icc_f; }
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR fsr_f = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR,
+        .pipelineFragmentShadingRate = VK_TRUE,
+    };
+    if (g_vk.fsr_pipe) { fsr_f.pNext = f.pNext; f.pNext = &fsr_f; }
 #endif
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.qfam,
@@ -944,9 +980,9 @@ static void create_device(void) {
     compat_aliases();
     vk_rp_install();  // (LARECOMP_VK_REPLAY: the draws' recording on a thread of its own - replay.h)
     LOG("[vk] Vulkan %u.%u device, %u extensions\n", VK_API_VERSION_MAJOR(g_vk.api), VK_API_VERSION_MINOR(g_vk.api), n_ext);
-    LOG("[vk-cap] raster-order %d/%d/%d (use %d), local-read %d, comp-ctrl %d\n",
+    LOG("[vk-cap] raster-order %d/%d/%d (use %d), local-read %d, comp-ctrl %d, astc-unorm8 %d, store-none %d, vrs %d, fp16 %d\n",
         g_vk.roaa_color, g_vk.roaa_depth, g_vk.roaa_stencil, vk_roaa_on(),
-        g_vk.dyn_render_local_read, g_vk.img_comp_ctrl);
+        g_vk.dyn_render_local_read, g_vk.img_comp_ctrl, g_vk.astc_decode_mode, g_vk.store_op_none, g_vk.fsr_pipe, g_vk.shader_float16);
 #endif
     vkGetDeviceQueue(g_vk.dev, g_vk.qfam, 0, &g_vk.queue);
 
@@ -1008,9 +1044,15 @@ static void create_device(void) {
         VK_CHECK(vkCreatePipelineCache(g_vk.dev, &pc, NULL, &g_vk.pcache));
     }
     free(data);
+#ifdef __ANDROID__
+    vk_aot_start();
+#endif
 }
 
 void vk_pipeline_cache_save(void) {
+#ifdef __ANDROID__
+    vk_aot_save();
+#endif
     if (getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) return;
     size_t sz = 0;
     if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS || !sz) return;
@@ -1141,6 +1183,10 @@ static void create_swapchain(void) {
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         VK_CHECK(vkCreateImageView(g_vk.dev, &vi, NULL, &g_vk.sc_views[i]));
     }
+#ifdef __ANDROID__
+    extern void vk_present_timing_reset(void);
+    vk_present_timing_reset();
+#endif
 }
 
 static void recreate_swapchain(void) {
@@ -1362,6 +1408,78 @@ static void save_window_image(VkCommandBuffer cb, VkSpan *out) {
 static _Atomic uint64_t g_presented_images;
 uint64_t vk_presented_images(void) { return g_presented_images; }
 
+// Frame pacing on the screen (VK_GOOGLE_display_timing). The 30 / 40 fps cap (nvn/objects.c) keeps a grid of whole
+// refreshes of the display (e.g. 3 x 8.22 ms = 24.66 ms for 40 fps, 4 x 8.22 ms = 32.88 ms for 30 fps), and each game
+// frame asks for its grid time plus a damped delay covering render-thread + GPU latency so SurfaceFlinger latches every
+// frame on its exact grid slot instead of alternating 24/33 ms or 33/41 ms. LARECOMP_PRESENT_TIMING=0: off.
+bool g_display_timing;
+uint64_t g_frame_grid_ns;    // (the game frame being presented: when the frame cap let it out - async.c sets it)
+static bool frame_is_game;   // (vk_present_now: the next vk_frame_end is the game's frame, not a generated one)
+static _Atomic uint64_t g_display_refresh_ns;
+uint64_t vk_display_refresh_ns(void) { return atomic_load_explicit(&g_display_refresh_ns, memory_order_relaxed); }
+
+static struct {
+    uint64_t refresh, delay, min_margin;
+    uint32_t id, cooldown_id;
+    int seen, late, early, logged;
+} pt;
+
+void vk_present_timing_reset(void) {
+    memset(&pt, 0, sizeof pt);
+    if (!g_display_timing || !g_vk.swapchain) {
+        atomic_store_explicit(&g_display_refresh_ns, 0, memory_order_relaxed);
+        return;
+    }
+    VkRefreshCycleDurationGOOGLE rc = {0};
+    if (vkGetRefreshCycleDurationGOOGLE &&
+        vkGetRefreshCycleDurationGOOGLE(g_vk.dev, g_vk.swapchain, &rc) == VK_SUCCESS && rc.refreshDuration) {
+        pt.refresh = rc.refreshDuration;
+    } else {
+        pt.refresh = 8333333;
+    }
+    atomic_store_explicit(&g_display_refresh_ns, pt.refresh, memory_order_relaxed);
+    pt.delay = 2 * pt.refresh;
+    pt.min_margin = ~0ull;
+    pt.cooldown_id = 12;  // skip startup / first-frame shader compile transients
+    LOG("[vk] display timing: refresh %.2f ms (%.2f Hz), delay %.1f ms to start\n",
+        pt.refresh / 1e6, 1e9 / (double)pt.refresh, pt.delay / 1e6);
+}
+
+static void present_timing_feedback(void) {
+    if (!pt.refresh) vk_present_timing_reset();
+    if (!pt.refresh || !vkGetPastPresentationTimingGOOGLE) return;
+    VkPastPresentationTimingGOOGLE past[16];
+    uint32_t n = 16;
+    if (vkGetPastPresentationTimingGOOGLE(g_vk.dev, g_vk.swapchain, &n, past) < 0) return;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!past[i].desiredPresentTime || !past[i].actualPresentTime) continue;
+        if (past[i].presentID <= pt.cooldown_id) continue;  // ignore pre-change / startup frames
+        pt.seen++;
+        if (past[i].actualPresentTime > past[i].desiredPresentTime + pt.refresh / 2) {
+            // Huge spikes (> 4 refreshes, e.g. shader compiles / loads) are not steady-state latency: ignore them.
+            if (past[i].actualPresentTime - past[i].desiredPresentTime <= 4 * pt.refresh) pt.late++;
+        } else {
+            pt.early++;
+            if (past[i].presentMargin < pt.min_margin) pt.min_margin = past[i].presentMargin;
+        }
+    }
+    uint64_t prev = pt.delay;
+    if (pt.seen >= 24 && pt.late >= 3) {  // sustained lateness: add 1 refresh (up to 4) + cooldown in-flight presents
+        if (pt.delay < 4 * pt.refresh) pt.delay += pt.refresh;
+        pt.seen = pt.late = pt.early = 0, pt.min_margin = ~0ull;
+        pt.cooldown_id = pt.id + 12;
+    } else if (pt.seen >= 160) {
+        if (pt.late == 0 && pt.early >= 120 && pt.min_margin != ~0ull &&
+            pt.min_margin > pt.refresh + pt.refresh / 2 && pt.delay > pt.refresh) {
+            pt.delay -= pt.refresh;
+            pt.cooldown_id = pt.id + 12;
+        }
+        pt.seen = pt.late = pt.early = 0, pt.min_margin = ~0ull;
+    }
+    if (pt.delay != prev && pt.logged++ < 40)
+        LOG("[vk] display timing: delay %.1f -> %.1f ms\n", prev / 1e6, pt.delay / 1e6);
+}
+
 // End rendering into the window image and present it. shot_path: also save the window image as PNG.
 void vk_frame_end(const char *shot_path) {
     if (!cur_frame.ok) return;
@@ -1381,6 +1499,20 @@ void vk_frame_end(const char *shot_path) {
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &done_sem[img],
                            .swapchainCount = 1, .pSwapchains = &g_vk.swapchain, .pImageIndices = &img};
 #ifdef __ANDROID__
+    VkPresentTimeGOOGLE ptime;
+    VkPresentTimesInfoGOOGLE ptinfo;
+    if (g_display_timing && frame_is_game) {
+        uint64_t now = plat_now_ns(), g = g_frame_grid_ns;
+        // (only a grid time from the frame cap, and a recent one: menus, loading and other modes go out at once)
+        if (g && g + 200000000ull > now && g < now + 200000000ull) {
+            present_timing_feedback();
+            ptime = (VkPresentTimeGOOGLE){.presentID = ++pt.id, .desiredPresentTime = g + pt.delay};
+            ptinfo = (VkPresentTimesInfoGOOGLE){.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1,
+                                                .pTimes = &ptime};
+            pi.pNext = &ptinfo;
+        }
+    }
+    frame_is_game = false;
     uint64_t trace_start = vk_timing_trace_on() ? SDL_GetTicksNS() : 0;
 #endif
     VkResult r = vkQueuePresentKHR(g_vk.queue, &pi);
@@ -1479,6 +1611,8 @@ static void present_game_half(void) {
 void vk_present_now(NvnTexture *t);
 void backend_present(NvnTexture *t) {
     if (!vk_async_on()) {
+        extern _Atomic uint64_t g_present_grid_ns;
+        g_frame_grid_ns = g_present_grid_ns;
         vk_present_now(t);
         return;
     }
@@ -1704,6 +1838,7 @@ void backend_present(NvnTexture *t) {
         if (win_shot < 0) win_shot = getenv("LARECOMP_WINDOW_SHOT") ? atol(getenv("LARECOMP_WINDOW_SHOT")) : 0;
         bool shot = win_shot && (long)total_frames + 1 == win_shot;
         const char *mshot = shot ? "build/window.png" : menu_shot_path(total_frames + 1);
+        frame_is_game = true;
         vk_frame_end(mshot);
         if (shot && getenv("LARECOMP_EXIT_AFTER_SHOT")) { fflush(stderr); _exit(0); }
     } else {

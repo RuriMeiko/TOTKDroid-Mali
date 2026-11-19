@@ -101,7 +101,11 @@ static void *render_main(void *arg) {
         else {
             vk_tl(r.type == REQ_EXEC ? "render: list start" : r.type == REQ_PRESENT ? "render: present start" : "render: fence", r.id, 0);
             if (r.type == REQ_EXEC) { vk_execute_now(r.a); free(r.p); }  // (r.p: the list copy, vk_async_execute)
-            else if (r.type == REQ_PRESENT) vk_present_now((NvnTexture *)r.p);
+            else if (r.type == REQ_PRESENT) {
+                extern uint64_t g_frame_grid_ns;  // (device.c: VK_GOOGLE_display_timing)
+                g_frame_grid_ns = r.a;
+                vk_present_now((NvnTexture *)r.p);
+            }
             if (r.type != REQ_FENCE) vk_tl(r.type == REQ_EXEC ? "render: list end" : "render: present end", r.id, 0);
             else if (r.type == REQ_FENCE) nvn_sync_set_seq(r.a, renderer_fence_seq());
         }
@@ -290,7 +294,8 @@ void vk_async_execute(uint64_t handle) {
 void vk_async_present(NvnTexture *t) {
     pthread_mutex_lock(&p_lock);
     push_texregs();
-    push(REQ_PRESENT, 0, t);
+    extern _Atomic uint64_t g_present_grid_ns;  // (nvn/objects.c: this present's slot on the frame cap's grid)
+    push(REQ_PRESENT, g_present_grid_ns, t);
     pthread_mutex_unlock(&p_lock);
 }
 

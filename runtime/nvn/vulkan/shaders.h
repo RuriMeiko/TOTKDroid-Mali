@@ -8,6 +8,8 @@ typedef struct { uint32_t set, binding; VkDescriptorType type; } VkBindingInfo;
 
 void vk_shaders_init(void);
 uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t *nwords);  // malloc'd, NULL on error
+uint32_t *vk_glsl_to_spirv_h(const char *src, int stage, const char *name, size_t *nwords, uint64_t *hash_out);
+uint32_t *vk_spirv_cache_load(uint64_t h, size_t *nwords);
 VkShaderModule vk_module(const uint32_t *spv, size_t nwords);
 // Descriptor bindings declared by a SPIR-V module.
 int vk_reflect(const uint32_t *spv, size_t nwords, VkBindingInfo *out, int max);

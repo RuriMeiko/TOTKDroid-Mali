@@ -2140,6 +2140,9 @@ static void bg_wait(void) {
 }
 #endif
 
+// The 40/45 fps cap's grid: when the present going out now is due, and its period (vulkan/device.c shows it then)
+_Atomic uint64_t g_present_grid_ns, g_present_grid_period;
+
 NVN(nvnQueuePresentTexture) {
     NvnWindow *w = HOST(NvnWindow, A(1));
     int i = (int)A(2);
@@ -2153,14 +2156,16 @@ NVN(nvnQueuePresentTexture) {
         extern uint64_t g_present_tid;  // (kernel.c: that thread's blocking SVCs go into LARECOMP_FRAME_TIMELINE)
         if (kt) g_present_tid = kt->id;
     }
+    bool pace_grid_handled = false;
     {   // Frame limiter: a present waits until N vsyncs have gone by since the previous one, as NVN does on the Switch -
         // N is the larger of the window's interval (BOTW asks for 2: its world steps 1/30 s a frame) and the Video
         // tab's cap (Frame rate 30: 2, 60: 1; Auto: 2 for now, TOTK's 1 - its controller picks 1 or 2, rt_fps60).
         // Without it the menus ran at ~200 fps and the world ran fast whenever a frame came in under 33 ms.
         // LARECOMP_PRESENT_WAIT=0: off.
-        static int on = -1;
+        static int on = -1, grid = -1;
         static uint64_t last_vs;
         if (on < 0) on = !getenv("LARECOMP_PRESENT_WAIT") || atoi(getenv("LARECOMP_PRESENT_WAIT"));
+        if (grid < 0) grid = !getenv("LARECOMP_PACE_GRID") || atoi(getenv("LARECOMP_PACE_GRID"));
         extern volatile uint64_t g_vsync_count;
         extern __thread uint64_t g_blocked_ns;  // (kernel.c: the pacer counts this as idle, not frame work)
         int cap = g_settings.fps_mode == 2 || (!g_settings.fps_mode && rt_fps60()) ? 1 : 2;
@@ -2178,7 +2183,14 @@ NVN(nvnQueuePresentTexture) {
         {   extern int g_present_vsyncs;  // (output_scale.c: dynamic resolution's frame time target)
             g_present_vsyncs = n;
         }
-        if (on && framepace_on()) {
+        // TOTK 1.4.3 at 30 fps (mode 1) or 40/45 fps (mode 4): use one display-locked steady grid directly instead of
+        // fighting vi.c's emulated 60 Hz (16.667 ms) vsync timer. On panels whose true refresh is e.g. 8.22 ms
+        // (~121.65 Hz), locking to an integer multiple of refresh (3x = 24.66 ms for 40, 4x = 32.88 ms for 30)
+        // eliminates periodic vsync boundary drift and pairs cleanly with VK_GOOGLE_display_timing.
+        if (on && grid && g_game_version == GAME_V_143 && (g_settings.fps_mode == 1 || g_settings.fps_mode == 4)) {
+            pace_grid_handled = true;
+            last_vs = __atomic_load_n(&g_vsync_count, __ATOMIC_RELAXED);
+        } else if (on && framepace_on()) {
             // BOTW 1.8.2 (runtime/hle/framepace.c): a steady grid at the chosen frame rate, whatever the interval;
             // after a long frame the grid starts again. framepace.c sets the game's clock from when it went out.
             static uint64_t last;
@@ -2204,19 +2216,52 @@ NVN(nvnQueuePresentTexture) {
         }
     }
     if (g_game_version == GAME_V_143) {
-        // Intermediate cap keeps the game's 60-fps path, paced at 40/45 (or 30 on a 60-Hz display).
-        static uint64_t previous;
+        // Intermediate cap (mode 4: 40/45 fps) and display-locked 30 fps (mode 1) share one steady grid.
+        static uint64_t previous, last_period;
         static int mode = -1;
-        if (mode != g_settings.fps_mode) previous = 0, mode = g_settings.fps_mode;
-        if (mode == 4) {
+        if (mode != g_settings.fps_mode) previous = 0, last_period = 0, mode = g_settings.fps_mode;
+        if (pace_grid_handled || mode == 4) {
             extern int vk_between_fps(void);
             extern __thread uint64_t g_blocked_ns;
-            uint64_t now = plat_now_ns(), period = 1000000000ull / (rt_cutscene() ? 30 : vk_between_fps());
+            static int grid = -1;
+            if (grid < 0) grid = !getenv("LARECOMP_PACE_GRID") || atoi(getenv("LARECOMP_PACE_GRID"));
+            int want_fps = (mode == 1 || rt_cutscene()) ? 30 : vk_between_fps();
+            if (want_fps < 15) want_fps = 30;
+            uint64_t period = 1000000000ull / (uint64_t)want_fps;
+#ifdef __ANDROID__
+            if (grid) {
+                extern uint64_t vk_display_refresh_ns(void);
+                uint64_t refr = vk_display_refresh_ns();
+                if (refr >= 4000000ull && refr <= 25000000ull) {
+                    uint64_t denom = (uint64_t)want_fps * refr;
+                    uint64_t mult = (1000000000ull + denom / 2) / denom;
+                    if (mult < 1) mult = 1;
+                    period = mult * refr;
+                }
+            }
+#endif
+            if (period != last_period) {
+                previous = 0;
+                last_period = period;
+                static int nlog;
+                if (nlog++ < 12)
+                    LOG("[pace] grid: mode %d target %d fps -> period %.2f ms (%.2f fps)\n",
+                        mode, want_fps, period / 1e6, 1e9 / (double)period);
+            }
+            uint64_t now = plat_now_ns(), slept = 0;
             if (previous && now < previous + period) {
                 plat_sleep_until_ns(previous + period);
-                g_blocked_ns += plat_now_ns() - now;
+                slept = plat_now_ns() - now;
+                g_blocked_ns += slept;
             }
-            previous = plat_now_ns();
+            if (pace_grid_handled) g_present_vsync_wait_ns = slept;
+            uint64_t t1 = plat_now_ns();
+            previous = grid && previous && t1 < previous + 2 * period ? previous + period : t1;
+            g_present_grid_ns = previous;  // (vulkan/device.c: the time this frame is shown, VK_GOOGLE_display_timing)
+            g_present_grid_period = period;
+        } else {
+            g_present_grid_ns = 0;
+            g_present_grid_period = 0;
         }
     }
     frame_step_update(plat_now_ns());  // (TOTK 1.4.3's world step: the time between presents)

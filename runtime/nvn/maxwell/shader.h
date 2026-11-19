@@ -137,6 +137,9 @@ extern bool maxwell_no_local_struct;
 // (GLSL) fragment and compute shaders convert halves with unpackHalf2x16 instead of the bitwise h2f (vertex shaders
 // keep it: NVIDIA ran math after unpacked halves in fp16, and depth passes disagreed). Set by the Android backend.
 extern bool maxwell_native_half;
+// (GLSL, fragment only) execute SM53 half-precision vector ops (HADD2/HMUL2/HFMA2) natively in f16vec2 using
+// GL_EXT_shader_explicit_arithmetic_types_float16 (2x ALU throughput and half register pressure on Mali-G925).
+extern bool maxwell_fp16_alu;
 // (GLSL vertex / fragment) the game cbufs indexed with a register (3..16) read up to 64 of their 16-byte rows from a
 // patch buffer when the draw says so - `uniform CBP { uvec4 cbp_m; uvec4 cbp[64]; };` at CBPATCH_BUFFER_INDEX: cbp_m.x
 // the cbuf (index + 1, 0: none), .y its first row there, .z how many. The runtime binds such a buffer in place and

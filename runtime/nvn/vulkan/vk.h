@@ -33,6 +33,9 @@ bool vk_vamm_buffer(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *o
 void vk_vamm_reset(void);
 bool vk_mali_bda_heap_wanted(void);
 bool vk_prealloc_mali_heap(uint64_t *base_out, uint64_t *size_out);
+uint64_t vk_display_refresh_ns(void);
+void vk_aot_start(void);
+void vk_aot_save(void);
 #endif
 const char *vk_fatal_hint(VkResult r);  // exec.c: what to change, after an out-of-memory error ("" none)
 #define VK_CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { if (r_ == VK_ERROR_DEVICE_LOST) vk_device_fault_report(); \
@@ -59,6 +62,9 @@ typedef struct {
     bool roaa_color, roaa_depth, roaa_stencil;  // VK_EXT_rasterization_order_attachment_access supported & enabled
     bool dyn_render_local_read;   // VK_KHR_dynamic_rendering_local_read supported & enabled
     bool img_comp_ctrl;           // VK_EXT_image_compression_control supported & enabled
+    bool astc_decode_mode;        // VK_EXT_astc_decode_mode (LDR ASTC decoded as UNORM8 instead of FP16)
+    bool store_op_none;           // VK_KHR_load_store_op_none / VK_EXT_load_store_op_none (skip read-only tile stores)
+    bool fsr_pipe;                // VK_KHR_fragment_shading_rate (pipelineFragmentShadingRate dynamic VRS)
     bool sync2;                   // synchronization2 in use; without it, Vulkan 1.0 barriers (device.c sync1_*)
     bool eds;                     // extended dynamic state in use; without it, those states (and extended dynamic state
                                   // 2's) baked into pipelines (exec.c PipeKey.fx)
