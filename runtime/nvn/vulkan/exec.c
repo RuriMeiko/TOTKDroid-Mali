@@ -3392,6 +3392,9 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
 
 // ================================================================== programs
 #define MAX_BIND 96
+static inline bool is_ubo(VkDescriptorType t) {
+    return t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+}
 #ifdef __ANDROID__
 // Reflection is immutable once a program is published. Partition its bindings once, rather than scanning both
 // stages twice per draw. Only metadata is reused: live buffers, texture views and UBO contents are still resolved.
@@ -3402,9 +3405,9 @@ static void descriptor_plan(const VkBindingInfo *binds, int count, uint32_t set,
         const VkBindingInfo *b = &binds[i];
         if (b->set != set) continue;
         if ((b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && b->binding >= 32) ||
-            (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && b->binding < 17) || b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+            (is_ubo(b->type) && b->binding < 17) || b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
             plan->regular[plan->nregular++] = (uint8_t)i;
-        else if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+        else if (is_ubo(b->type) &&
                  (b->binding == 18 || b->binding == 19 || b->binding == GMAP_BUFFER_INDEX || b->binding == CBPATCH_BUFFER_INDEX))
             plan->deferred[plan->ndeferred++] = (uint8_t)i;
     }
@@ -8826,7 +8829,16 @@ void vc_flush(void) {
             cp[nc++] = (VkBufferCopy){o, o - e->lo, VC_PAGE};
         }
         if (nc && !cb) cb = vk_upload_cmd();
+#ifdef __ANDROID__
+        // Under sync_lag=1, the game CPU can begin Frame N+1 and overwrite dynamic vertex/index pages in HEAP_BASE
+        // (such as dialogue/mission text quads) while Frame N's GPU copy from gmem_buf is still queued. Snapshot
+        // dirty heap pages on the CPU into vk_transient instead (zero overhead on static world buffers where nc == 0).
+        static int vc_synclag_snap = -1;
+        if (vc_synclag_snap < 0) vc_synclag_snap = env_flag("LARECOMP_VC_SYNCLAG_SNAP", true);
+        if (nc && gmem_buf && e->lo >= VC_HEAP_OFF && !(vc_synclag_snap && synclag_vamm_copy_on())) {
+#else
         if (nc && gmem_buf && e->lo >= VC_HEAP_OFF) {  // (heap entries only: logical rel -> heap buffer offset)
+#endif
 #ifdef __ANDROID__
             static int flush_coal = -1;
             if (flush_coal < 0) {
@@ -9076,7 +9088,7 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
 // viewport decision), or NULL.
 static float g_mirror_w;  // mirror mode's composite: its render target width (rscale[65].x; 0 otherwise)
 
-static bool is_ubo(VkDescriptorType t) { return t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; }
+// is_ubo() defined above descriptor_plan()
 
 // dyn / ndyn: the set's dynamic uniform buffer offsets, in binding order (its bindings of that type: compile_program)
 static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t set, int stage, ShaderInfo *si, const float *rscale_row0,
@@ -9094,10 +9106,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
     int sg = stage == 1 ? 1 : 0;
 #ifdef __ANDROID__
     static int planned = -1;
-    if (planned < 0) {
-        const char *e = getenv("LARECOMP_VK_DESCRIPTOR_PLAN");
-        planned = e && atoi(e) != 0;  // experimental: keep the measured stable path as the default
-    }
+    if (planned < 0) planned = env_flag("LARECOMP_VK_DESCRIPTOR_PLAN", true);
     const DescriptorPlan *plan = &p->descriptor_plans[set];
 #endif
 #ifdef __ANDROID__
@@ -10272,7 +10281,8 @@ static void draw_(CmdRec *r, bool indexed) {
         gwin_prepare((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u));
 #endif
     uint32_t dyn[64], ndv = 0, ndf = 0;  // (the sets' dynamic uniform buffer offsets: vertex, then fragment)
-    memset(cbw_patch, 0, sizeof cbw_patch);  // (cbwin_bind fills them while the sets are written)
+    if (cbw_patch[0].m[0]) memset(&cbw_patch[0], 0, sizeof cbw_patch[0]);
+    if (cbw_patch[1].m[0]) memset(&cbw_patch[1], 0, sizeof cbw_patch[1]);
     VkDescriptorSet vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, NULL, 0, 0, 0, NULL, dyn, &ndv);
     PROF_ADD(prof_sets);
     VkDescriptorImageInfo fii[64];
@@ -10301,7 +10311,8 @@ static void draw_(CmdRec *r, bool indexed) {
             up_fix.sx = (float)gb->width / (float)gt->width, up_fix.sy = (float)gb->height / (float)gt->height;
             up_fix.tw = gt->width, up_fix.th = gt->height, up_fix.aw = gb->width, up_fix.ah = gb->height;
             ndv = 0;  // (the vertex set again, with its constants patched)
-            memset(cbw_patch, 0, sizeof cbw_patch);
+            if (cbw_patch[0].m[0]) memset(&cbw_patch[0], 0, sizeof cbw_patch[0]);
+            if (cbw_patch[1].m[0]) memset(&cbw_patch[1], 0, sizeof cbw_patch[1]);
             vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, NULL, 0, 0, 0, NULL, dyn, &ndv);
         }
     }
@@ -10382,6 +10393,9 @@ static void draw_(CmdRec *r, bool indexed) {
     VkIndexType itype_vk = VK_INDEX_TYPE_UINT32;
     uint32_t icount = 0;
     bool use_index = indexed || !native;
+    static int ui_vtx_snap = -1;
+    if (ui_vtx_snap < 0) ui_vtx_snap = env_flag("LARECOMP_UI_VTX_SNAP", true);
+    bool snap_ui = ui_vtx_snap && pass_is_out;  // snapshot UI/dialogue/mission vertices & indices at draw() time
     const void *scan_src = NULL;  // deferred index scan (direct index buffer)
     uint32_t scan_isz = 0, scan_restart = 0;
     if (!indexed) {
@@ -10417,7 +10431,7 @@ static void draw_(CmdRec *r, bool indexed) {
             uint32_t isz = itype == 1 ? 2 : 4;
             itype_vk = itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
             icount = count;
-            if (iaddr % isz == 0 && guest_direct(iaddr, (uint64_t)count * isz, &ib.buf, &ib.off)) {
+            if (!snap_ui && iaddr % isz == 0 && guest_direct(iaddr, (uint64_t)count * isz, &ib.buf, &ib.off)) {
                 scan_src = src; scan_isz = isz; scan_restart = restart;  // max_index only if a stream gets copied
             } else {
                 ib = vk_transient_copy(src, (uint64_t)count * isz + 4, 4);
@@ -10506,7 +10520,7 @@ static void draw_(CmdRec *r, bool indexed) {
                     }
                 }
             }
-            if (v.addr && v.size && guest_direct(v.addr, v.size, &dbuf, &doff)) {
+            if (!snap_ui && v.addr && v.size && guest_direct(v.addr, v.size, &dbuf, &doff)) {
                 if (ss_on && (ss.vb_known >> s & 1) && ss.vb[s] == dbuf && ss.vo[s] == doff) continue;
                 ss.vb[s] = dbuf; ss.vo[s] = doff; ss.vb_known |= 1u << s;
                 rpCmdBindVertexBuffers(cb, (uint32_t)s, 1, &dbuf, &doff);
@@ -10536,9 +10550,9 @@ static void draw_(CmdRec *r, bool indexed) {
                     copy_vtx = getenv("LARECOMP_VK_COPY_VERTICES") != NULL;
                 }
                 uint64_t rneed = need ? need : 16;
-                if (!synclag_vamm_copy_on() && vk_vamm_buffer(v.addr, rneed, &dbuf, &doff))
+                if (!snap_ui && !synclag_vamm_copy_on() && vk_vamm_buffer(v.addr, rneed, &dbuf, &doff))
                     sp = (VkSpan){dbuf, doff, NULL};
-                else if (vc_large && !copy_vtx && !(bcopy_npend && bcopy_pending(v.addr, v.addr + rneed)) &&
+                else if (!snap_ui && vc_large && !copy_vtx && !(bcopy_npend && bcopy_pending(v.addr, v.addr + rneed)) &&
                          vcache_lookup(v.addr, rneed, &dbuf, &doff))
                     sp = (VkSpan){dbuf, doff, NULL};
                 else
