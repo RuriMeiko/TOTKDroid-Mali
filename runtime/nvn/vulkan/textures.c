@@ -2303,14 +2303,15 @@ static VkSampler make_sampler(const NvnSamplerDesc *d, bool compare) {
     if (si.maxLod < si.minLod) si.maxLod = si.minLod;
     si.mipLodBias = d->lod_bias;
     float aniso = d->max_aniso;
-    {   // Lift anisotropic filtering floor on mipmapped linear samplers on Mali-G925 for sharper distant terrain/roads.
+    {   // Only boost anisotropic filtering on samplers where the game already enabled anisotropy (d->max_aniso > 1):
+        // forcing anisotropy onto non-anisotropic mipmapped LUTs / sky domes causes concentric seam rings in the sky!
         static float min_aniso = -1.0f;
         if (min_aniso < 0.0f) {
             const char *e = getenv("LARECOMP_MIN_ANISO");
             bool mali_g925 = g_vk.props.vendorID == 0x13B5 && strstr(g_vk.props.deviceName, "G925") != NULL;
             min_aniso = e ? (float)atof(e) : (mali_g925 ? 8.0f : 0.0f);
         }
-        if (min_aniso > aniso && mf >= 3 && !d->compare_mode) aniso = min_aniso;
+        if (d->max_aniso > 1.0f && min_aniso > aniso && mf >= 3 && !d->compare_mode) aniso = min_aniso;
     }
     if (aniso > 1 && g_vk.props.limits.maxSamplerAnisotropy >= 2.0f) {
         si.anisotropyEnable = VK_TRUE;

@@ -1634,9 +1634,11 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
     if (s_split < 0) s_split = getenv("LARECOMP_ADPF_SPLIT") != NULL;
 
     // Target duration adjustment: default 0% margin on heterogeneous SoCs (20% elsewhere); LARECOMP_ADPF_MARGIN=n,
-    // LARECOMP_ADPF_TARGET_US=n. Clamped to actual g_settings.fps_mode (25 ms for 40 fps, 33.3 ms for 30 fps).
-    // LARECOMP_ADPF_THERMAL=2 (default): progressive headroom & battery-temp floor for non-AC protection
-    // (25 ms -> 27.5 ms @ hr>=0.34/bat>=36.2C -> 30 ms @ hr>=0.45/bat>=37.5C -> 33.3 ms @ hr>=0.58/bat>=38.3C/tl>=2).
+    // LARECOMP_ADPF_TARGET_US=n. Clamped to actual g_settings.fps_mode (22.5 ms for 40 fps so Dimensity 9400 keeps
+    // clocks inside the 24.64 ms 121.7Hz/3 grid, 33.3 ms for 30 fps).
+    // LARECOMP_ADPF_THERMAL=2 (default): aligned with framepace.c real thermal thresholds — do NOT inflate ADPF
+    // target_ns to 27.5/30/33.3 ms at normal cool play (thermal status 0, bat 36-40C, headroom 0.34-0.58), which
+    // previously downclocked Dimensity 9400 into 36/33/30 fps plateaus while the SoC was completely cool.
     static int target_override_us = -1, margin_pct = -1, max_extra = -1, split_extra = -1, adpf_therm = -1;
     static int batt_warm_dc = -1, batt_hot_dc = -1, batt_crit_dc = -1;
     if (target_override_us < 0) {
@@ -1655,9 +1657,9 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         const char *bw = getenv("LARECOMP_ADPF_BATT_WARM_DC");
         const char *bh = getenv("LARECOMP_ADPF_BATT_HOT_DC");
         const char *bc = getenv("LARECOMP_ADPF_BATT_CRIT_DC");
-        batt_warm_dc = bw && *bw ? atoi(bw) : 362;
-        batt_hot_dc  = bh && *bh ? atoi(bh) : 375;
-        batt_crit_dc = bc && *bc ? atoi(bc) : 383;
+        batt_warm_dc = bw && *bw ? atoi(bw) : 415;
+        batt_hot_dc  = bh && *bh ? atoi(bh) : 430;
+        batt_crit_dc = bc && *bc ? atoi(bc) : 445;
     }
     if (!target_override_us) {
         int fm = __atomic_load_n(&g_settings.fps_mode, __ATOMIC_RELAXED);
@@ -1667,7 +1669,8 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         else if (fm == 3) mode_ns = 50000000ull;
         else if (fm == 4) {
             int bfps = vk_between_fps();
-            mode_ns = 1000000000ull / (uint64_t)(bfps > 0 ? bfps : 40);
+            if (bfps >= 40) mode_ns = 22500000ull;  // ~9% headroom inside 24.64 ms (121.74 Hz / 3)
+            else mode_ns = 1000000000ull / (uint64_t)(bfps > 0 ? bfps : 30);
         }
         if (target_ns < mode_ns) target_ns = mode_ns;
     }
@@ -1677,15 +1680,15 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         int tl = framepace_thermal_level();
         int hm = adpf_therm >= 2 ? atomic_load_explicit(&g_headroom_milli, memory_order_relaxed) : 0;
         int bt = adpf_therm >= 2 ? read_batt_deci_c() : 0;
-        if (tl >= 2 || (adpf_therm >= 2 && (hm >= 580 || (bt > 0 && bt >= batt_crit_dc)))) {
+        if (tl >= 2 || (adpf_therm >= 2 && (hm >= 900 || (bt > 0 && bt >= batt_crit_dc)))) {
             eff_margin = 0;
             if (target_ns < 33333333ull) target_ns = 33333333ull;
-        } else if (adpf_therm >= 2 && (hm >= 450 || (bt > 0 && bt >= batt_hot_dc))) {
+        } else if (adpf_therm >= 2 && (hm >= 850 || (bt > 0 && bt >= batt_hot_dc))) {
             eff_margin = 0;
-            if (target_ns < 30000000ull) target_ns = 30000000ull;
-        } else if (tl == 1 || (adpf_therm >= 2 && (hm >= 340 || (bt > 0 && bt >= batt_warm_dc)))) {
+            if (target_ns < 28500000ull) target_ns = 28500000ull;
+        } else if (tl == 1 || (adpf_therm >= 2 && (hm >= 750 || (bt > 0 && bt >= batt_warm_dc)))) {
             eff_margin = 0;
-            uint64_t warm_ns = adpf_therm >= 2 ? 27500000ull : 20000000ull;
+            uint64_t warm_ns = adpf_therm >= 2 ? 25000000ull : 20000000ull;
             if (target_ns < warm_ns) target_ns = warm_ns;
         }
     }

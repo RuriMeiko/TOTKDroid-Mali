@@ -278,6 +278,7 @@ NVN(nvnSyncInitialize) { SET_HOST(A(0), calloc(1, sizeof(NvnSync))); RET(1); }
 NVN(nvnSyncFinalize) { free(HOST(NvnSync, A(0))); SET_HOST(A(0), 0); }
 NVN(nvnSyncSetDebugLabel) { (void)c; }
 void renderer_flush(void);
+static bool rt_cutscene(void);
 NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     static int flush = -1;
     static uint64_t n;
@@ -381,6 +382,15 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
         if (!world_since || !world || (!settled_once && now - world_since < BOOT_SETTLE) ||
             (menu_resumed_at && now - menu_resumed_at < (uint64_t)resume_need))
             lag = 0;
+        // Disable sync_lag during NPC dialogue, cutscenes, quests/mission screens, and menus where minimap is hidden:
+        // nn::font reads per-glyph data from live HEAP_BASE via BDA LDG, so returning 1 frame early lets Frame N+1
+        // overwrite Frame N's dialogue/mission text ring buffer mid-draw (and dialogue is already held at 30 fps).
+        static int ui_safe = -1;
+        if (ui_safe < 0) ui_safe = env_flag("LARECOMP_SYNCLAG_UI_SAFE", true);
+        if (lag > 0 && ui_safe) {
+            extern bool widescreen_world_play(void);
+            if (!widescreen_world_play() || rt_cutscene()) lag = 0;
+        }
     }
     extern int vk_ab(const char *what);
     int ab = vk_ab("synclag");

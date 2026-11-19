@@ -1399,7 +1399,7 @@ bool vk_low_ram(void) {
 }
 #define CHUNK_SIZE (vk_low_ram() ? 16ull << 20 : 64ull << 20)
 #define RING_KEEP (vk_low_ram() ? 2 : 4)
-typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, used, seq, frame; } Chunk;  // frame: last picked
+typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, used, seq, frame, bda; } Chunk;  // frame: last picked
 static Chunk *chunks;
 static int nchunks, active = -1;
 
@@ -1410,7 +1410,8 @@ static int new_chunk(uint64_t size) {
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
                              .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                                       VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                      (g_vk.bda ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0)};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO,
                                   .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
     if (getenv("LARECOMP_VK_RING_SYSMEM")) ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;  // (test: a GPU without resizable BAR)
@@ -1418,6 +1419,10 @@ static int new_chunk(uint64_t size) {
     VK_CHECK(vmaCreateBuffer(g_vk.vma, &bi, &ai, &c->buf, &c->mem, &info));
     c->ptr = info.pMappedData;
     c->size = size;
+    if (g_vk.bda) {
+        VkBufferDeviceAddressInfo di = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = c->buf};
+        c->bda = vkGetBufferDeviceAddress(g_vk.dev, &di);
+    }
     if (!nchunks) {  // where the ring lives: device-local (resizable BAR) or system memory read across PCIe
         VkMemoryPropertyFlags f;
         vmaGetMemoryTypeProperties(g_vk.vma, info.memoryType, &f);
@@ -6570,6 +6575,70 @@ static bool gaddr_write(uint64_t a, uint64_t base, uint64_t size) {
 }
 
 static VkDescriptorBufferInfo gaddr_info(void) { return (VkDescriptorBufferInfo){gaddr_buf, 0, 32}; }
+static VkDescriptorBufferInfo ui_gaddr[2];  // per-draw immutable BDA snapshot for pass_is_out read-only LDG draws
+
+static uint64_t vk_transient_bda(VkSpan sp) {
+    if (!sp.buf || !g_vk.bda) return 0;
+    if (active >= 0 && chunks[active].buf == sp.buf) return chunks[active].bda ? chunks[active].bda + sp.off : 0;
+    for (int i = 0; i < nchunks; i++)
+        if (chunks[i].buf == sp.buf) return chunks[i].bda ? chunks[i].bda + sp.off : 0;
+    return 0;
+}
+
+// For UI/HUD/dialogue/mission draws in pass_is_out that read HEAP_BASE via BDA LDG (read-only), snapshot their
+// bound sbuf span into vk_transient + redirect GHeapAddr so Frame N+1 CPU writes under sync_lag=1 cannot corrupt
+// Frame N's text. If any UBO holds a HEAP_BASE pointer outside the sbuf span, flush its cache lines safely instead.
+static void ui_gmem_prepare(int stage, const ShaderInfo *si) {
+    int sg = stage == 1 ? 1 : 0;
+    ui_gaddr[sg] = (VkDescriptorBufferInfo){0};
+    if (!gmem_mali_bda || !pass_is_out || !si || !si->uses_gmem || si->uses_gmem_store || !si->gmem_bda) return;
+    static int on = -1;
+    if (on < 0) on = env_flag("LARECOMP_UI_GMEM_SNAP", true);
+    if (!on) return;
+    uint64_t lo = ~0ull, hi = 0;
+    for (int i = 0; i < 16; i++) {
+        uint64_t a = st.sbuf[stage][i].addr, sz = st.sbuf[stage][i].size;
+        if (!a || !sz || a < HEAP_BASE || a - HEAP_BASE >= gmem_size) continue;
+        if (sz > gmem_size - (a - HEAP_BASE)) sz = gmem_size - (a - HEAP_BASE);
+        if (a < lo) lo = a;
+        if (a + sz > hi) hi = a + sz;
+    }
+    // Check bound UBOs inside HEAP_BASE (first 256 B) for any embedded 64-bit HEAP_BASE pointers outside [lo, hi).
+    bool outside_ptr = false;
+    for (int i = 0; i < 18; i++) {
+        uint64_t ua = st.ubuf[stage][i].addr, usz = st.ubuf[stage][i].size;
+        if (!ua || usz < 8 || ua < HEAP_BASE || ua - HEAP_BASE >= gmem_size) continue;
+        uint64_t lim = usz > 256 ? 256 : usz;
+        if (lim > gmem_size - (ua - HEAP_BASE)) lim = gmem_size - (ua - HEAP_BASE);
+        const uint8_t *q = (const uint8_t *)(uintptr_t)ua;
+        for (uint64_t off_b = 0; off_b + 8 <= lim; off_b += 8) {
+            uint64_t v = 0;
+            memcpy(&v, q + off_b, 8);
+            if (v >= HEAP_BASE && v < HEAP_BASE + gmem_size) {
+                if (lo == ~0ull || v < lo || v >= hi) {
+                    outside_ptr = true;
+                    if (mali_heap_noncoherent && mali_bda_bound_flush) {
+                        uint64_t off = v - HEAP_BASE;
+                        uint64_t fsz = 16384;
+                        if (fsz > gmem_size - off) fsz = gmem_size - off;
+                        mali_gpu_read_note(off, fsz);
+                    }
+                }
+            }
+        }
+    }
+    if (!outside_ptr && lo < hi && hi - lo <= 262144) {
+        uint64_t sz = hi - lo;
+        VkSpan data = vk_transient_copy((const void *)(uintptr_t)lo, sz, 256);
+        uint64_t bda = vk_transient_bda(data);
+        if (bda) {
+            uint32_t hdr[8] = {(uint32_t)bda, (uint32_t)(bda >> 32), (uint32_t)lo, (uint32_t)(lo >> 32),
+                               (uint32_t)sz,  (uint32_t)(sz >> 32),  0,            0};
+            VkSpan hs = vk_transient_copy(hdr, 32, 256);
+            ui_gaddr[sg] = (VkDescriptorBufferInfo){hs.buf, hs.off, 32};
+        }
+    }
+}
 
 bool vk_mali_bda_heap_wanted(void) {
     const char *e = getenv("LARECOMP_MALI_BDA_HEAP");
@@ -9146,7 +9215,8 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         } else if (b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
 #ifdef __ANDROID__
             if (b->binding == GMISS_BUFFER_INDEX) bi[n] = gmiss_info();
-            else if (b->binding == GMEM_BUFFER_INDEX && si->gmem_bda) bi[n] = gaddr_info();  // (the heap's address)
+            else if (b->binding == GMEM_BUFFER_INDEX && si->gmem_bda)
+                bi[n] = (stage <= 1 && ui_gaddr[sg].buffer) ? ui_gaddr[sg] : gaddr_info();  // (the heap's address or UI snapshot)
             else
 #endif
             bi[n] = b->binding == GFAST_BUFFER_INDEX ? gfast_info() : gmem_info();
@@ -9962,8 +10032,10 @@ static void draw_(CmdRec *r, bool indexed) {
     }
 #ifdef __ANDROID__
     if (gmem_mali_bda) {
-        if (pr->vi->uses_gmem) mali_note_sbufs(0);
-        if (pr->fi->uses_gmem) mali_note_sbufs(1);
+        ui_gaddr[0] = (VkDescriptorBufferInfo){0};
+        ui_gaddr[1] = (VkDescriptorBufferInfo){0};
+        if (pr->vi->uses_gmem) mali_note_sbufs(0), ui_gmem_prepare(0, pr->vi);
+        if (pr->fi->uses_gmem) mali_note_sbufs(1), ui_gmem_prepare(1, pr->fi);
     }
     if (gcopy_mode && (pr->vi->uses_gmem_store || pr->fi->uses_gmem_store) && (pr->vi->uses_gmem_map || pr->fi->uses_gmem_map))
         gres_premerge((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u));  // (before the pass opens)
