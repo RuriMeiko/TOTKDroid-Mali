@@ -1831,6 +1831,31 @@ static void wait_built(_Atomic int *state) {
     while (!atomic_load(state)) usleep(200);
     stat_build_wait_ns += plat_now_ns() - t0;
 }
+// A draw whose shader or pipeline is still building, in a target that doesn't wait for it (keep, above): wait up to
+// what's left of this frame's budget, then skip. Skipped, an object drawn with a new pipeline vanished for a frame or
+// more (items, props flickering while new ones built - ~10-400 draws a 2 s window in the world); most pipelines are
+// done in 1-2 ms on the Find X8, so a few ms a frame save most of them and still cap the hitch.
+// LARECOMP_PIPE_WAIT_MS=<ms a frame> (default 4; 0: skip at once, as before).
+static bool wait_built_budget(_Atomic int *state) {
+    if (atomic_load(state)) return atomic_load(state) == 1;
+    static int64_t budget_ns = -1;
+    if (budget_ns < 0) {
+        const char *e = getenv("LARECOMP_PIPE_WAIT_MS");
+        budget_ns = (int64_t)((e ? atof(e) : 4.0) * 1e6);
+        if (budget_ns < 0) budget_ns = 0;
+    }
+    static uint64_t frame = ~0ull;
+    static int64_t left;
+    uint64_t f = renderer_present_count();
+    if (f != frame) frame = f, left = budget_ns;
+    if (left <= 0) return false;
+    uint64_t t0 = plat_now_ns(), until = t0 + (uint64_t)left;
+    while (!atomic_load(state) && plat_now_ns() < until) usleep(100);
+    uint64_t spent = plat_now_ns() - t0;
+    left -= (int64_t)spent;
+    stat_build_wait_ns += spent;
+    return atomic_load(state) == 1;
+}
 static bool rt_is_persistent(NvnTexture *t) {
     static int on = -1;
     if (on < 0) on = !getenv("LARECOMP_WAIT_PERSISTENT") || atoi(getenv("LARECOMP_WAIT_PERSISTENT"));
@@ -9293,6 +9318,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     }
     CsProg *cp = compute_program(st.program);
     if (cp && menu_close_wait_active()) wait_built(&cp->p.state);
+    if (cp) wait_built_budget(&cp->p.state);  // (a skipped dispatch: lighting / particles missing that frame)
     if (!cp || atomic_load(&cp->p.state) != 1) { stat_skipped++; return; }
     {   extern uint64_t nvn_watch_texaddr(void);  // (and the images it stores to)
         uint64_t wa = nvn_watch_texaddr();
@@ -9634,6 +9660,7 @@ static void draw_(CmdRec *r, bool indexed) {
     }
     keep |= menu_close_wait_active();
     if (pr && keep) wait_built(&pr->state);
+    else if (pr) wait_built_budget(&pr->state);
     if (!pr || atomic_load(&pr->state) != 1) { stat_skipped++; skip_note("shader"); return; }
     {   // fragment-shader hash: interior backdrop detection (widescreen), skip lists, item twinkle (renderer.m)
         static uint64_t last_fs, last_hash;
@@ -10084,6 +10111,7 @@ static void draw_(CmdRec *r, bool indexed) {
         pipeline_dirty = false;
     }
     if (keep) wait_built(&pp->state);
+    else wait_built_budget(&pp->state);
     if (atomic_load(&pp->state) != 1) {
         if (g_debug_frame) LOG("[draw]   skipped: pipeline %s\n", atomic_load(&pp->state) ? "failed" : "still building");
         stat_skipped++;
