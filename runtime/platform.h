@@ -35,6 +35,7 @@ int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, u
 // No-ops elsewhere (Windows tracks writes itself).
 void plat_write_tracking_enable(uint64_t lo, uint64_t hi);
 void plat_write_prepare(uint64_t addr, uint64_t size);
+int plat_tex_wp_check(int *slot, uint64_t addr, uint64_t size, uint64_t frame);  // (Android: android.c; else -1)
 enum { PLAT_PROT_NONE = 0, PLAT_PROT_READ = 1, PLAT_PROT_RW = 3 };
 int plat_protect(uint64_t addr, uint64_t size, int prot);  // 0 on success
 #define PLAT_PAGE 0x4000ull  // largest page size we deal with (macOS 16K; multiple of Windows' 4K)

@@ -1216,6 +1216,16 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
         extern int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
         uint32_t now = 0;
         int ch = vk_pages_changed(t->addr, total, b->wgen, &now);
+#ifdef __ANDROID__
+        // (no page tracking over this memory - the Mali BDA heap: the texture's own pages write-protected instead, for
+        // the dynamic ones big enough that sampling them was the alternative; platform/android.c plat_tex_wp_check)
+        extern int plat_tex_wp_check(int *slot, uint64_t addr, uint64_t size, uint64_t frame);
+        bool wp = false;
+        if (ch < 0 && b->dynamic && total >= (64u << 10)) {
+            ch = plat_tex_wp_check(&b->wp_slot, t->addr, total, frame);
+            wp = ch >= 0;
+        }
+#endif
         if (ch > 0 && watch_full) written = full = true;
         {   static int lw = -2, lh, n;  // LARECOMP_LOG_TEXWATCH=<w>x<h> (diagnosis): that texture's page checks
             static uint64_t wa0, wa1;  // (and those of every other texture over its memory)
@@ -1251,6 +1261,9 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
         }
         if (ch >= 0) {
             tracked = true;
+#ifdef __ANDROID__
+            if (!wp)
+#endif
             b->wgen = now;
             if (ch && b->discarded) {  // (written after its bytes were given back: the rest of it reads zeros now)
                 static int n;

@@ -127,6 +127,7 @@ typedef struct TexBackend {
     uint64_t data_hash, sample_hash, checked_frame, full_frame;
     uint8_t skip;                 // first guest mip retained on low-RAM devices
     uint32_t wgen;  // page write tracking generation at the last upload check (textures.c)
+    int wp_slot;    // texture write protection slot + 1 (platform/android.c plat_tex_wp_check; 0: none)
     uint16_t same_run;    // (a large dynamic texture: full hashes in a row that found it unchanged - textures.c)
     uint8_t check_suspect;  // (textures.c tex_check thread: its sample differed - checked on the render thread at the next
                             // use; __atomic builtins)

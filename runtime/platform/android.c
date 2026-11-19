@@ -208,6 +208,8 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
     return true;
 }
 
+static void twp_touch(uint64_t lo, uint64_t hi);  // (texture write protection, below)
+
 typedef struct {
     uint64_t lo, hi;
     uint8_t *state;  // per block (1 << shift bytes): 0 not tracked (dirty), 1 read-only since asked, 2 written since
@@ -227,6 +229,7 @@ static uint64_t wt_nblks(const WtRegion *r) {
 
 // Fresh zero pages over the static guest window (the old ones are released at once).
 bool plat_reset_guest(uint64_t lo, uint64_t hi) {
+    twp_touch(lo, hi);
     int nr = atomic_load_explicit(&wt_nregs, memory_order_acquire);
     if (nr > 0) {  // (fresh pages are writable: nothing tracked there any more)
         wt_lock();
@@ -251,6 +254,7 @@ void plat_commit(uint64_t addr, uint64_t size) { (void)addr; (void)size; }
 // window would split it into more of the process's limited mappings; the window is private and anonymous, so the
 // dropped pages read as zero. A range's partial pages at its ends are cleared by hand.)
 void plat_discard(uint64_t addr, uint64_t size) {
+    if (size) twp_touch(addr & ~0xFFFull, addr + size);
     extern bool vk_vamm_clear(uint64_t addr, uint64_t size);
     if (vk_vamm_clear(addr, size)) return;
     int nr = atomic_load_explicit(&wt_nregs, memory_order_acquire);
@@ -404,6 +408,7 @@ static int plat_write_tracking_state(uint64_t a, uint64_t *odd) {
 }
 
 void plat_write_prepare(uint64_t addr, uint64_t size) {
+    if (size) twp_touch(addr & ~0xFFFull, addr + size);
     int nr = atomic_load_explicit(&wt_nregs, memory_order_acquire);
     if (!nr || !size) return;
     wt_lock();
@@ -425,6 +430,99 @@ void plat_write_prepare(uint64_t addr, uint64_t size) {
         }
     }
     wt_unlock();
+}
+
+// ---- texture write protection (plat_tex_wp_check): exact change tracking for a few large dynamic textures where the
+// heap's page tracking is off. On the Find X8 the guest heap is Mali GPU memory (the BDA heap: no host import, no placed
+// maps on r49p1) and tracking all of it cost half the frame rate (each first write to a 512 KB block a fault; 10 fps,
+// FINDX8.md w7/w9), so those textures were only sampled between full hashes - a terrain page the sample missed showed
+// for up to 8 frames: thin brick-pattern seams over the ground while walking (2026-11-19). Here only each tracked
+// texture's own pages are read-only: the game's first write since the last check faults once, the whole range turns
+// writable again and the texture is marked written; one unwritten since is skipped without hashing. Read-only is set
+// before the caller reads the memory, so a write racing the hash marks it again. LARECOMP_TEX_WP=0: off.
+typedef struct { uint64_t lo, hi, used; int state; } TwpSlot;  // state 0 free, 1 read-only, 2 writable (written)
+#define TWP_N 128
+static TwpSlot twp[TWP_N];
+static atomic_flag twp_spin = ATOMIC_FLAG_INIT;
+static int twp_on = -1;
+static uint64_t twp_faults, twp_clean, twp_written;
+static void twp_lock(void) { while (atomic_flag_test_and_set_explicit(&twp_spin, memory_order_acquire)) {} }
+static void twp_unlock(void) { atomic_flag_clear_explicit(&twp_spin, memory_order_release); }
+// (locked) a slot made writable: every read-only slot sharing its pages too, as those pages turn writable with it
+static void twp_open(int i) {
+    if (twp[i].state != 1) return;
+    mprotect((void *)(uintptr_t)twp[i].lo, twp[i].hi - twp[i].lo, PROT_READ | PROT_WRITE);
+    twp[i].state = 2;
+    for (int k = 0; k < TWP_N; k++)
+        if (k != i && twp[k].state == 1 && twp[k].lo < twp[i].hi && twp[k].hi > twp[i].lo) twp_open(k);
+}
+static bool twp_fault(uint64_t a) {
+    if (twp_on <= 0) return false;
+    bool ours = false;
+    twp_lock();
+    for (int i = 0; i < TWP_N; i++)
+        if (twp[i].state == 1 && a >= twp[i].lo && a < twp[i].hi) { twp_open(i); ours = true; }
+    if (ours) twp_faults++;
+    twp_unlock();
+    return ours;
+}
+// (plat_write_prepare / plat_discard / plat_reset_guest) the kernel or a zeroing about to change [lo, hi): written
+static void twp_touch(uint64_t lo, uint64_t hi) {
+    if (twp_on <= 0) return;
+    twp_lock();
+    for (int i = 0; i < TWP_N; i++)
+        if (twp[i].state && twp[i].lo < hi && twp[i].hi > lo) { if (twp[i].state == 1) twp_open(i); }
+    twp_unlock();
+}
+// *slot: the caller's (0 none, else index + 1). -1 not tracked (off, full, or mprotect refused); 0 not written since the
+// last call; 1 written (or first seen) - read-only again from now, read it after this
+int plat_tex_wp_check(int *slot, uint64_t addr, uint64_t size, uint64_t frame) {
+    if (twp_on < 0) twp_on = !getenv("LARECOMP_TEX_WP") || atoi(getenv("LARECOMP_TEX_WP")) != 0;
+    if (twp_on <= 0 || !size) return -1;
+    uint64_t lo = addr & ~0xFFFull, hi = (addr + size + 0xFFF) & ~0xFFFull;
+    int i = *slot - 1;
+    twp_lock();
+    if (i < 0 || i >= TWP_N || !twp[i].state || twp[i].lo != lo || twp[i].hi != hi) {
+        int pick = -1;
+        uint64_t oldest = ~0ull;
+        for (int k = 0; k < TWP_N; k++) {
+            if (!twp[k].state) { pick = k; break; }
+            if (twp[k].used + 600 < frame && twp[k].used < oldest) oldest = twp[k].used, pick = k;  // (unused 15 s: reused)
+        }
+        if (pick < 0) { twp_unlock(); *slot = 0; return -1; }
+        if (twp[pick].state == 1) twp_open(pick);
+        twp[pick] = (TwpSlot){lo, hi, frame, 2};
+        i = pick;
+        *slot = i + 1;
+    }
+    twp[i].used = frame;
+    if (twp[i].state == 1) { twp_clean++; twp_unlock(); return 0; }
+    if (mprotect((void *)(uintptr_t)lo, hi - lo, PROT_READ) != 0) {
+        int err = errno;
+        twp[i].state = 0;
+        *slot = 0;
+        static int warned;
+        if (!warned++) fprintf(stderr, "[texwp] mprotect refused on %#llx+%#llx (errno %d): texture write protection off\n",
+                               (unsigned long long)lo, (unsigned long long)(hi - lo), err);
+        twp_on = 0;
+        for (int k = 0; k < TWP_N; k++) if (twp[k].state == 1) twp_open(k);
+        twp_unlock();
+        return -1;
+    }
+    twp[i].state = 1;
+    twp_written++;
+    {   static uint64_t next;  // (every ~20 s: how often the protected textures were skipped / written / faulted)
+        if (frame >= next) {
+            next = frame + 800;
+            int n = 0;
+            for (int k = 0; k < TWP_N; k++) n += twp[k].state != 0;
+            fprintf(stderr, "[texwp] %d textures tracked; since last: %llu checks clean, %llu written, %llu faults\n", n,
+                    (unsigned long long)twp_clean, (unsigned long long)twp_written, (unsigned long long)twp_faults);
+            twp_clean = twp_written = twp_faults = 0;
+        }
+    }
+    twp_unlock();
+    return 1;
 }
 
 int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, uint64_t *page) {
@@ -751,6 +849,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
         if (sig == SIGSEGV && pc < 0x10000 && null_call_native(uc, pc)) return;
         if (sig == SIGSEGV && g_fault_wnr != 1 && null_read(uc, fa, pc)) return;
     }
+    if (sig == SIGSEGV && twp_fault(fa)) return;  // (texture write protection: plat_tex_wp_check)
     if (sig == SIGSEGV && wt_fault(fa)) return;  // (write tracking - whatever the code: mprotect decides, #70)
     if (sig == SIGSEGV) {  // (what the next report needs: the kernel's code, and the page's tracking state)
         extern int g_fault_wnr;
