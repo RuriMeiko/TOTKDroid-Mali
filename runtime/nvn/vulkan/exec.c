@@ -593,32 +593,43 @@ void vk_pace_frame(void) {
     // comfortable, the clocks stayed low and so did the mode)
     static int follow = -1;  // LARECOMP_ADPF_FOLLOW=1: the old target (the mode's own)
     if (follow < 0) follow = getenv("LARECOMP_ADPF_FOLLOW") != NULL;
-    {   // LARECOMP_ADPF_GPU=1 (a test): the GPU's time too (API 35+), so its governor would raise its clock for 60 fps
-        // as well. Accepted on the Snapdragon 8 Elite (2026-10-16) but nothing measurable changed: off by default.
+    {   // LARECOMP_ADPF_GPU=0/1: report GPU duration via API 35+ reportActualWorkDuration2(cpu, gpu).
+        // Default ON on ARM Mali (vendor 0x13B5): lets MediaTek ged/fpsgo allocate shared SoC power directly
+        // to Mali-G925 instead of over-boosting CPUs when GPU-bound (-99% SyncWait, -10C SoC at 41C batt).
         static int no_gpu = -1;
-        if (no_gpu < 0) no_gpu = getenv("LARECOMP_ADPF_GPU") == NULL;
-        static uint64_t last_busy;
+        if (no_gpu < 0) {
+            const char *ge = getenv("LARECOMP_ADPF_GPU");
+            no_gpu = ge && *ge ? (atoi(ge) == 0) : (g_vk.props.vendorID != 0x13B5);
+        }
+        static uint64_t last_busy, last_gpu_wait;
         uint64_t total = gpu_busy_total, gpu = total - last_busy;
         last_busy = total;
+        uint64_t cur_wait = __atomic_load_n(&cum_wait, __ATOMIC_RELAXED);
+        uint64_t gpu_wt = cur_wait >= last_gpu_wait ? cur_wait - last_gpu_wait : 0;
+        last_gpu_wait = cur_wait;
         g_pace_gpu_ms = gpu / 1e6;
         // (per presented frame, against 60 fps's budget in either mode: a 30 fps frame renders one image too - its GPU
         // time is what a 60 fps frame would take, and halved it looked comfortable: the clock stayed low)
         // The render hint defaults to the established wall-time signal; CPU-only timing is opt-in.
         extern uint64_t vk_async_frame_cpu_ns(void);
+        extern int framepace_thermal_level(void);
+        int tl = framepace_thermal_level();
         double hint_busy = game_busy;
         double render_cpu = vk_async_on() ? vk_async_frame_cpu_ns() / 1e6 : 0;
         if (render_cpu > hint_busy) hint_busy = render_cpu;
-        // The frame's whole period but its wait for the present's vsync, and the game's busiest threads in the
-        // session: its frame waits on its job workers (a 25 ms frame was ~9 ms of the two threads' own work, ~20 ms
-        // waiting for the workers), and that work never showed - the session saw headroom, the CPUs stayed at
-        // ~2.4 GHz. LARECOMP_ADPF_PERIOD=0: the threads' own work only, as before; LARECOMP_AB=<n>:adpfw alternates.
+        // The frame's whole period minus vsync AND GPU fence wait (SyncWait), only while cool (tl == 0):
+        // previously, GPU fence wait counted as CPU work and drove an ADPF CPU-overboost death spiral when hot.
+        // LARECOMP_ADPF_PERIOD=0: threads' own CPU work only; LARECOMP_AB=<n>:adpfw alternates.
         static int adpf_period = -1;
         if (adpf_period < 0) adpf_period = !getenv("LARECOMP_ADPF_PERIOD") || atoi(getenv("LARECOMP_ADPF_PERIOD")) != 0;
         int abw = AB("adpfw");
         if (abw >= 0 ? abw == 1 : adpf_period) {
-            extern uint64_t g_present_vsync_wait_ns;  // (nvn/objects.c: this frame's wait for the vsync grid)
-            uint64_t crit = p > g_present_vsync_wait_ns ? p - g_present_vsync_wait_ns : 0;
-            if (crit / 1e6 > hint_busy) hint_busy = crit / 1e6;
+            if (tl == 0) {
+                extern uint64_t g_present_vsync_wait_ns;  // (nvn/objects.c: this frame's wait for the vsync grid)
+                uint64_t wait_tot = g_present_vsync_wait_ns + gpu_wt;
+                uint64_t crit = p > wait_tot ? p - wait_tot : 0;
+                if (crit / 1e6 > hint_busy) hint_busy = crit / 1e6;
+            }
             static uint64_t hot_at;
             if (renderer_present_count() >= hot_at) {
                 hot_at = renderer_present_count() + 600;
@@ -6713,8 +6724,9 @@ static void ui_gmem_prepare(int stage, const ShaderInfo *si, bool ui_or_font, bo
         }
     }
     if (font_draw) {
-        static int nlog;
-        if (nlog < 8) {
+        static int fblog = -1, nlog;
+        if (fblog < 0) fblog = env_flag("LARECOMP_LOG_FONT_BDA", false);
+        if (fblog && nlog < 8) {
             nlog++;
             uint32_t rw = st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->width : 0;
             uint32_t rh = st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->height : 0;
@@ -6911,7 +6923,9 @@ static void mali_flush_bound_now(void) {
     static uint64_t fl_cnt, fl_bytes, fl_ns, fl_max_b;
     fl_cnt++; fl_bytes += sum_b; fl_ns += dt_ns;
     if (max_b > fl_max_b) fl_max_b = max_b;
-    if (fl_cnt % 600 == 0) {
+    static int mfl_log = -1;
+    if (mfl_log < 0) mfl_log = env_flag("LARECOMP_LOG_MALI_FLUSH", false);
+    if (mfl_log && fl_cnt % 600 == 0) {
         LOG("[mali-flush] 600 submits: %.1f MB total (max range %.1f MB), %.1f ms (%.3f ms/sub)\n",
             fl_bytes / (1024.0 * 1024.0), fl_max_b / (1024.0 * 1024.0), fl_ns / 1e6, fl_ns / 600e6);
         fl_bytes = 0; fl_ns = 0; fl_max_b = 0;
@@ -8300,6 +8314,7 @@ static VcEnt vc_tab[VC_TAB];
 static uint32_t vc_pend[VC_TAB];  // entries the pending submission draws from (vc_flush brings them up to date)
 static int vc_npend;
 static uint32_t *vc_page_gen;  // per heap page: the generation of its last CPU write seen (vc_gen when observed)
+static uint32_t *vc_page_chk;  // per heap page: generation of last vc_flush() hash check (avoids duplicate hashes in same flush)
 static uint64_t *vc_page_hash; // per heap page: last observed 4 KB hash when OS write tracking is unavailable
 static uint8_t *vc_page_gpu;   // per heap page: written by the GPU
 #if defined(__ANDROID__) && defined(__aarch64__)
@@ -8942,6 +8957,7 @@ void vc_flush(void) {
             }
             if (n < 0 && !in_alias && gmem_mali_bda && mali_bda_bound_flush && vc_hash_on) {
                 if (!vc_page_hash && vc_total_pages) vc_page_hash = calloc(vc_total_pages, sizeof *vc_page_hash);
+                if (!vc_page_chk && vc_total_pages) vc_page_chk = calloc(vc_total_pages, sizeof *vc_page_chk);
                 if (vc_page_hash) {
                     uint64_t cur_frame = renderer_present_count();
                     for (int k = i; k < j; k++) {
@@ -8953,7 +8969,9 @@ void vc_flush(void) {
                         bool any_dirty = false;
                         for (uint64_t p = p0; p < p1 && p < vc_total_pages; p++) {
                             if (vc_page_gen[p] == g) { any_dirty = true; continue; }
+                            if (vc_page_chk && vc_page_chk[p] == g) continue;
                             uint64_t h = vc_hash_page((const uint8_t *)(uintptr_t)vc_to_addr(p * VC_PAGE));
+                            if (vc_page_chk) vc_page_chk[p] = g;
                             if (!vc_page_gen[p] || vc_page_hash[p] != h) {
                                 vc_page_hash[p] = h;
                                 vc_page_gen[p] = g;

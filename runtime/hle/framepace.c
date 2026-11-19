@@ -364,7 +364,7 @@ void framepace_thermal_sample(int thermal, float headroom) {
     bool skin_cliff = (thermal >= at) || (batt_dc > 0 && batt_dc >= batt_hot_at && thermal >= 1);
     hot_streak = skin_cliff ? (hot_streak < 1000 ? hot_streak + 1 : hot_streak) : 0;
     bool hot2 = (thermal >= sev_at) || (have_hr && headroom >= hot_hr) || (hot_streak >= hot_need);
-    bool warm1 = (thermal >= sev_at) || (have_hr ? (headroom >= warm_hr) : (thermal >= warm_at));
+    bool warm1 = (thermal >= warm_at) || (have_hr && headroom >= warm_hr);
     bool batt_ok = batt_dc <= 0 || batt_dc <= batt_cool_at;
     bool cool1 = (thermal >= 0 && thermal < at) && batt_ok && (!have_hr || headroom < hot_hr - 0.08f);
     bool cool0 = (thermal >= 0 && thermal < at) && batt_ok && (!have_hr || headroom < warm_hr - 0.10f);

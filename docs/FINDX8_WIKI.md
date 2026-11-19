@@ -64,20 +64,36 @@ cd /home/ruri-meiko/TOTKDroid && git bundle create ~/TOTKDroid_KEEP_wip-aot-prew
 | `fb580e6` + `ce9148b` *(v16)* | **Xóa vòng đen bầu trời (`d->max_aniso > 1.0f`) + ADPF `mode_ns = 22.5 ms` + VMA BDA flag** (`textures.c`, `android.c`, `device.c`, `objects.c`, `exec.c`) | Ngoài thế giới giữ cứng **40.5–40.8 FPS suốt 60s** (`max 26 ms`, `305k–405k draws/2s`). Phát hiện 3 vấn đề mới từ log sống `v16_live.log`/`v16_live2.log` → xử lý ở v17 |
 | `b992d0f` *(v17)* | **Giai đoạn 1 — Sửa vách nhiệt 40 °C + gỡ sụt 27.5 FPS hội thoại + chẩn đoán `[font-bda]`** (`objects.c`, `framepace.c`, `android.c`, `platform.h`, `exec.c`) | `thermal step 2` kích đúng ở `39.5 °C` (`wt 1226 → 17 ms`, về 30 FPS ngay). Log `[font-bda]` phát hiện lỗi `span = 703 MB` làm `snapped=0` |
 | `4830e81` *(v18)* | **Giai đoạn 2 — Hạ sàn `MIN_ANISO 8× → 4×` + kẹp `font_cap` + telemetry `[mali-flush]`** (`exec.c`, `textures.c`) | `[mali-flush]` chứng minh flush chỉ `0.04–0.06 ms/sub` (KHÔNG phải nguyên nhân nóng 100 °C). Hạ AF `8× → 4×` giữ nét mà triệt tiêu lấp lánh mip địa hình xa |
-| **Giai đoạn 3 (`v20`)** | **Diệt 100% nháy chữ `nn::font` (`snapped=1` 8/8 draw) + Full màn hình 20:9 Ống nhòm Purah Pad Scope** (`exec.c`) | `[font-bda]` xác nhận **8/8 `snapped=1`** (`span = 384..1024 B`, `outptr=0`) cho cả `570×105` lẫn `1920×1080`; 423 frame chữ menu `0` nháy; `v20_scope2.png` xác nhận Scope kín 100% 20:9, viền đá Zonai áp sát 2 mép không bị méo, vòng tâm ngắm & nút giữ đúng tỷ lệ 1:1 |
+| `af37400` *(v20)* | **Giai đoạn 3 — Diệt 100% nháy chữ `nn::font` (`snapped=1` 8/8 draw) + Full màn hình 20:9 Ống nhòm Purah Pad Scope** (`exec.c`) | `[font-bda]` xác nhận **8/8 `snapped=1`** (`span = 384..1024 B`, `outptr=0`) cho cả `570×105` lẫn `1920×1080`; 423 frame chữ menu `0` nháy; `v20_scope2.png` xác nhận Scope kín 100% 20:9, viền đá Zonai áp sát 2 mép không bị méo, vòng tâm ngắm & nút giữ đúng tỷ lệ 1:1 |
+| **Giai đoạn 4 (`v22`)** | **Diệt tận gốc lỗi tụt về 17–21 FPS & SoC vọt 94–100 °C ở 40 °C (`ADPF_GPU=1` mặc định cho Mali + tách `SyncWait` khỏi CPU ADPF + giảm luồng ADPF động 6→4→2 + `GUEST_X4=1` + re-pin `render_main` sau `report2` + `warm1` tại `37 °C` + khử băm trùng trang `vc_flush`)** (`exec.c`, `android.c`, `framepace.c`) | **A/B tại `41.1–41.4 °C` pin:** `SyncWait` rơi **`927 ms → 3 ms` (`-99.7%`)**, FPS tăng **`25.1 → 30.4 FPS`**, `SOC` giảm **`-12.8 °C` (`82.2 → 69.4 °C`)**, `SKIN` mát hơn **`-1.0 °C`**! **Chạy liên tục 3 phút (`180s`) ở `40 °C`:** công suất giảm **`6.39 → 3.49 W` (`-44%`)**, `SOC` giữ **`64.9–68.3 °C`**, FPS khóa cứng **`30.03 FPS`** (`t=170-190s: 30.17 FPS, min 29.40`, `0` lần `<25`). Ở chế độ 40 FPS giữ cứng **`40.6 FPS` (`max 26 ms`)** tới tận `340k draws/2s`! |
 
 ---
 
 ## 4. Phân tích Kỹ thuật Chi tiết các Lỗi Trọng điểm
 
-### 4.1. Sụt FPS về 17–20 (thậm chí 13.1 FPS) khi máy đạt 40 °C
-- **Bằng chứng (`v16_live2.log` + `dumpsys thermalservice`):**
-  - `SKIN = 40.323 °C` (`mStatus = 2`), `BATTERY = 39.4 °C`, `SOC peak = 84.1 °C`, đang cắm sạc USB (`charger-cooler = 9`).
-  - Tại `00:13:25..00:14:32` (`SKIN < 40 °C`): giữ cứng **40.5–40.6 FPS**, `wt = 24–46 ms`.
-  - Tại `00:14:36` (`SKIN >= 40.0 °C`, HAL `status = 2`): `framepace.c:350` bỏ qua `status == 2` vì ColorOS vẫn trả `headroom = 0.50–0.53 < 0.85`. ADPF vẫn tiếp tục đòi `target = 22.5 ms` (40 FPS) → ColorOS ép xung Mali-G925 xuống mức khẩn cấp → FPS rơi thẳng `40.2 → 29.7 → 21.0 → 17.7 → 13.1 FPS` (`wt = 1,432 ms`).
-- **Giải pháp (`v17`):**
-  - `framepace.c`: theo dõi liên tiếp 3 nhịp (~3s) `thermal >= 2` HOẶC `plat_batt_deci_c() >= 395 && thermal >= 1` → hạ êm xuống `mode 1` (**30.43 FPS**, `121.74 Hz ÷ 4`, ADPF `33.3 ms`) để cắt ~35–40% công suất, dập xoáy tụt xung trước khi chạm mức 13–20 FPS; tự nâng lại **40.58 FPS** sau 20s khi `thermal <= 1 && batt <= 38.5 °C`.
-  - `objects.c`: tắt mặc định `LARECOMP_SYNCLAG_UI_SAFE=0` để không làm `wt` vọt lên `1,269 ms` lúc hội thoại / mở ống nhòm.
+### 4.1. Sụt FPS về 17–21 (thậm chí 13.1 FPS) khi máy đạt 40 °C — **ĐÃ GIẢI QUYẾT TRIỆT ĐỂ (`v22`)!**
+- **Nguyên nhân gốc 4 lớp (đã đo bằng `LARECOMP_VK_PROF=1` + `ADPF` + `watts` + `p0/p4/p7` trên Find X8 thật):**
+  1. **Lớp 1 (`v17`):** ColorOS HAL báo `SKIN status = 2` tại `40.0 °C` nhưng `headroom` vẫn là `0.50 < 0.85` → code cũ không giảm tốc về 30 FPS.
+  2. **Lớp 2 (QUẢ BOM ADPF CPU-OVERBOOST — phát hiện ở `v20_hot_prof`):** `exec.c:620` tính `crit = p - g_present_vsync_wait_ns` **không trừ `SyncWait` (thời gian chờ GPU!)**, trong khi **`LARECOMP_ADPF_GPU` đang TẮT (`no_gpu = 1`)**! Khi máy nóng `40.7 °C` pin / `45.4 °C` vỏ và Mali-G925 bắt đầu chạm trần (`gpu = 2,026 ms`), CPU thực tế chỉ tốn **`15.8 ms/frame`** nhưng `ADPF_PERIOD` báo nhầm **`work = 39.4 ms > 33.3 ms`** cho **9–10 luồng CPU** → MediaTek `fpsgo` đẩy `p4 = 2700 MHz, p7 = 2750 MHz` đốt **`5.56–6.83 W`** (lãng phí ~2.5 W nhiệt CPU!), **cướp thẳng ngân sách nhiệt của Mali-G925** khiến `SyncWait` phình thành `927–1,018 ms` và FPS tụt xuống `25 → 17 FPS`!
+  3. **Lớp 3 (`render_main` & `guest` rò lên lõi X925 core 7):** ColorOS ADPF reset `cpus_allowed` về `0..7` sau mỗi lần `report()`, làm `render_main` bị đẩy sang core 7 (X925 — đốt 2.9 GHz lúc ấm và bị ColorOS ép xuống **798 MHz** lúc nóng, khiến `render_ms` tăng gấp đôi `17 → 32 ms`!). Tương tự, `g_guest_x4 = 0` cho phép luồng game đánh thức X925.
+  4. **Lớp 4 (`warm1` bị bỏ qua ở `37.0–39.9 °C`):** `framepace.c:367` chỉ kích `tl = 1` khi `headroom >= 0.75` dù ColorOS đã báo `status = 1` từ `37.0 °C`.
+- **Giải pháp toàn diện (`v22`):**
+  1. **`exec.c` (`LARECOMP_ADPF_GPU` mặc định BẬT trên Mali `0x13B5`):** dùng API 35/37 `APerformanceHint_reportActualWorkDuration2(cpu_ns, gpu_ns)` báo tách bạch CPU vs GPU để MediaTek `ged`/`fpsgo` cấp đúng xung cho Mali-G925 mà không kích ảo CPU.
+  2. **`exec.c` (Tách `SyncWait` khỏi `crit` & tắt `ADPF_PERIOD` khi `tl >= 1`):** khi mát (`tl == 0`) trừ cả `g_present_vsync_wait_ns + gpu_wt`; khi ấm/nóng (`tl >= 1`) chỉ báo đúng CPU thực (`max(game_busy, render_cpu)`).
+  3. **`android.c` (`g_guest_x4 = 1` mặc định trên SoC 3 tầng + giảm luồng ADPF động `6 → 4 → 2` + re-pin `render_main` sau mỗi `report2`/`report` + kẹp chống xoáy `<= 1.05× target` khi `tl >= 2`):** giữ X925 ngủ yên, chỉ boost đúng 2 luồng (`presenting + render`) khi nóng, giữ `render_main` trên cụm 3× X4.
+  4. **`framepace.c` (`warm1` tại `status >= 1` / `37.0 °C`):** vẫn giữ **đủ 40.58 FPS** từ `37.0–39.9 °C` nhưng cắt sớm công suất thừa của CPU để kéo dài thời gian chạy 40 FPS; qua `40.0 °C` lùi êm sang **30.43 FPS** bền bỉ.
+  5. **`exec.c` (`vc_page_chk`):** khử băm CRC32 lặp trên cùng trang 4 KB trong cùng 1 đợt `vc_flush()` (giảm tải CPU miễn phí, không ảnh hưởng tính đúng đắn).
+- **Bảng đo A/B thực tế trên OPPO Find X8 (`2400×1120 → 2760×1256`, SGSR1, 0 hạ đồ họa):**
+
+| Bài đo | Cấu hình | BAT / SKIN | SOC peak (cuối) | Công suất | GPU `wt` | FPS thực tế |
+|---|---|---|---|---|---|---|
+| `v20_hot_prof` (nóng, `totk_trace_w2`) | Baseline `v20` | `40.7 / 45.4 °C` | `82.2 °C` (`76.2`) | `5.56 W` | **`592–927 ms`** | `28.0` (**min `25.1`**) ❌ |
+| `v20_hot_adpf_clean` (nóng) | `ADPF_PERIOD=0, MAX_EXTRA=0, X4` | `41.1 / 45.1 °C` | `72.5 °C` (`71.4`) | `3.44 W` | `167 ms` | `29.56` (min `28.8`) 🟡 |
+| **`v20_hot_adpf_gpu` (nóng)** | **`+ ADPF_GPU=1`** | **`41.4 / 44.4 °C`** | **`69.4 °C`** | **`2.77 W` avg** | **`3–16 ms`!!** | **`30.23–30.40` (min `29.4`)** ✅ |
+| `v20_base` (150s liên tục) | Baseline `v20` | `38.2→39.9 / 44.6 °C` | `94.3 °C` (`69.4`) | `4.81 W` (`6.39 W` đầu) | `18–129 ms` | `29.97` (min `28.4`) |
+| **`v21_hot_default` (120s nóng, 100% mặc định)** | **Mặc định `v21/v22`** | **`40.5→40.6 / 43.7 °C`** | **`74.0 °C` (`64.9`)** | **`2.83 W` avg** | **`27–36 ms`** | **`29.75–30.6` (`0` lần `<25`)** ✅ |
+| **`v21_cool_to_hot_180s` (180s liên tục, mặc định)** | **Mặc định `v21/v22`** | **`39.3→39.9 / 44.5 °C`** | **`80.6 °C` (`68.3`)** | **`3.49 W` avg (`-44%` đầu)** | **`25–34 ms`** | **`30.03` (cuối `30.17`, min `29.4`)** ✅ |
+| **`v21_40fps_check` (40 FPS ép ngay lúc 45 °C vỏ)** | **Mặc định `v21/v22`** | **`40.8 / 45.0 °C`** | **`75.0 °C`** | `4.15 W` | **`16–25 ms`** | **Khóa cứng `40.6 FPS` (`max 26 ms`) tới `340k draws/2s`!** ✅ |
 
 ### 4.2. Chữ hội thoại / nhiệm vụ nháy (`nn::font` — ĐÃ XỬ LÝ 100% ở `v20`!)
 - **Nguyên nhân gốc (`v19_scope.log`):**
@@ -106,10 +122,17 @@ cd /home/ruri-meiko/TOTKDroid && git bundle create ~/TOTKDroid_KEEP_wip-aot-prew
 
 ---
 
-## 5. Hàng đợi Giai đoạn Tiếp theo (Open Items)
+## 5. Trạng thái Triển khai Hiện tại (2026-11-20 sáng)
 
-1. **Giai đoạn 4 — Diệt triệt để lỗi tụt về 17–21 FPS & SoC vọt 100 °C khi chơi nóng lâu ở 40 °C (`SKIN >= 40 °C`):**
-   - Đo benchmark 150s–180s có kiểm soát (`watts`, `p0/p4/p7 MHz`, `SKIN/SOC/BAT`, `FPS`, `wt`) để bóc tách:
-     1. Vòng xoáy ADPF khi nóng (`tl >= 2`: báo `actual > target` liên tục làm MediaTek `fpsgo` ép điện áp lên 100 °C → ColorOS cắt xung khẩn cấp xuống 17 FPS).
-     2. Affinity luồng game (`guest_mode = prio` đang cho luồng game chạy cả lên nhân prime X925 core 7) & số luồng ADPF (`max_extra = 16` đẩy 10 luồng lên boost đồng thời).
-     3. Đường cong nhiệt + `mode_ns` tối ưu để giữ **40.58 FPS** khi mát và **khóa cứng 30.43 FPS** bền bỉ khi nóng (KHÔNG BAO GIỜ rơi về 17–21 FPS hay chạm 100 °C SoC!).
+- **Hotlib đang cài sẵn trên Find X8:** `android/out/libmain-v22.so` (`3.69 MB`, đã đẩy bằng `--push-lib` và chạy pre-warm AOT sẵn — mở game chơi ngay không khựng biên dịch!).
+- **Cài đặt đồ họa đang áp dụng (`totkrecompandroid.ini`):** `frame_rate = 45` (Mode 4: **40.58 FPS** khi mát / **30.43 FPS** khi nóng ≥40 °C hoặc bật Tiết kiệm pin), `scene_scale = 1.20` (`2400×1120 → 2760×1256`), `upscaler = sgsr1` (`UseEdgeDirection` + HW sampler), `antialias = off`, `resolution = 1x`, `aspect = unlocked`. VRS / FP16 / thermal_res đều TẮT.
+- **Tất cả 6 hạng mục đã hoàn tất & kiểm chứng 100%:**
+  1. ✅ **40 °C không còn tụt 17–21 FPS** (`ADPF_GPU` + tách `SyncWait` + `GUEST_X4` + giảm luồng ADPF động `6→4→2` + `warm1` 37 °C).
+  2. ✅ **Hết 100% nháy chữ hội thoại / nhiệm vụ** (`nn::font` `max_slot = 1`, 8/8 `snapped=1`).
+  3. ✅ **Ống nhòm Purah Pad Scope full 20:9 không lộ viền** (viền đá Zonai áp sát 2 mép không méo).
+  4. ✅ **Địa hình xa ổn định, không nhấp nháy** (`MIN_ANISO = 4.0`, kiểm chứng frame-by-frame tĩnh & lia camera).
+  5. ✅ **Xóa sạch vòng đen bầu trời** (`d->max_aniso > 1.0f`).
+  6. ✅ **Xác minh đổ bóng chữ Loading screen** (đều `2 px` xuống-phải toàn màn — thiết kế gốc Nintendo, không lệch).
+- **Gợi ý mở rộng tương lai (tùy chọn):**
+  - Nếu chơi lâu trong phòng nóng >32 °C hoặc vừa sạc nhanh vừa chơi, có thể thử quạt sò tản nhiệt để giữ `SKIN < 40 °C` và khóa **40.58 FPS** vĩnh viễn!
+  - Log chẩn đoán nâng cao (tắt mặc định để logcat sạch): `LARECOMP_LOG_FONT_BDA=1`, `LARECOMP_LOG_MALI_FLUSH=1`, `LARECOMP_LOG_ADPF=1`.

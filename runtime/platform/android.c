@@ -1392,7 +1392,14 @@ static void guest_cfg_init(void) {
     else g_guest_mode = 0;
     const char *pc = getenv("LARECOMP_GUEST_PRIO_CUT");
     g_guest_prio_cut = pc && *pc ? atoi(pc) : 48;
-    g_guest_x4 = getenv("LARECOMP_GUEST_X4") && atoi(getenv("LARECOMP_GUEST_X4")) != 0;
+    const char *gx = getenv("LARECOMP_GUEST_X4");
+    if (gx && *gx) g_guest_x4 = atoi(gx) != 0;
+    else {
+        pthread_once(&g_topo_once, topo_init);
+        // On 3-tier SoCs (e.g. Dimensity 9400: 1x X925 + 3x X4 + 4x A720), keep high-prio guest threads on the
+        // 3x X4 cluster instead of waking the power-hungry X925 prime core (-1.5 to -2.5 W, -10C SoC).
+        g_guest_x4 = g_topo.hetero && g_topo.n_x4 >= 2 && g_topo.n_prime > 0;
+    }
     const char *ue = getenv("LARECOMP_GUEST_UCLAMP");
     g_guest_uclamp = ue && atoi(ue) > 0 ? atoi(ue) : 0;
 }
@@ -1639,7 +1646,7 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
     // LARECOMP_ADPF_THERMAL=2 (default): aligned with framepace.c real thermal thresholds — do NOT inflate ADPF
     // target_ns to 27.5/30/33.3 ms at normal cool play (thermal status 0, bat 36-40C, headroom 0.34-0.58), which
     // previously downclocked Dimensity 9400 into 36/33/30 fps plateaus while the SoC was completely cool.
-    static int target_override_us = -1, margin_pct = -1, max_extra = -1, split_extra = -1, adpf_therm = -1;
+    static int target_override_us = -1, margin_pct = -1, max_extra = -1, max_extra_env = 0, split_extra = -1, adpf_therm = -1;
     static int batt_warm_dc = -1, batt_hot_dc = -1, batt_crit_dc = -1;
     if (target_override_us < 0) {
         pthread_once(&g_topo_once, topo_init);
@@ -1648,7 +1655,8 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         const char *mp = getenv("LARECOMP_ADPF_MARGIN");
         margin_pct = mp && *mp ? atoi(mp) : (g_topo.hetero ? 0 : 20);
         const char *me = getenv("LARECOMP_ADPF_MAX_EXTRA");
-        max_extra = me && *me ? atoi(me) : 16;
+        max_extra_env = (me && *me) ? 1 : 0;
+        max_extra = max_extra_env ? atoi(me) : 4;
         if (max_extra < 0) max_extra = 0;
         if (max_extra > 16) max_extra = 16;
         split_extra = getenv("LARECOMP_ADPF_SPLIT_EXTRA") && atoi(getenv("LARECOMP_ADPF_SPLIT_EXTRA")) != 0;
@@ -1674,10 +1682,11 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         }
         if (target_ns < mode_ns) target_ns = mode_ns;
     }
+    extern int framepace_thermal_level(void);
+    int cur_tl = framepace_thermal_level();
     int eff_margin = margin_pct;
     if (adpf_therm) {
-        extern int framepace_thermal_level(void);
-        int tl = framepace_thermal_level();
+        int tl = cur_tl;
         int hm = adpf_therm >= 2 ? atomic_load_explicit(&g_headroom_milli, memory_order_relaxed) : 0;
         int bt = adpf_therm >= 2 ? read_batt_deci_c() : 0;
         if (tl >= 2 || (adpf_therm >= 2 && (hm >= 900 || (bt > 0 && bt >= batt_crit_dc)))) {
@@ -1691,6 +1700,16 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             uint64_t warm_ns = adpf_therm >= 2 ? 24000000ull : 20000000ull;
             if (target_ns < warm_ns) target_ns = warm_ns;
         }
+    }
+    int eff_max_extra = max_extra;
+    if (!max_extra_env && adpf_therm) {
+        int tl_cap = cur_tl >= 2 ? 0 : (cur_tl == 1 ? 2 : 4);
+        if (eff_max_extra > tl_cap) eff_max_extra = tl_cap;
+    }
+    static int last_eff_max = -1;
+    if (eff_max_extra != last_eff_max) {
+        last_eff_max = eff_max_extra;
+        if (session[0]) s_extra_dirty = true;
     }
     if (target_override_us > 0) target_ns = (uint64_t)target_override_us * 1000ull;
     else if (eff_margin > 0 && eff_margin < 100) target_ns = target_ns * (100 - eff_margin) / 100;
@@ -1741,15 +1760,19 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             int nt = 0;
             tids[nt++] = s_presenting_tid;
             tids[nt++] = s_render_tid;
-            int lim = s_nextra < max_extra ? s_nextra : max_extra;
+            int lim = s_nextra < eff_max_extra ? s_nextra : eff_max_extra;
             for (int i = 0; i < lim; i++)
                 if (s_extra[i] != s_presenting_tid && s_extra[i] != s_render_tid) tids[nt++] = s_extra[i];
-            int r = set_threads(session[0], tids, (size_t)nt);
-            if (r == 0) { s_session_threads = nt; render_repin_tid(s_render_tid, "adpf_set_threads"); }
-            else { s_errors++; s_last_error = r; }
-            static int nlog;
-            if (nlog++ < 4) LOG("[android] performance hint session: %d threads (the game's busiest too): %s\n", nt, r ? "error" : "ok");
-            s_extra_dirty = false;
+            if (nt == 2 && s_session_threads == 2) {
+                s_extra_dirty = false;
+            } else {
+                int r = set_threads(session[0], tids, (size_t)nt);
+                if (r == 0) { s_session_threads = nt; render_repin_tid(s_render_tid, "adpf_set_threads"); }
+                else { s_errors++; s_last_error = r; }
+                static int nlog;
+                if (nlog++ < 8) LOG("[android] performance hint session: %d threads (tl=%d): %s\n", nt, cur_tl, r ? "error" : "ok");
+                s_extra_dirty = false;
+            }
         } else if (s_session_threads < 2 && s_presenting_tid > 0 && s_render_tid > 0) {
             // Add the second thread to the active session
             int32_t tids[2] = {s_presenting_tid, s_render_tid};
@@ -1782,11 +1805,18 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         }
         if (gpu_ns && wd) {
             int64_t now = (int64_t)plat_now_ns(), cpu = (int64_t)(work_ns ? work_ns : 1), gpu = (int64_t)gpu_ns;
+            if (cur_tl >= 2 && target_ns > 0) {
+                // Anti-death-spiral guard while hot: cap hitch spikes so ADPF PID doesn't slam voltage to 100C.
+                int64_t cap = (int64_t)(target_ns * 105ull / 100ull);
+                if (cpu > cap) cpu = cap;
+                if (gpu > cap) gpu = cap;
+            }
             wd_start(wd, now - (cpu > gpu ? cpu : gpu));
             wd_total(wd, cpu > gpu ? cpu : gpu);
             wd_cpu(wd, cpu);
             wd_gpu(wd, gpu);
             int r = report2(session[0], wd);
+            if (s_render_tid > 0) render_repin_tid(s_render_tid, "adpf_report2");
             if (r != 0) {
                 s_errors++;
                 s_last_error = r;
@@ -1797,7 +1827,13 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             }
         }
         if (work_ns) {
-            int r = report(session[0], (int64_t)work_ns);
+            uint64_t rep_ns = work_ns;
+            if (cur_tl >= 2 && target_ns > 0) {
+                uint64_t cap = target_ns * 105ull / 100ull;
+                if (rep_ns > cap) rep_ns = cap;
+            }
+            int r = report(session[0], (int64_t)rep_ns);
+            if (s_render_tid > 0) render_repin_tid(s_render_tid, "adpf_report");
             if (r != 0) {
                 s_errors++;
                 s_last_error = r;
