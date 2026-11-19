@@ -62,8 +62,9 @@ cd /home/ruri-meiko/TOTKDroid && git bundle create ~/TOTKDroid_KEEP_wip-aot-prew
 | `8256407` | **SGSR1 `UseEdgeDirection` (Qualcomm) + AF 8× floor** (`shaders.c`, `exec.c`, `textures.c`) | Nét cảnh xa & viền chéo rõ hơn, tổng GPU `[gpuprof]` `29.09 ms` |
 | `c282edf` | **Auto-fallback 30.43 ↔ 40.58 FPS theo Tiết kiệm pin / 60 Hz** (`platform.h`, `android.c`, `device.c`, `objects.c`) | Đọc `PowerManager.isPowerSaveMode()` qua C JNI (hotlib 100%), fix lỗi làm tròn 60 Hz & jitter ±2 µs |
 | `fb580e6` + `ce9148b` *(v16)* | **Xóa vòng đen bầu trời (`d->max_aniso > 1.0f`) + ADPF `mode_ns = 22.5 ms` + VMA BDA flag** (`textures.c`, `android.c`, `device.c`, `objects.c`, `exec.c`) | Ngoài thế giới giữ cứng **40.5–40.8 FPS suốt 60s** (`max 26 ms`, `305k–405k draws/2s`). Phát hiện 3 vấn đề mới từ log sống `v16_live.log`/`v16_live2.log` → xử lý ở v17 |
-| `b992d0f` *(v17)* | **Giai đoạn 1 — Sửa vách nhiệt 40 °C + gỡ sụt 27.5 FPS hội thoại + chẩn đoán `[font-bda]`** (`objects.c`, `framepace.c`, `android.c`, `platform.h`, `exec.c`) | `thermal step 2` kích đúng ở `39.5 °C` (`wt 1226 → 17 ms`, về 30 FPS ngay). Log `[font-bda]` bắt sống lỗi **703 MB `st.sbuf[0][0]`** làm `snapped=0` và khiến SoC vọt `100.39 °C`! |
-| **Giai đoạn 2 (`v18`)** | **Diệt tận gốc bug 703 MB `nn::font` (hết nháy chữ + cắt 703 MB cache flush gây nóng 100 °C) + hạ AF floor `8× → 4×` giảm nhấp nháy địa hình xa** (`exec.c`, `textures.c`) | Đã build `libmain-v18.so`, đẩy `--push-lib`; chờ test xác nhận `snapped=1`, hết nháy chữ, nhiệt SoC giảm mạnh, và rà `[mali-big-sbuf]` / `[mali-flush]` |
+| `b992d0f` *(v17)* | **Giai đoạn 1 — Sửa vách nhiệt 40 °C + gỡ sụt 27.5 FPS hội thoại + chẩn đoán `[font-bda]`** (`objects.c`, `framepace.c`, `android.c`, `platform.h`, `exec.c`) | `thermal step 2` kích đúng ở `39.5 °C` (`wt 1226 → 17 ms`, về 30 FPS ngay). Log `[font-bda]` phát hiện lỗi `span = 703 MB` làm `snapped=0` |
+| `4830e81` *(v18)* | **Giai đoạn 2 — Hạ sàn `MIN_ANISO 8× → 4×` + kẹp `font_cap` + telemetry `[mali-flush]`** (`exec.c`, `textures.c`) | `[mali-flush]` chứng minh flush chỉ `0.04–0.06 ms/sub` (KHÔNG phải nguyên nhân nóng 100 °C). Hạ AF `8× → 4×` giữ nét mà triệt tiêu lấp lánh mip địa hình xa |
+| **Giai đoạn 3 (`v20`)** | **Diệt 100% nháy chữ `nn::font` (`snapped=1` 8/8 draw) + Full màn hình 20:9 Ống nhòm Purah Pad Scope** (`exec.c`) | `[font-bda]` xác nhận **8/8 `snapped=1`** (`span = 384..1024 B`, `outptr=0`) cho cả `570×105` lẫn `1920×1080`; 423 frame chữ menu `0` nháy; `v20_scope2.png` xác nhận Scope kín 100% 20:9, viền đá Zonai áp sát 2 mép không bị méo, vòng tâm ngắm & nút giữ đúng tỷ lệ 1:1 |
 
 ---
 
@@ -78,41 +79,37 @@ cd /home/ruri-meiko/TOTKDroid && git bundle create ~/TOTKDroid_KEEP_wip-aot-prew
   - `framepace.c`: theo dõi liên tiếp 3 nhịp (~3s) `thermal >= 2` HOẶC `plat_batt_deci_c() >= 395 && thermal >= 1` → hạ êm xuống `mode 1` (**30.43 FPS**, `121.74 Hz ÷ 4`, ADPF `33.3 ms`) để cắt ~35–40% công suất, dập xoáy tụt xung trước khi chạm mức 13–20 FPS; tự nâng lại **40.58 FPS** sau 20s khi `thermal <= 1 && batt <= 38.5 °C`.
   - `objects.c`: tắt mặc định `LARECOMP_SYNCLAG_UI_SAFE=0` để không làm `wt` vọt lên `1,269 ms` lúc hội thoại / mở ống nhòm.
 
-### 4.2. Chữ hội thoại / nhiệm vụ nháy + Quả bom nhiệt 703 MB (`nn::font` — đã bắt sống 100% ở `v17_live.log`!)
-- **Bằng chứng `[font-bda]` trong `v17_live.log`:**
+### 4.2. Chữ hội thoại / nhiệm vụ nháy (`nn::font` — ĐÃ XỬ LÝ 100% ở `v20`!)
+- **Nguyên nhân gốc (`v19_scope.log`):**
   ```
-  [font-bda] stage 0 out=0 rt=570x105   sbuf=5f4a9e2100+737022208 outside=0 snapped=0
-  [font-bda] stage 0 out=1 rt=1920x1080 sbuf=5f4a9e2600+737020928 outside=0 snapped=0
-  [font-bda] stage 0 out=0 rt=570x105   sbuf=5f4a9e2900+737020160 outside=0 snapped=0
-  [font-bda] stage 0 out=1 rt=1920x1080 sbuf=5f4a9e2e00+737018880 outside=0 snapped=0
+  [font-bda] stage 0 out=0 rt=570x105   cb0=512 ns=15 s0=5fb0fa2100+1024 span=5fb0fa2100+737175296 outptr=0 snapped=0
+  [font-bda] stage 0 out=1 rt=1920x1080 cb0=512 ns=15 s0=5fb0fa2600+512  span=5fb0fa2600+737167872 outptr=0 snapped=0
   ```
-  - Shader đỉnh `nn::font` ([17f67c393cfbdef2.spv](file:///home/ruri-meiko/.gemini/antigravity-cli/brain/806e2e9c-f267-4849-b37f-f41d2e7be80a/scratch/17f67c393cfbdef2.spv)) đọc 13 uint32/glyph từ `st.sbuf[0][0]` qua BDA `GHeapAddr`, vẽ xen kẽ vào target off-screen `570×105` (`out=0`) và `1920×1080` (`out=1`).
-  - **Phát hiện chấn động:** Mỗi draw chữ chỉ đọc `0x300..0x500` byte (~1 KB), **NHƯNG TOTK truyền `st.sbuf[0][0].size = pool_end - addr = 737,022,208 byte` (703 MB!!)**. Hậu quả kép:
-    1. `ui_gmem_prepare()` thấy `703 MB > 2 MB` nên **luôn bỏ qua (`snapped=0`)** → chữ vẫn nháy!
-    2. `mali_note_sbufs(0)` ghi nhận nguyên **703 MB** vào `vkFlushMappedMemoryRanges()` **trên mọi submission** (~200 lần/giây!) → CPU/SLC phải chạy `DC CVAC` hàng trăm GB/giây, đẩy SoC lên tới **`100.39 °C` (`mStatus = 5`)** khiến FPS rơi về 18–21 FPS dù đã hạ 30 FPS!
-- **Giải pháp (`v18`):**
-  - `exec.c` (`ui_gmem_prepare`): với `font_draw`, kẹp vùng snapshot vào đúng kích thước thực tế `(draw_count + 16) * inst * 64` (giới hạn `16–128 KB`) → **100% draw chữ `snapped=1`** vào `vk_transient` coherent (diệt triệt để race `sync_lag=1` lẫn non-coherent DRAM).
-  - `exec.c` (`draw`): dời `mali_note_sbufs(0/1)` **sau** `ui_gmem_prepare(0/1)` và **không gọi** khi đã có `ui_gaddr` → cắt đứt ngay 703 MB cache flush mỗi submission! Kèm log `[mali-big-sbuf]` & `[mali-flush]` để phát hiện nếu còn shader khác bind pool lớn tương tự.
+  - Thực tế `st.sbuf[0][0]` (`s0`) của `nn::font` chỉ rất nhỏ (`384..1024 byte`), nhưng `si->cbuf_size[0] == 512` làm `ui_gmem_prepare()` quét luôn `st.sbuf[0][1..14]` và vướng địa chỉ SSBO 3D cũ nằm cách đó **737 MB** trong `HEAP_BASE`, kéo `span` vượt ngưỡng `max_snap` → `snapped = 0`!
+  - Phân tích SPIR-V ([17f67c393cfbdef2.spv](file:///home/ruri-meiko/.gemini/antigravity-cli/brain/806e2e9c-f267-4849-b37f-f41d2e7be80a/scratch/17f67c393cfbdef2.spv)) xác nhận shader đỉnh `nn::font` **CHỈ đọc `cb0[17]` = `st.sbuf[0][0]` (slot 0)**.
+- **Giải pháp (`v20`):**
+  - `exec.c` (`ui_gmem_prepare`): với `font_draw && stage == 0`, đặt `max_slot = st.sbuf[0][0].addr ? 1 : 0`.
+  - **Kết quả xác minh (`v20_verify2.log`):** **8/8 draw `snapped=1`** (`span = 384..1024 B`, `outptr=0`) cho cả off-screen `570×105` (`out=0`) lẫn full-screen `1920×1080` (`out=1`); quét 423 frame video chữ menu `0` frame mất/nháy chữ.
 
-### 4.3. Địa hình ở xa bị nhấp nháy (`v18`)
-- Nghi phạm #1: `LARECOMP_MIN_ANISO = 8.0` ở `textures.c:2312` ép lọc bất đẳng hướng 8× lên terrain tile atlas `5120×5120` (chỉ có viền 4-texel, cộng thêm SGSR1 EdgeDirection sharpening khi tắt AA) → gây nhấp nháy / lấp lánh mip ở góc nghiêng xa.
-- Đã hạ sàn `LARECOMP_MIN_ANISO` xuống **`4.0`** trong `v18`. Nếu sau `v18` địa hình xa vẫn còn chớp mảng lớn (khác với lấp lánh mip), nghi phạm #2 là `ROAA=2` (`inplace_nobreak` trên pass 8-color G-buffer khi `texture()` đọc lại attachment mà không có `inplace_barrier`).
+### 4.3. Ống nhòm / Zoom Purah Pad của Link lộ viền 2 bên trên màn 20:9 (`v20` — ĐÃ XỬ LÝ 100%!)
+- **Nguyên nhân gốc (`v19_scope.log`, `frame 1050`):**
+  - Purah Pad Scope dựng lớp che tối quanh khẩu độ tròn bằng 4 mảnh góc (`1364×540` + `556×540`, `x = 0`) và 4 mảnh viền ngoài (`1557×243` + `363×837`, `x = 0`), cộng thêm 2 dải chạm khắc đá Zonai trái/phải neo tại `x = ±960` (`h = 1080`, `w = 201/228` trái, `w = 149/173` phải). Không có mảnh nào thỏa điều kiện `f[132] >= 1919.5` ở `exec.c:5842`, nên 2 dải ảnh 3D bị lộ ở `x < -960` và `x > +960`.
+- **Giải pháp (`v20`):**
+  - `exec.c:5853`: phát hiện đúng 8 mảnh mask của Scope (`m[16..19] *= g`) và chỉ khi đang vẽ Scope trong frame đó (`scope_frame == pf`), đẩy 2 dải viền đá Zonai ra `m[19] *= g` (áp sát mép trái/phải màn 20:9 mà **không làm méo** họa tiết đá, tâm ngắm tròn, icon pin hay chữ!).
+  - **Kết quả xác minh (`v20_scope2.png`):** Kín 100% màn hình 20:9, không lộ viền, không ảnh hưởng màn hình Loading hay HUD thường.
 
-### 4.3. Các hiện tượng đồ họa đã kiểm chứng
-- **Vòng tròn tối đồng tâm trên bầu trời (`sky_ring_t16.png`):** Do ép AF 8× lên sampler `max_aniso == 1` của sky dome / atmosphere LUT. Đã sửa ở `v16` (`textures.c:2305`, chặn `d->max_aniso > 1.0f`).
-- **Viền sáng trên trụ đá (`pillar_edge_zoom4x.png`, `pillar_diff_map.png`):** Kiểm tra zoom 4× và diff 90 frame tĩnh xác nhận `0` pixel nhấp nháy — đó là hiệu ứng cel-rim lighting + half-res bloom nguyên bản của TOTK (chỉ vệt xéo bầu trời phía sau là do lỗi AF 8× đã sửa ở `v16`).
+### 4.4. Địa hình ở xa bị nhấp nháy & các hiện tượng đồ họa đã kiểm chứng
+- **Địa hình xa:** Đã hạ sàn `LARECOMP_MIN_ANISO` từ `8.0 → 4.0` (`textures.c:2312`, `v18`). Kiểm tra 3 frame lia camera liên tiếp (`v20_pan_3frames_distant.png`) và frame tĩnh (`v20_still_flicker_270.png`) xác nhận đảo trời, dãy núi xa, mây, thác nước hoàn toàn ổn định.
+- **Đổ bóng chữ màn hình Loading:** Kiểm tra zoom 2× (`v18_loading_text_zoom.png`) xác nhận bóng đổ dịch đều `2 px` xuống-phải xuyên suốt toàn chiều ngang màn hình — đây là thiết kế gốc của Nintendo TOTK, KHÔNG phải lỗi lệch widescreen.
+- **Vòng tròn tối đồng tâm trên bầu trời (`sky_ring_t16.png`):** Do ép AF 8× lên sampler `max_aniso == 1` của sky dome / atmosphere LUT. Đã sửa ở `v16` (`textures.c:2305`, chặn `d->max_aniso > 1.0f`) và xác minh biến mất 100% ở `v18_t36.png` & `v20_overworld2.png`.
+- **Viền sáng trên trụ đá (`pillar_edge_zoom4x.png`, `pillar_diff_map.png`):** Kiểm tra zoom 4× và diff 90 frame tĩnh xác nhận `0` pixel nhấp nháy — đó là hiệu ứng cel-rim lighting + half-res bloom nguyên bản của TOTK.
 
 ---
 
 ## 5. Hàng đợi Giai đoạn Tiếp theo (Open Items)
 
-1. **Xác minh thực tế `v17` trên Find X8:**
-   - Kiểm tra log `[font-bda]` + xem chữ hội thoại/mission còn nháy không.
-   - Kiểm tra khi máy chạm `SKIN 40 °C` có lùi êm về `30.4 FPS` thay vì tụt `17–20 FPS` không.
-   - Xác nhận vòng đen bầu trời đã hết 100%.
-2. **Giai đoạn 2 (`v18`) — Sửa viền lộ 2 bên khi mở Ống nhòm / Zoom Purah Pad của Link:**
-   - Nguyên nhân: `exec.c:5842` chỉ giãn `m[16..19] *= g` cho các pane `size >= 0x230 && f[132] >= 1919.5f && fabsf(f[19]) < 1.0f`. Khung viền tối của Purah Pad Scope dùng pane/mask khác điều kiện này nên bị giữ 16:9 ở giữa, để lộ cảnh 3D 20:9 ở 2 mép trái/phải.
-   - Cách xử lý: Bật `LARECOMP_LOG_UIPANE=1` / `LARECOMP_LOG_PANES=1` khi mở Scope để lấy chính xác `fs_hash` + kích thước pane viền đen → chỉ giãn lớp nền/vignette đen ra `g`, giữ nguyên vòng tâm ngắm tròn đều.
-3. **Giai đoạn 2 (`v18`) — Kiểm tra & sửa bóng chữ (drop shadow) ở màn hình Loading bị lệch:**
-   - Nguyên nhân nghi ngờ: `exec.c:5816` kiểm tra `f[1] == 0 && f[4] == 0 && size >= 0x80 && f[15] == 1.0f` khi thu hẹp UI 16:9 (`m[0..3] /= g`). Nếu chữ loading (nghiêng/italic hoặc `nn::font` `f[15] > 1.0f`) và bóng đổ đi qua 2 nhánh khác nhau (1 nhánh chia `g`, 1 nhánh không chia hoặc lệch offset theo `g`), bóng chữ sẽ bị đẩy lệch ngang so với chữ gốc.
-   - Cách xử lý: Chụp 1 frame loading + dump `LARECOMP_LOG_UIPANE=1` để đối chiếu ma trận chữ vs bóng chữ và căn khớp 100%.
+1. **Giai đoạn 4 — Diệt triệt để lỗi tụt về 17–21 FPS & SoC vọt 100 °C khi chơi nóng lâu ở 40 °C (`SKIN >= 40 °C`):**
+   - Đo benchmark 150s–180s có kiểm soát (`watts`, `p0/p4/p7 MHz`, `SKIN/SOC/BAT`, `FPS`, `wt`) để bóc tách:
+     1. Vòng xoáy ADPF khi nóng (`tl >= 2`: báo `actual > target` liên tục làm MediaTek `fpsgo` ép điện áp lên 100 °C → ColorOS cắt xung khẩn cấp xuống 17 FPS).
+     2. Affinity luồng game (`guest_mode = prio` đang cho luồng game chạy cả lên nhân prime X925 core 7) & số luồng ADPF (`max_extra = 16` đẩy 10 luồng lên boost đồng thời).
+     3. Đường cong nhiệt + `mode_ns` tối ưu để giữ **40.58 FPS** khi mát và **khóa cứng 30.43 FPS** bền bỉ khi nóng (KHÔNG BAO GIỜ rơi về 17–21 FPS hay chạm 100 °C SoC!).

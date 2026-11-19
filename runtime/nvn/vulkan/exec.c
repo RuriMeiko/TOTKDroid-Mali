@@ -5850,6 +5850,28 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                                 f[132], f[133]);
                         }
                     }
+                } else if (size >= 0x230 && g > 1.001f) {
+                    // TOTK Purah Pad Scope (zoom) builds its dark mask out of 4 aperture quadrants (1364x540 + 556x540)
+                    // and 4 outer frame panes (1557x243 + 363x837) centered at x=0, plus left/right Zonai stone border
+                    // strips anchored at x=+-960 (height 1080, width 201/228 left, 149/173 right). Without widening these,
+                    // raw 3D world strips leak past +-960 on 20:9 displays. Stretch the centered mask tiles to full width
+                    // and push the stone borders to +-960*g (keeping their artwork unstretched and the reticle centered).
+                    static uint64_t scope_frame = ~0ull;
+                    uint64_t pf = renderer_present_count();
+                    bool scope_mask = fabsf(f[19]) < 1.0f && (
+                        (fabsf(f[133] - 540.0f) < 1.0f && (
+                            (fabsf(f[132] - 1364.0f) < 1.0f && (fabsf(f[134] + 960.0f) < 1.0f || fabsf(f[134] + 404.0f) < 1.0f)) ||
+                            (fabsf(f[132] - 556.0f) < 1.0f && (fabsf(f[134] - 404.0f) < 1.0f || fabsf(f[134] + 960.0f) < 1.0f)))) ||
+                        (fabsf(f[132] - 1557.0f) < 1.0f && fabsf(f[133] - 243.0f) < 1.0f) ||
+                        (fabsf(f[132] - 363.0f) < 1.0f && fabsf(f[133] - 837.0f) < 1.0f));
+                    if (scope_mask) {
+                        scope_frame = pf;
+                        for (int i = 16; i < 20; i++) m[i] *= g;
+                    } else if (scope_frame == pf && fabsf(f[133] - 1080.0f) < 1.0f &&
+                               ((fabsf(f[19] + 960.0f) < 1.0f && f[132] >= 199.0f && f[132] <= 230.0f) ||
+                                (fabsf(f[19] - 960.0f) < 1.0f && f[132] >= 147.0f && f[132] <= 175.0f))) {
+                        m[19] *= g;
+                    }
                 }
                 m[23] += dy;
                 return ubo_span(c, size);
@@ -6611,8 +6633,22 @@ static void ui_gmem_prepare(int stage, const ShaderInfo *si, bool ui_or_font, bo
         if (font_cap < 16384ull) font_cap = 16384ull;
         if (font_cap > 131072ull) font_cap = 131072ull;
     }
+    uint32_t sbase = 0x110u + 0x100u * (stage == 1 ? 4u : 0u);
+    int max_slot = 16;
+    if (si->cbuf_size[0] > 0) {
+        if (si->cbuf_size[0] <= sbase) max_slot = 0;
+        else {
+            uint32_t ns = (si->cbuf_size[0] - sbase + 15u) / 16u;
+            if (ns < 16u) max_slot = (int)ns;
+        }
+    }
+    if (font_draw && stage == 0) {
+        // TOTK nn::font vertex shaders only read cb0[17] (st.sbuf[0][0], ~384-1024 B of glyph descriptors).
+        // Scanning slots 1..15 picks up stale 3D SSBO addresses hundreds of MB away in HEAP_BASE and blows past max_snap.
+        max_slot = st.sbuf[0][0].addr ? 1 : 0;
+    }
     uint64_t lo = ~0ull, hi = 0;
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < max_slot; i++) {
         uint64_t a = st.sbuf[stage][i].addr, sz = st.sbuf[stage][i].size;
         if (!a || !sz || a < HEAP_BASE || a - HEAP_BASE >= gmem_size) continue;
         if (font_cap && sz > font_cap) sz = font_cap;
@@ -6682,8 +6718,9 @@ static void ui_gmem_prepare(int stage, const ShaderInfo *si, bool ui_or_font, bo
             nlog++;
             uint32_t rw = st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->width : 0;
             uint32_t rh = st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->height : 0;
-            LOG("[font-bda] stage %d out=%d rt=%ux%u sbuf=%llx+%llu outside=%d snapped=%d\n",
-                stage, pass_is_out ? 1 : 0, rw, rh,
+            LOG("[font-bda] stage %d out=%d rt=%ux%u cb0=%u ns=%d s0=%llx+%llu span=%llx+%llu outptr=%d snapped=%d\n",
+                stage, pass_is_out ? 1 : 0, rw, rh, si->cbuf_size[0], max_slot,
+                (unsigned long long)st.sbuf[stage][0].addr, (unsigned long long)st.sbuf[stage][0].size,
                 (unsigned long long)(lo < hi ? lo : 0), (unsigned long long)(lo < hi ? hi - lo : 0),
                 outside_ptr ? 1 : 0, snapped ? 1 : 0);
         }
