@@ -2975,7 +2975,7 @@ static void begin_pass(void) {
     // Skipping their tile store saves Mali DRAM write-back bandwidth and heat with zero visual change.
     if (g_vk.store_op_none && g_cur_rec && ((const CmdRec *)g_cur_rec)->op != CMD_CLEAR_TEXTURE) {
         static int snone_off = -1;
-        if (snone_off < 0) snone_off = getenv("LARECOMP_VK_NO_STORE_NONE") && atoi(getenv("LARECOMP_VK_NO_STORE_NONE")) != 0;
+        if (snone_off < 0) snone_off = !(getenv("LARECOMP_VK_STORE_NONE") && atoi(getenv("LARECOMP_VK_STORE_NONE")) != 0);  // opt-in: the look-ahead guess lost tile contents (flicker: text, objects) on the Find X8
         if (!snone_off) {
             uint8_t lds[8];
             memcpy(lds, st.ds, 8);
