@@ -3722,6 +3722,7 @@ static void translate_program(void *arg) {
 
 #define PROG_TAB 16384
 static struct { uint64_t key; Prog *prog; } prog_tab[PROG_TAB];
+static _Atomic uint32_t prog_tab_gen;
 
 static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey) {
     if (!(np->stage_mask & 1) || !(np->stage_mask & 2)) return NULL;
@@ -3731,6 +3732,9 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey) {
     static uint64_t last_code[2];
     static ShaderKey last_vkey, last_fkey;
     static Prog *last_prog;
+    static uint32_t last_gen;
+    uint32_t cur_gen = atomic_load_explicit(&prog_tab_gen, memory_order_acquire);
+    if (last_gen != cur_gen) { last_prog = NULL; last_gen = cur_gen; }
     if (last_prog && np == last_np && last_code[0] == np->stages[0].code_addr && last_code[1] == np->stages[1].code_addr &&
         !memcmp(vkey, &last_vkey, sizeof *vkey) && !memcmp(fkey, &last_fkey, sizeof *fkey))
         return last_prog;
@@ -7035,6 +7039,16 @@ bool vk_prealloc_mali_heap(uint64_t *base_out, uint64_t *size_out) {
         gcopy_mode = false;
         gwin_mode = false;
         gmem_bda = bda;
+        // Evict any shaders translated before Mali BDA heap switched on (they were compiled in gcopy mode)
+        {
+            int evicted = 0;
+            for (int i = 0; i < PROG_TAB; i++)
+                if (prog_tab[i].key) { prog_tab[i].key = 0; prog_tab[i].prog = NULL; evicted++; }
+            if (evicted) {
+                atomic_fetch_add_explicit(&prog_tab_gen, 1, memory_order_release);
+                LOG("[vk] evicted %d pre-BDA shader program(s) on Mali BDA activation\n", evicted);
+            }
+        }
         *base_out = base;
         *size_out = sz;
         LOG("[vk] Mali BDA unified heap: %llu MB at %#llx (type %d flags %#x, %s, flush %s (%llu KB), bda %#llx, atom %llu)\n",

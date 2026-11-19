@@ -1424,7 +1424,7 @@ static struct {
     uint64_t last_slot, last_g; // the last game frame's vsync slot and its grid time
     bool resync;                // (the delay changed: the next frame takes a fresh slot)
     uint64_t no_lower_until;    // (after a raise the delay isn't lowered for a while: it went 49 <-> 66 ms every ~15 s)
-    uint32_t id, cooldown_id;
+    uint32_t id, cooldown_id, world_steady;
     int seen, late, early, logged;
 } pt;
 
@@ -1455,10 +1455,13 @@ static void present_timing_feedback(void) {
     VkPastPresentationTimingGOOGLE past[16];
     uint32_t n = 16;
     if (vkGetPastPresentationTimingGOOGLE(g_vk.dev, g_vk.swapchain, &n, past) < 0) return;
+    extern uint64_t vk_world_frame(void), vk_render_frame(void);
+    uint64_t wf = vk_world_frame(), rf = vk_render_frame();
+    bool in_world = wf && rf >= wf && rf - wf <= 3;
     for (uint32_t i = 0; i < n; i++) {
         if (!past[i].desiredPresentTime || !past[i].actualPresentTime) continue;
         if (past[i].actualPresentTime > pt.anchor) pt.anchor = past[i].actualPresentTime;
-        if (past[i].presentID <= pt.cooldown_id) continue;  // ignore pre-change / startup frames
+        if (!in_world || pt.world_steady < 60 || past[i].presentID <= pt.cooldown_id) continue;
         pt.seen++;
         // (a frame asks for half a refresh before its vsync slot - present_slot - so on time it shows refresh / 2
         // after that. The old test, half a refresh after an unaligned time, counted half the frames on time as late:
@@ -1471,9 +1474,27 @@ static void present_timing_feedback(void) {
             if (past[i].presentMargin < pt.min_margin) pt.min_margin = past[i].presentMargin;
         }
     }
+    if (!in_world) {
+        pt.world_steady = 0;
+        pt.seen = pt.late = pt.early = 0, pt.min_margin = ~0ull;
+        pt.cooldown_id = pt.id + 12;
+        return;
+    }
+    if (pt.world_steady < 60) {
+        pt.world_steady++;
+        pt.seen = pt.late = pt.early = 0, pt.min_margin = ~0ull;
+        pt.cooldown_id = pt.id + 12;
+        return;
+    }
+    uint64_t max_delay = 4 * pt.refresh;
+    if (max_delay > 50000000ull) {  // cap at <= 50 ms (49.3 ms @ 60 Hz, 32.9 ms @ 120 Hz; never 65.7 ms)
+        uint64_t cap = (50000000ull / pt.refresh) * pt.refresh;
+        if (cap < 2 * pt.refresh) cap = 2 * pt.refresh;
+        max_delay = cap;
+    }
     uint64_t prev = pt.delay;
-    if (pt.seen >= 24 && pt.late >= 3) {  // sustained lateness: add 1 refresh (up to 4) + cooldown in-flight presents
-        if (pt.delay < 4 * pt.refresh) pt.delay += pt.refresh;
+    if (pt.seen >= 24 && pt.late >= 3) {  // sustained lateness: add 1 refresh (up to max_delay) + cooldown in-flight presents
+        if (pt.delay < max_delay) pt.delay += pt.refresh;
         pt.no_lower_until = plat_now_ns() + 60000000000ull;
         pt.seen = pt.late = pt.early = 0, pt.min_margin = ~0ull;
         pt.cooldown_id = pt.id + 12;
@@ -1618,6 +1639,7 @@ uint64_t renderer_present_count(void) { return vk_async_on() && !vk_async_is_ren
 #else
 uint64_t renderer_present_count(void) { return total_frames; }
 #endif
+uint64_t vk_render_frame(void) { return __atomic_load_n(&total_frames, __ATOMIC_RELAXED); }
 uint64_t vk_frame_counter(void) { return g_frame_counter; }
 static float g_shot_crop[4] = {0, 0, 1, 1};
 static double last_fps_time;

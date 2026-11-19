@@ -343,31 +343,43 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
         static int settle_frames = -1, away_s = -1;
         if (settle_frames < 0) settle_frames = getenv("LARECOMP_LAG_SETTLE") ? atoi(getenv("LARECOMP_LAG_SETTLE")) : 15;
         if (away_s < 0) away_s = getenv("LARECOMP_LAG_AWAY_S") ? atoi(getenv("LARECOMP_LAG_AWAY_S")) : 15;
-        extern uint64_t vk_scene_frame(void), renderer_present_count(void);
+        extern uint64_t vk_scene_frame(void), vk_render_frame(void), renderer_present_count(void);
         static uint64_t world_since, away_since_ns, menu_resumed_at;
+        static int resume_need;
         static bool settled_once, was_paused;
-        uint64_t now = renderer_present_count(), seen = vk_scene_frame(), now_ns = plat_now_ns();
+        uint64_t now = renderer_present_count(), rnow = vk_render_frame(), seen = vk_scene_frame(), now_ns = plat_now_ns();
         bool in_menu = framepace_in_menu();
-        bool scene_active = seen && now - seen <= 1;
-        bool world = !framepace_on_title() && seen && (now - seen < 20) && !in_menu && scene_active;
+        // g_scene_frame is stamped with total_frames on the render thread; compare against vk_render_frame()
+        // so normal 1-2 frame async queue lead on g_game_frames never falsely trips !scene_active -> lag=0.
+        bool scene_active = seen && rnow >= seen && rnow - seen <= 1;
+        bool world = !framepace_on_title() && scene_active && !in_menu;
         if (!world) {
             if (settled_once) was_paused = true;
             if (!away_since_ns) away_since_ns = now_ns;
             if (world_since && !in_menu && now_ns - away_since_ns >= (uint64_t)away_s * 1000000000ull) {
+                int need = settle_frames < 45 ? 45 : settle_frames;
                 LOG("[synclag] off until the world has been back for %d frames (away %d s: title %d, scene %llu frames "
-                    "ago)\n", settle_frames, away_s, framepace_on_title(), (unsigned long long)(seen ? now - seen : 0));
+                    "ago)\n", need, away_s, framepace_on_title(), (unsigned long long)(seen && rnow >= seen ? rnow - seen : 0));
                 world_since = 0;
-                settled_once = false;
-                was_paused = false;
+                resume_need = need;
+                was_paused = true;
             }
         } else {
             away_since_ns = 0;
             if (!world_since) world_since = now;
-            if (was_paused) { menu_resumed_at = now; was_paused = false; }
+            if (was_paused) {
+                menu_resumed_at = now;
+                if (!resume_need) resume_need = settle_frames;
+                was_paused = false;
+            }
             if (!settled_once && now - world_since >= BOOT_SETTLE) settled_once = true;
+            if (menu_resumed_at && now - menu_resumed_at >= (uint64_t)resume_need) {
+                menu_resumed_at = 0;
+                resume_need = 0;
+            }
         }
         if (!world_since || !world || (!settled_once && now - world_since < BOOT_SETTLE) ||
-            (menu_resumed_at && now - menu_resumed_at < (uint64_t)settle_frames))
+            (menu_resumed_at && now - menu_resumed_at < (uint64_t)resume_need))
             lag = 0;
     }
     extern int vk_ab(const char *what);
