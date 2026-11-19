@@ -4193,7 +4193,7 @@ static VkResult make_graphics_pipeline(const PipeKey *k, VkShaderModule vs_mod, 
 // LARECOMP_AOT_PIPELINES=0: off; LARECOMP_AOT_MAX=<n>: cap pre-warmed pipelines (default 2500 on >=11 GB RAM).
 #define AOT_MAGIC      0x544F4150u
 #define AOT_PROG_MAGIC 0x52504F41u
-#define AOT_VER        3u  // 3: program key also hashes the constant region; env flags carry the build id
+#define AOT_VER        4u  // 4: BDA shaders read heap base/size dynamically via GHeapAddr (ASLR-invariant)
 #define AOT_CAP        3000
 #define AOT_TAB        8192  // power of 2
 #define AOT_PROG_CAP   2048
@@ -4274,6 +4274,10 @@ static uint64_t aot_prog_key_hash(const Prog *p) {
     h = hash_words(h, &p->vkey, sizeof p->vkey);
     uint32_t mode = translator_mode_word();  // (copy mode / placed heap / cbwin / int64: other GLSL)
     h = hash_words(h, &mode, sizeof mode);
+    if (!gmem_bda) {  // (non-BDA shaders bake HEAP_BASE/HEAP_MAX into GLSL literals)
+        uint64_t hrange[2] = {HEAP_BASE, HEAP_MAX};
+        h = hash_words(h, hrange, sizeof hrange);
+    }
     ShaderKey fk = p->fkey;
     fk.vs_out_mask = 0;
     h = hash_words(h, &fk, sizeof fk);
@@ -6210,7 +6214,7 @@ static void *heap_move_map(VkDeviceMemory mem, uint64_t mapped, uint64_t size) {
     LOG("[vk] game memory through the driver's map: moved from %p to %llx\n", q, (unsigned long long)HEAP_BASE);
     return p;
 }
-static bool gaddr_write(uint64_t a);
+static bool gaddr_write(uint64_t a, uint64_t base, uint64_t size);
 
 // Turnip (VK_EXT_map_memory_placed): the guest heap *is* GPU memory. When the game sets its heap size (kernel.c
 // SetHeapSize, before it writes there), host-visible device memory is mapped over the heap's range at HEAP_BASE itself
@@ -6480,7 +6484,7 @@ placed_ahb:  // (MEMFD_FAILED: the heap as an Android hardware buffer)
     if (bda && gmem_bda_wanted(size)) {
         VkBufferDeviceAddressInfo di = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = buf};
         uint64_t a = vkGetBufferDeviceAddress(g_vk.dev, &di);
-        if (a && gaddr_write(a)) gmem_bda = a;
+        if (a && gaddr_write(a, HEAP_BASE, HEAP_MAX)) gmem_bda = a;
     }
     // (no pointer, and the heap past a storage buffer's reach: draws get windows of it, gwin_prepare - BOTW's way,
     // which reaches only the storage buffers bound to the draw; by pointer every access reaches the whole heap)
@@ -6521,11 +6525,12 @@ static bool gmem_bda_wanted(uint64_t size) {
     return size > g_vk.props.limits.maxStorageBufferRange;
 }
 
-// The heap's device address for the shaders (binding GMEM_BUFFER_INDEX: GHeapAddr { uvec2 a; }), in a small buffer of
-// its own that lives as long as the device: a reset's new heap only rewrites it
+// The heap's device address, guest base and size for the shaders (binding GMEM_BUFFER_INDEX:
+// GHeapAddr { uvec2 a; uvec2 base; uvec2 size; }), in a small buffer of its own that lives as long as the device:
+// a reset's or ASLR relocation's new heap only rewrites it so translated BDA shaders stay ASLR-invariant
 static VkBuffer gaddr_buf;
 static VmaAllocation gaddr_mem;
-static bool gaddr_write(uint64_t a) {
+static bool gaddr_write(uint64_t a, uint64_t base, uint64_t size) {
     static uint32_t *ptr;
     if (!gaddr_buf) {
         VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 256, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
@@ -6540,11 +6545,15 @@ static bool gaddr_write(uint64_t a) {
     }
     ptr[0] = (uint32_t)a;
     ptr[1] = (uint32_t)(a >> 32);
+    ptr[2] = (uint32_t)base;
+    ptr[3] = (uint32_t)(base >> 32);
+    ptr[4] = (uint32_t)size;
+    ptr[5] = (uint32_t)(size >> 32);
     vmaFlushAllocation(g_vk.vma, gaddr_mem, 0, VK_WHOLE_SIZE);
     return true;
 }
 
-static VkDescriptorBufferInfo gaddr_info(void) { return (VkDescriptorBufferInfo){gaddr_buf, 0, 16}; }
+static VkDescriptorBufferInfo gaddr_info(void) { return (VkDescriptorBufferInfo){gaddr_buf, 0, 32}; }
 
 bool vk_mali_bda_heap_wanted(void) {
     const char *e = getenv("LARECOMP_MALI_BDA_HEAP");
@@ -6920,7 +6929,7 @@ bool vk_prealloc_mali_heap(uint64_t *base_out, uint64_t *size_out) {
                        (base + sz <= GUEST_LO || base >= GUEST_STATIC_HI);
         VkBufferDeviceAddressInfo di = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = buf};
         uint64_t bda = addr_ok ? vkGetBufferDeviceAddress(g_vk.dev, &di) : 0;
-        if (!addr_ok || !bda || !gaddr_write(bda)) {
+        if (!addr_ok || !bda || !gaddr_write(bda, base, sz)) {
             LOG("[vk] Mali BDA heap: mapping %#llx (%llu MB) unusable (39bit/disjoint/bda), trying smaller\n",
                 (unsigned long long)base, (unsigned long long)(sz >> 20));
             vkUnmapMemory(g_vk.dev, mem);
@@ -8912,7 +8921,7 @@ void vk_exec_reset(void) {
         gcopy_mode = !g_vk.host_import && !getenv("LARECOMP_VK_NO_GCOPY");  // (until the next heap is placed: vk_heap_place)
     } else {
         gmem_tried = 0;
-        if (gmem_bda) gaddr_write(gmem_bda);
+        if (gmem_bda) gaddr_write(gmem_bda, HEAP_BASE, HEAP_MAX);
         mali_inv_head = mali_inv_tail = 0;
         atomic_store_explicit(&mali_inv_pending, 0, memory_order_release);
     }

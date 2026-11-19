@@ -1366,7 +1366,22 @@ static void gmem_open(Ctx *c, int a, bool wide, int64_t off) {
     if (a == RZ) sprintf(addr, "ulong(%lld)", (long long)off);
     else if (wide) sprintf(addr, "((ulong(%s) << 32 | ulong(%s)) + ulong(%lld))", R(a + 1), R(a), (long long)off);
     else sprintf(addr, "(ulong(%s) + ulong(%lld))", R(a), (long long)off);
-    if (c->glsl && maxwell_no_int64) {
+    if (c->glsl && maxwell_gmem_bda) {
+        // Read guest heap base & size from GHeapAddr (binding GMEM_BUFFER_INDEX) so translated GLSL/SPIR-V is
+        // invariant across ASLR heap relocation (e.g. Mali BDA unified heap) and safely reusable by AOT caches.
+        if (maxwell_no_int64) {
+            if (maxwell_gmem_size > 0x100000000ull) fail(c, "32-bit shader heap exceeds 4 GiB");
+            const char *lo = a == RZ ? "0u" : R(a);
+            const char *hi = a != RZ && wide ? R(a + 1) : "0u";
+            sp(&c->body, "    { uint ac; uint al = uaddCarry(%s, 0x%08xu, ac); uint ah = %s + 0x%08xu + ac; "
+                "uint ga = al - gheap_.base.x; uint gh = ah - gheap_.base.y - uint(al < gheap_.base.x); "
+                "bool ok = gh == 0u && (gheap_.size.y != 0u || ga < gheap_.size.x);\n",
+                lo, (uint32_t)off, hi, off < 0 ? 0xFFFFFFFFu : 0u);
+        } else {
+            sp(&c->body, "    { ulong ga = %s - (ulong(gheap_.base.y) << 32 | ulong(gheap_.base.x)); "
+                "bool ok = ga < (ulong(gheap_.size.y) << 32 | ulong(gheap_.size.x));\n", addr);
+        }
+    } else if (c->glsl && maxwell_no_int64) {
         // Keep the full high word until after signed offset addition and base subtraction.
         // Only the checked heap-relative offset is 32-bit (the guest heap is at most 3.25 GiB).
         if (maxwell_gmem_size > 0x100000000ull) fail(c, "32-bit shader heap exceeds 4 GiB");
@@ -3354,7 +3369,7 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         info->gmem_bda = true;
         sp(&s, "layout(buffer_reference, std430, buffer_reference_align = 4) %sbuffer GHeap { uint w[]; };\n",
            c->uses_gmem_store ? "" : "readonly ");
-        sp(&s, "layout(std430, set = %d, binding = %d) readonly buffer GHeapAddr { uvec2 a; } gheap_;\n", set,
+        sp(&s, "layout(std430, set = %d, binding = %d) readonly buffer GHeapAddr { uvec2 a; uvec2 base; uvec2 size; } gheap_;\n", set,
            GMEM_BUFFER_INDEX);
         sp(&s, "#define gmem_ GHeap(gheap_.a)\n");
     } else if (info->uses_gmem)
