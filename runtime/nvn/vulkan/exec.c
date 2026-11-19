@@ -11270,6 +11270,18 @@ static void post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *src
     vk_end_rendering(cb);
 }
 
+// Hardware textureLod + textureGather SGSR1 on Mali-G925 (replaces 20 texelFetch + clamp + mix per pixel);
+// software texelFetch remains the default on Turnip/Adreno where A2B10G10R10 textureGather had artifacts.
+static const char *sgsr1_shader(void) {
+    static int hw = -1;
+    if (hw < 0) {
+        bool mali_g925 = g_vk.props.vendorID == 0x13B5 && strstr(g_vk.props.deviceName, "G925") != NULL;
+        hw = env_flag("LARECOMP_SGSR1_HW", mali_g925);
+        LOG("[post] sgsr1 sampler: %s\n", hw ? "hardware (textureLod+textureGather)" : "software (texelFetch)");
+    }
+    return hw ? "sgsr1_hw.frag" : "sgsr1.frag";
+}
+
 // The view the present samples: the game image, or its anti-aliased / upscaled version. ow x oh: the whole image's
 // size in the window (its crop is drawn into the viewport).
 static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, double oh_d) {
@@ -11324,7 +11336,7 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
         TexBackend *o = post_image(3, ow, oh, VK_FORMAT_R8G8B8A8_UNORM);
         float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh};
         VkImageView si[3] = {v};
-        post_pass(cb, "sgsr1.frag", si, 1, o, ps, false);
+        post_pass(cb, sgsr1_shader(), si, 1, o, ps, false);
         v = post_view(o);
     } else if (fsr) {
         float iw = (float)b->width, ih = (float)b->height;
@@ -11392,7 +11404,7 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
         gp_mark(cb, "scene upscale %ux%u -> %ux%u: %s", b->width, b->height, ow, oh, mode == UPSCALE_SGSR1 ? "sgsr1" : "easu");
         if (mode == UPSCALE_SGSR1) {
             float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh};
-            post_pass(cb, "sgsr1.frag", in, 1, o, ps, false);
+            post_pass(cb, sgsr1_shader(), in, 1, o, ps, false);
         } else {
             TexBackend *e = post_image(5, ow, oh, b->format);
             float pe[8] = {iw / ow, ih / oh, 0.5f * iw / ow - 0.5f, 0.5f * ih / oh - 0.5f, iw, ih};
