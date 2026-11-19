@@ -1220,15 +1220,18 @@ static void android_create_surface(struct ANativeWindow *aw) {
 #include <android/native_window.h>
 #include <dlfcn.h>
 int vk_between_fps(void);
+static int vk_between_fps_cap(void);
 static void android_frame_rate(struct ANativeWindow *aw) {
     static struct ANativeWindow *asked_aw;
     static float asked = -1;
+    bool ps = plat_power_save_poll();
     int mode = g_settings.fps_mode;
-    float want = mode == 4 && vk_between_fps() != 30 ? (float)vk_between_fps() : 0.0f;
+    int cap = vk_between_fps_cap();
+    float want = mode == 4 && !ps && cap != 30 ? (float)cap : 0.0f;
     bool fg = false;
     extern int vk_fg_state(void);
     if (vk_fg_state() > 0) {  // (1 generating, 2 waiting, 3 no refresh left)
-        int base = mode == 1 ? 30 : mode == 3 ? 20 : mode == 4 ? vk_between_fps() : 60;
+        int base = mode == 1 ? 30 : mode == 3 ? 20 : mode == 4 ? (ps ? 30 : cap) : 60;
         int mult = g_settings.lsfg_mult < 2 ? 2 : g_settings.lsfg_mult > 4 ? 4 : g_settings.lsfg_mult;
         want = (float)(base * mult), fg = true;
     }
@@ -1419,7 +1422,7 @@ static _Atomic uint64_t g_display_refresh_ns;
 uint64_t vk_display_refresh_ns(void) { return atomic_load_explicit(&g_display_refresh_ns, memory_order_relaxed); }
 
 static struct {
-    uint64_t refresh, delay, min_margin;
+    uint64_t refresh, delay, min_margin, next_rc;
     uint64_t anchor;            // the latest vsync seen (a frame's actual present time): the display's phase
     uint64_t last_slot, last_g; // the last game frame's vsync slot and its grid time
     bool resync;                // (the delay changed: the next frame takes a fresh slot)
@@ -1438,10 +1441,11 @@ void vk_present_timing_reset(void) {
     if (vkGetRefreshCycleDurationGOOGLE &&
         vkGetRefreshCycleDurationGOOGLE(g_vk.dev, g_vk.swapchain, &rc) == VK_SUCCESS && rc.refreshDuration) {
         pt.refresh = rc.refreshDuration;
+        atomic_store_explicit(&g_display_refresh_ns, pt.refresh, memory_order_relaxed);
     } else {
         pt.refresh = 8333333;
+        atomic_store_explicit(&g_display_refresh_ns, 0, memory_order_relaxed);
     }
-    atomic_store_explicit(&g_display_refresh_ns, pt.refresh, memory_order_relaxed);
     pt.delay = 2 * pt.refresh;
     pt.min_margin = ~0ull;
     pt.cooldown_id = 12;  // skip startup / first-frame shader compile transients
@@ -1449,41 +1453,43 @@ void vk_present_timing_reset(void) {
         pt.refresh / 1e6, 1e9 / (double)pt.refresh, pt.delay / 1e6);
 }
 
+// Periodically re-check the display refresh cycle (1 Hz): on LTPO Android panels the display switches dynamically
+// between 60 Hz (16.43 ms, e.g. Battery Saver or settings cap), 120 Hz (8.21 ms), or native 40 Hz (25.0 ms).
+static void vk_refresh_cycle_poll(void) {
+    if (!g_display_timing || !g_vk.swapchain || !vkGetRefreshCycleDurationGOOGLE) return;
+    if (!pt.refresh) vk_present_timing_reset();
+    uint64_t now = plat_now_ns();
+    if (now < pt.next_rc) return;
+    pt.next_rc = now + 1000000000ull;
+    VkRefreshCycleDurationGOOGLE rc = {0};
+    if (vkGetRefreshCycleDurationGOOGLE(g_vk.dev, g_vk.swapchain, &rc) != VK_SUCCESS ||
+        rc.refreshDuration < 4000000ull || rc.refreshDuration > 26500000ull)
+        return;
+    int64_t diff = (int64_t)rc.refreshDuration - (int64_t)pt.refresh;
+    if (diff < 0) diff = -diff;
+    if (diff > 500000 || !vk_display_refresh_ns()) {
+        uint64_t old_r = pt.refresh;
+        pt.refresh = rc.refreshDuration;
+        atomic_store_explicit(&g_display_refresh_ns, pt.refresh, memory_order_relaxed);
+        uint64_t max_d = 4 * pt.refresh;
+        if (max_d > 50000000ull) {
+            uint64_t cap = (50000000ull / pt.refresh) * pt.refresh;
+            max_d = cap < 2 * pt.refresh ? 2 * pt.refresh : cap;
+        }
+        pt.delay = 2 * pt.refresh;
+        if (pt.delay > max_d) pt.delay = max_d;
+        pt.resync = true;
+        pt.seen = pt.late = pt.early = 0, pt.min_margin = ~0ull;
+        pt.cooldown_id = pt.id + 12;
+        LOG("[vk] display timing: refresh %.2f -> %.2f ms (%.2f Hz), delay %.1f ms\n",
+            old_r / 1e6, pt.refresh / 1e6, 1e9 / (double)pt.refresh, pt.delay / 1e6);
+    }
+}
+
 static void present_timing_feedback(void) {
     if (!pt.refresh) vk_present_timing_reset();
     if (!pt.refresh || !vkGetPastPresentationTimingGOOGLE) return;
-    // Periodically re-check the display refresh cycle: on LTPO Android panels the display may boot at 60 Hz
-    // (16.43 ms) and step up to 120 Hz (8.21 ms) once ANativeWindow_setFrameRate requests 40/120 fps.
-    if (vkGetRefreshCycleDurationGOOGLE) {
-        static uint64_t next_rc;
-        uint64_t now = plat_now_ns();
-        if (now >= next_rc) {
-            next_rc = now + 1000000000ull;
-            VkRefreshCycleDurationGOOGLE rc = {0};
-            if (vkGetRefreshCycleDurationGOOGLE(g_vk.dev, g_vk.swapchain, &rc) == VK_SUCCESS &&
-                rc.refreshDuration >= 4000000ull && rc.refreshDuration <= 25000000ull) {
-                int64_t diff = (int64_t)rc.refreshDuration - (int64_t)pt.refresh;
-                if (diff < 0) diff = -diff;
-                if (diff > 500000) {
-                    uint64_t old_r = pt.refresh;
-                    pt.refresh = rc.refreshDuration;
-                    atomic_store_explicit(&g_display_refresh_ns, pt.refresh, memory_order_relaxed);
-                    uint64_t max_d = 4 * pt.refresh;
-                    if (max_d > 50000000ull) {
-                        uint64_t cap = (50000000ull / pt.refresh) * pt.refresh;
-                        max_d = cap < 2 * pt.refresh ? 2 * pt.refresh : cap;
-                    }
-                    pt.delay = 2 * pt.refresh;
-                    if (pt.delay > max_d) pt.delay = max_d;
-                    pt.resync = true;
-                    pt.seen = pt.late = pt.early = 0, pt.min_margin = ~0ull;
-                    pt.cooldown_id = pt.id + 12;
-                    LOG("[vk] display timing: refresh %.2f -> %.2f ms (%.2f Hz), delay %.1f ms\n",
-                        old_r / 1e6, pt.refresh / 1e6, 1e9 / (double)pt.refresh, pt.delay / 1e6);
-                }
-            }
-        }
-    }
+    vk_refresh_cycle_poll();
     VkPastPresentationTimingGOOGLE past[16];
     uint32_t n = 16;
     if (vkGetPastPresentationTimingGOOGLE(g_vk.dev, g_vk.swapchain, &n, past) < 0) return;
@@ -1588,6 +1594,7 @@ void vk_frame_end(const char *shot_path) {
 #ifdef __ANDROID__
     VkPresentTimeGOOGLE ptime;
     VkPresentTimesInfoGOOGLE ptinfo;
+    if (g_display_timing && g_vk.swapchain) vk_refresh_cycle_poll();
     if (g_display_timing && (frame_is_game || g_gen_desired_ns)) {
         uint64_t now = plat_now_ns(), g = g_frame_grid_ns;
         // (only a grid time from the frame cap, and a recent one: menus, loading and other modes go out at once)
@@ -2335,6 +2342,36 @@ bool vk_adreno_7xx_8xx(const char *name) {
     return n >= 700 && n < 900;
 }
 bool vk_inplace_reads_on(int setting) { return setting < 0 ? vk_adreno_7xx_8xx(g_vk.props.deviceName) : setting != 0; }
+// Panel hardware capability for mode 4 (40/45 fps), independent of live Battery Saver / 60 Hz lock so
+// android_frame_rate() can request 40 fps on 120 Hz LTPO panels without getting trapped in a 60 Hz cold-boot loop.
+static int vk_between_fps_cap(void) {
+    static int cached;
+    int c = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (c > 0) return c;
+    SDL_DisplayID did = window ? SDL_GetDisplayForWindow(window) : SDL_GetPrimaryDisplay();
+    const SDL_DisplayMode *m = did ? SDL_GetCurrentDisplayMode(did) : NULL;
+    float cur_hz = m ? m->refresh_rate : 0, max_hz = cur_hz;
+    int nmodes = 0;
+    SDL_DisplayMode **modes = did ? SDL_GetFullscreenDisplayModes(did, &nmodes) : NULL;
+    if (modes) {
+        for (int i = 0; i < nmodes; i++)
+            if (modes[i] && modes[i]->refresh_rate > max_hz) max_hz = modes[i]->refresh_rate;
+        SDL_free(modes);
+    }
+    extern float plat_display_max_hz(void);
+    float jmax = plat_display_max_hz();
+    if (jmax > max_hz) max_hz = jmax;
+    int f = max_hz > 110 ? 40 : max_hz > 80 ? 45 : max_hz > 50 ? 30 : 45;
+    if (max_hz > 0) {
+        __atomic_store_n(&cached, f, __ATOMIC_RELAXED);
+        LOG("[vk] Frame rate 40 / 45 panel cap: %d fps (cur %.0f Hz, max %.0f Hz, %d modes)\n", f, cur_hz, max_hz, nmodes);
+    }
+    return f;
+}
+
+// Live effective target for mode 4 (40/45 fps) — lock-free atomic reads (safe from render, game, and ADPF threads).
+// Automatically falls back to smooth 30 fps (60 / 2, zero 3:2 judder) while Android Battery Saver is on or while
+// the active display refresh is locked near 60 Hz, and switches seamlessly back to 40/45 fps at 120/90/40 Hz.
 int vk_between_fps(void) {
     static int env = -1;
     if (env < 0) {
@@ -2342,29 +2379,29 @@ int vk_between_fps(void) {
         env = e && atoi(e) > 0 ? atoi(e) : 0;
     }
     if (env) return env;
-    static int fps = 45;
-    static uint64_t next;
-    uint64_t now = SDL_GetTicksNS();
-    if (now >= next) {
-        next = now + 1000000000ull;
-        SDL_DisplayID did = window ? SDL_GetDisplayForWindow(window) : SDL_GetPrimaryDisplay();
-        const SDL_DisplayMode *m = did ? SDL_GetCurrentDisplayMode(did) : NULL;
-        float cur_hz = m ? m->refresh_rate : 0, max_hz = cur_hz;
-        int nmodes = 0;
-        SDL_DisplayMode **modes = did ? SDL_GetFullscreenDisplayModes(did, &nmodes) : NULL;
-        if (modes) {
-            for (int i = 0; i < nmodes; i++)
-                if (modes[i] && modes[i]->refresh_rate > max_hz) max_hz = modes[i]->refresh_rate;
-            SDL_free(modes);
-        }
-        extern float plat_display_max_hz(void);
-        float jmax = plat_display_max_hz();
-        if (jmax > max_hz) max_hz = jmax;
-        int f = max_hz > 110 ? 40 : max_hz > 80 ? 45 : max_hz > 50 ? 30 : 45;
-        if (f != fps) LOG("[vk] Frame rate 40 / 45: %d fps (cur %.0f Hz, max %.0f Hz, %d modes)\n", f, cur_hz, max_hz, nmodes);
-        fps = f;
+    int cap = vk_between_fps_cap();
+    int f = cap;
+    bool ps = plat_power_save();
+    uint64_t refr = vk_display_refresh_ns();
+    if (ps) {
+        f = 30;
+    } else if (refr >= 4000000ull && refr <= 26500000ull) {
+        if (refr <= 9090909ull) f = 40;        // > 110 Hz (120/144/165 Hz -> 40 fps, div 3)
+        else if (refr <= 12195121ull) f = 45;  // > 82 Hz (90 Hz -> 45 fps, div 2)
+        else if (refr <= 13513513ull) f = 40;  // > 74 Hz (80 Hz -> 40 fps, div 2)
+        else if (refr <= 20833333ull) f = 30;  // 48..74 Hz (60 Hz lock -> 30 fps, div 2, zero 3:2 judder)
+        else f = cap >= 40 ? 40 : 30;          // 37.7..48 Hz (native 40 Hz LTPO -> 40 fps, div 1)
     }
-    return fps;
+    static int last_logged;
+    int prev = __atomic_load_n(&last_logged, __ATOMIC_RELAXED);
+    if (f != prev && __atomic_compare_exchange_n(&last_logged, &prev, f, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        if (refr)
+            LOG("[vk] Frame rate 40 / 45 active: %d fps (refresh %.2f ms / %.2f Hz, power_save=%d, cap=%d)\n",
+                f, refr / 1e6, 1e9 / (double)refr, ps ? 1 : 0, cap);
+        else
+            LOG("[vk] Frame rate 40 / 45 active: %d fps (power_save=%d, cap=%d)\n", f, ps ? 1 : 0, cap);
+    }
+    return f;
 }
 
 static bool g_lrz_at_start = true;

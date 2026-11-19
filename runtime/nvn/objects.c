@@ -1705,7 +1705,15 @@ NVN(nvnWindowGetPresentInterval) { RET(WIN->interval); }
 bool rt_fps60(void) {
     static int env = -2;
     if (env == -2) env = getenv("LARECOMP_FPS60") ? atoi(getenv("LARECOMP_FPS60")) : -1;
-    return env >= 0 ? env != 0 : g_game_version == GAME_V_143 && g_settings.fps_mode != 1 && g_settings.fps_mode != 3;
+    if (env >= 0) return env != 0;
+    if (g_game_version != GAME_V_143 || g_settings.fps_mode == 1 || g_settings.fps_mode == 3) return false;
+#ifdef __ANDROID__
+    if (g_settings.fps_mode == 4) {
+        extern int vk_between_fps(void);
+        return vk_between_fps() > 30;
+    }
+#endif
+    return true;
 }
 
 // TOTK cutscenes: some of their timing counts frames, so above 30 fps they played fast. tools/patches.py marks the
@@ -1899,6 +1907,13 @@ static void totk_auto_present(uint64_t now) {
 int64_t rt_frame_ticks(int64_t ticks) {
     if (!g_settings.fps_mode) return ticks;
     if (g_settings.fps_mode == 4) {
+#ifdef __ANDROID__
+        extern int vk_between_fps(void);
+        if (vk_between_fps() <= 30) {
+            const int64_t cap = 19200000ll * 185 / 100 / 60;
+            return ticks > cap ? cap : ticks;
+        }
+#endif
         const int64_t cap = 19200000ll * 90 / 100 / 60;
         return ticks > cap ? cap : ticks;
     }
@@ -2250,7 +2265,7 @@ NVN(nvnQueuePresentTexture) {
             if (grid) {
                 extern uint64_t vk_display_refresh_ns(void);
                 uint64_t refr = vk_display_refresh_ns();
-                if (refr >= 4000000ull && refr <= 25000000ull) {
+                if (refr >= 4000000ull && refr <= 26500000ull) {
                     uint64_t denom = (uint64_t)want_fps * refr;
                     uint64_t mult = (1000000000ull + denom / 2) / denom;
                     if (mult < 1) mult = 1;
@@ -2262,7 +2277,7 @@ NVN(nvnQueuePresentTexture) {
                 previous = 0;
                 last_period = period;
                 static int nlog;
-                if (nlog++ < 12)
+                if (nlog++ < 32)
                     LOG("[pace] grid: mode %d target %d fps -> period %.2f ms (%.2f fps)\n",
                         mode, want_fps, period / 1e6, 1e9 / (double)period);
             }

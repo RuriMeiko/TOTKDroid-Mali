@@ -115,6 +115,8 @@ void plat_adpf_stats(PlatAdpfStats *out);
 // pinned to the fastest cores (platform/android.c)
 void plat_thread_unpin(void);
 void plat_render_follow_clock(void);  // (Android: the render thread on the cores clocked higher now)
+bool plat_power_save(void);           // cached Android PowerManager.isPowerSaveMode() (lock-free)
+bool plat_power_save_poll(void);      // 1 Hz JNI poll on render thread
 #endif
 #endif
 

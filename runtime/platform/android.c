@@ -1661,7 +1661,14 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
     }
     if (!target_override_us) {
         int fm = __atomic_load_n(&g_settings.fps_mode, __ATOMIC_RELAXED);
-        uint64_t mode_ns = fm == 1 ? 33333333ull : fm == 3 ? 50000000ull : fm == 4 ? 25000000ull : 0;
+        extern int vk_between_fps(void);
+        uint64_t mode_ns = 0;
+        if (fm == 1) mode_ns = 33333333ull;
+        else if (fm == 3) mode_ns = 50000000ull;
+        else if (fm == 4) {
+            int bfps = vk_between_fps();
+            mode_ns = 1000000000ull / (uint64_t)(bfps > 0 ? bfps : 40);
+        }
         if (target_ns < mode_ns) target_ns = mode_ns;
     }
     int eff_margin = margin_pct;
@@ -1970,4 +1977,53 @@ float plat_display_max_hz(void) {
     if (act && env) (*env)->DeleteLocalRef(env, act);
     if (best > 0.0f) __atomic_store_n(&cached_mhz, (int)(best * 1000.0f + 0.5f), __ATOMIC_RELAXED);
     return best;
+}
+
+// Query Android PowerManager.isPowerSaveMode() via JNI (1 Hz poll from render thread; lock-free cached read).
+// Allows mode 4 (40/45 fps) to drop cleanly to 30 fps (60/2) when Battery Saver locks the display to 60 Hz,
+// and immediately wake 120 Hz / 40 fps when Battery Saver is turned off — without requiring an APK rebuild.
+static int g_power_save;
+bool plat_power_save(void) { return __atomic_load_n(&g_power_save, __ATOMIC_RELAXED) != 0; }
+bool plat_power_save_poll(void) {
+    static int env_ov = -2;
+    if (env_ov == -2) {
+        const char *e = getenv("LARECOMP_POWER_SAVE");
+        env_ov = e && *e ? (atoi(e) != 0 ? 1 : 0) : -1;
+    }
+    if (env_ov >= 0) {
+        __atomic_store_n(&g_power_save, env_ov, __ATOMIC_RELAXED);
+        return env_ov != 0;
+    }
+    static uint64_t next_ns;
+    static int last_logged = -1;
+    uint64_t now = plat_now_ns();
+    if (now < next_ns) return plat_power_save();
+    next_ns = now + 1000000000ull;
+    int ps = __atomic_load_n(&g_power_save, __ATOMIC_RELAXED);
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (env && act && (*env)->PushLocalFrame(env, 16) == 0) {
+        jclass ac = (*env)->GetObjectClass(env, act);
+        jmethodID m_svc = ac ? (*env)->GetMethodID(env, ac, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;") : NULL;
+        jstring s_pwr = m_svc ? (*env)->NewStringUTF(env, "power") : NULL;
+        jobject pm = (m_svc && s_pwr) ? (*env)->CallObjectMethod(env, act, m_svc, s_pwr) : NULL;
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); pm = NULL; }
+        if (pm) {
+            jclass pmc = (*env)->GetObjectClass(env, pm);
+            jmethodID m_ps = pmc ? (*env)->GetMethodID(env, pmc, "isPowerSaveMode", "()Z") : NULL;
+            if (m_ps) {
+                jboolean b = (*env)->CallBooleanMethod(env, pm, m_ps);
+                if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+                else ps = b ? 1 : 0;
+            }
+        }
+        (*env)->PopLocalFrame(env, NULL);
+    }
+    if (act && env) (*env)->DeleteLocalRef(env, act);
+    __atomic_store_n(&g_power_save, ps, __ATOMIC_RELAXED);
+    if (ps != last_logged) {
+        last_logged = ps;
+        LOG("[android] power save mode: %s\n", ps ? "on (60 Hz -> 30 fps fallback)" : "off");
+    }
+    return ps != 0;
 }

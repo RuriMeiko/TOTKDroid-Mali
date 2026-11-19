@@ -333,3 +333,19 @@ Bài học:
 - Ảnh chụp autotest không có chữ / UI → không bắt được lỗi mất chữ. Cần một ảnh chụp ở màn có HUD / hội thoại.
 - Đổi đồng thời hoá (bỏ lock) phải rà cả trạng thái mà lock đó bảo vệ, không chỉ biến static.
 - Cache lưu kết quả dịch phải băm mọi thứ ảnh hưởng tới kết quả (input, cài đặt runtime, phiên bản bộ dịch).
+
+## 15. Wave 17 / v14–v15 (2026-11-19 đêm, nhánh `wip/aot-prewarm-v3`, mục tiêu 40.58 FPS gốc + đồ hoạ sắc nét)
+
+Mọi thay đổi đều được A/B đo thực tế trên OPPO Find X8 (`Mali-G925 r49p1`, `2400x1120 -> 2760x1256`, `scene_scale=1.20`, `sgsr1`, VRS/FP16/thermal_res TẮT), kiểm tra ảnh chụp thực tế và commit từng bước:
+
+| Commit | Thay đổi | Kết quả đo thực tế trên Find X8 |
+|---|---|---|
+| `32a17fd` | **Sửa gốc 100% lỗi mất chữ Warm AOT:** đọc động `gheap_.base`/`gheap_.size` qua `GHeapAddr` (binding 17) thay vì đóng cứng `HEAP_BASE` trong SPIR-V + `AOT_VER=4` | 3/3 lần mở lại warm AOT qua 3 địa chỉ ASLR khác nhau (`0x5f01200000` / `0x5f01c00000` / `0x5f01800000`): chữ Title Screen sắc nét 100%, warm pre-warm 54–100 ms |
+| `c12811b` | **Sửa nhận diện 120 Hz LTPO** qua JNI `plat_display_max_hz()` + re-query `vkGetRefreshCycleDurationGOOGLE()` mỗi 1s | Khắc phục `SDL_GetFullscreenDisplayModes() = 0 modes` khiến mode 4 bị tụt về 30 fps khi màn khởi động ở 60 Hz |
+| `215243b` | **SGSR1 hardware sampler (`textureLod + textureGather`)** trên Mali-G925 (`LARECOMP_SGSR1_HW`, mặc định bật trên G925) | `[gpuprof]` upscale `2400x1120 -> 2760x1256` (`A2B10G10R10`): `0.832 → 0.652 ms` (**-21.6%**), nét 100% không lấm tấm |
+| `3d9d0d7` | **ROAA=2 + `inplace_nobreak` chọn lọc CHỈ cho pass `ncolor >= 8`** trên Mali-G925 (`LARECOMP_VK_RASTER_ORDER=2`) | `fbbreaks/2s`: `740 → 210` (**-71.6%**); GPU pass 8-color: `7.055 → 5.238 ms` (**-1.82 ms / -25.8%**); skin peak `42.9 → 41.1 °C` (**-1.8 °C**), CPU/GPU peak `89 → 68 °C` (**-21 °C**); đồ họa overworld sạch 100% |
+| `854a63f` | **Sửa lỗi chữ giật giật hội thoại + mission** (`vc_flush` snapshot CPU khi `sync_lag=1` + snapshot vertex/index UI ngay tại `draw()` trong `pass_is_out`) + sửa bug `descriptor_plan` bỏ sót `UNIFORM_BUFFER_DYNAMIC` + bỏ `memset(cbw_patch)` thừa mỗi draw | Snapshot UI tốn `0.0 MB` copy phụ; tổng CPU render thread `~16.5 ms/frame` (dư cho `24.64 ms` của 40.58 FPS); `skin_peak 40.8 °C`, crash 0 |
+| `8256407` | **SGSR1 `UseEdgeDirection` (Qualcomm) + nâng sàn AF 8×** trên Mali-G925 (`LARECOMP_SGSR1_EDGE`, `LARECOMP_MIN_ANISO=8`) | Viền chéo công trình/cây cối ở xa mượt hơn, giảm răng cưa, mặt đất/vách đá góc nghiêng sắc nét hơn; tổng GPU frame `[gpuprof]` `29.09 ms`, không mờ HUD |
+| *(v15)* | **Tự động lùi 30.43 FPS (`60 ÷ 2`) khi bật Tiết kiệm pin (`PowerManager.isPowerSaveMode()`) hoặc màn khóa 60 Hz ↔ tự lên 40.58 FPS (`120 ÷ 3`) khi màn 120 Hz** (`platform/android.c`, `device.c`, `objects.c`) | Không cần build lại APK (`hotlib` 100%), ADPF tự hạ target về `33.3 ms` khi tiết kiệm pin, loại bỏ bug làm tròn `mult=1` ở 60.00 Hz và bug jitter ±2 µs reset grid |
+
+- Lib triển khai trên máy: `android/out/libmain-v15.so`. Bundle dự phòng: `~/TOTKDroid_KEEP_wip-aot-prewarm-v3.bundle`.
