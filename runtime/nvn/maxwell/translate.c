@@ -22,25 +22,27 @@
 
 #include "shader.h"
 
-uint64_t maxwell_gmem_base, maxwell_gmem_size;
-bool maxwell_gmem_map_all;
-bool maxwell_gmem_bda;
-bool maxwell_no_int64;
-unsigned maxwell_subgroup_stages = ~0u;
-bool maxwell_gmem_miss_log;
-unsigned maxwell_gmem_miss_stages = ~0u;
+// (per translating thread: exec.c sets them before each translation from the runtime's state at that moment -
+// one shared copy set once froze the copy-mode globals of before the heap was placed, for every shader after)
+__thread uint64_t maxwell_gmem_base, maxwell_gmem_size;
+__thread bool maxwell_gmem_map_all;
+__thread bool maxwell_gmem_bda;
+__thread bool maxwell_no_int64;
+__thread unsigned maxwell_subgroup_stages = ~0u;
+__thread bool maxwell_gmem_miss_log;
+__thread unsigned maxwell_gmem_miss_stages = ~0u;
 #define GMISS_ON(st) (maxwell_gmem_miss_log && (maxwell_gmem_miss_stages >> (st) & 1u))
-bool maxwell_brx_window;
-bool maxwell_static_stacks;
-bool maxwell_structured;
-bool maxwell_struct_skips = true;  // (structure: forward jumps out of a region as guarded skips; LARECOMP_NO_STRUCT_SKIPS)
-bool maxwell_gfind_cache = true;  // (gfind: the last range found first; LARECOMP_NO_GFIND_CACHE)
-bool maxwell_no_switch;
-bool maxwell_no_local_struct;
-bool maxwell_native_half;
-bool maxwell_fp16_alu;
-bool maxwell_fast_minmax;
-bool maxwell_cb_window;
+__thread bool maxwell_brx_window;
+__thread bool maxwell_static_stacks;
+__thread bool maxwell_structured;
+__thread bool maxwell_struct_skips = true;  // (structure: forward jumps out of a region as guarded skips; LARECOMP_NO_STRUCT_SKIPS)
+__thread bool maxwell_gfind_cache = true;  // (gfind: the last range found first; LARECOMP_NO_GFIND_CACHE)
+__thread bool maxwell_no_switch;
+__thread bool maxwell_no_local_struct;
+__thread bool maxwell_native_half;
+__thread bool maxwell_fp16_alu;
+__thread bool maxwell_fast_minmax;
+__thread bool maxwell_cb_window;
 const uint8_t *maxwell_dbg_code;
 uint32_t maxwell_dbg_pc;
 int maxwell_dbg_reg;

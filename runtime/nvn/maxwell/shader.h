@@ -96,59 +96,59 @@ typedef struct {
 #define GMAP_MAX 32  // ranges in the table (GMap { uvec4 gmap[GMAP_MAX + 1]; }: [i] = addr lo, addr hi, size, word offset;
                      // [GMAP_MAX].x = count). 32: a draw's own ranges and the 16 learned ones (vulkan/exec.c gres_learn)
                      // - at 16 they overflowed after loads, and the draw fell back to the CPU copying it all (BOTW #89)
-extern uint64_t maxwell_gmem_base, maxwell_gmem_size;
+extern __thread uint64_t maxwell_gmem_base, maxwell_gmem_size;
 // (GLSL) every stage's global memory through the GMap table, not only compute: set by a backend that can't wrap the
 // guest heap in a buffer (Android: no VK_EXT_external_memory_host; vulkan/exec.c copies the bound ranges instead)
-extern bool maxwell_gmem_map_all;
+extern __thread bool maxwell_gmem_map_all;
 // (GLSL; Android, the heap placed in GPU memory) global memory through a buffer reference to the heap instead of the
 // GMem storage buffer, whose range a driver may cap far below the heap (Turnip on Adreno 7xx: 128 MB). Binding
 // GMEM_BUFFER_INDEX then holds the heap's device address: `readonly buffer GHeapAddr { uvec2 a; }`.
-extern bool maxwell_gmem_bda;
+extern __thread bool maxwell_gmem_bda;
 // Vulkan drivers without shaderInt64: preserve address/carry semantics using 32-bit words.
-extern bool maxwell_no_int64;
+extern __thread bool maxwell_no_int64;
 // (GLSL) the stages (1 << STAGE_*) where VOTE, SHFL and the lane ids use subgroup operations; elsewhere, as in vertex
 // shaders, each invocation is one lane by itself. The driver's VkPhysicalDeviceSubgroupProperties: Turnip on Adreno
 // 6xx has them in compute only (#8). Default: all.
-extern unsigned maxwell_subgroup_stages;
+extern __thread unsigned maxwell_subgroup_stages;
 // (diagnostics, Android copy mode) a mapped access outside the table records its heap offset at the end of the gfast_
 // buffer (the arena: exec.c) instead of reading the heap binding, which isn't there
-extern bool maxwell_gmem_miss_log;
-extern unsigned maxwell_gmem_miss_stages;  // (the stages that log: bit = STAGE_*; a store in a shader costs - Adreno)
+extern __thread bool maxwell_gmem_miss_log;
+extern __thread unsigned maxwell_gmem_miss_stages;  // (the stages that log: bit = STAGE_*; a store in a shader costs - Adreno)
 #define GMISS_WORD ((128u << 20) / 4u - 1024u)  // (the arena's last 4 KB: count, then up to 64 offsets)
 // ... through a binding of their own, writable (GMiss: those 4 KB): the arena (GFast) stays readonly in a shader that
 // only reads - writable, Adreno's fast read path was gone (the lit pass ~4x slower per pixel)
 #define GMISS_BUFFER_INDEX 22
 // A BRX (jump table) labels only the instructions up to the join pushed before it, not the whole shader (set by the
 // Android backend: Adreno's compiler turns every label into a block boundary)
-extern bool maxwell_brx_window;
+extern __thread bool maxwell_brx_window;
 // (GLSL) SSY / PBK / PCNT targets resolved while translating: SYNC / BRK / CONT jump to constants, and the state
 // machine has no stack arrays (48 dynamically indexed words: registers or scratch memory on a mobile GPU). Shaders
 // where a target isn't the same on every path keep the stacks. Set by the Android backend.
-extern bool maxwell_static_stacks;
+extern __thread bool maxwell_static_stacks;
 // (GLSL, with maxwell_static_stacks) shaders with branches as if / else / for instead of the `switch (pc)` state
 // machine when their control flow allows it (translate.c structure()). Set by the Android backend.
-extern bool maxwell_structured;
-extern bool maxwell_struct_skips;  // (structure: forward jumps out of a region as guarded skips)
-extern bool maxwell_gfind_cache;  // (gfind: the last range found first)
+extern __thread bool maxwell_structured;
+extern __thread bool maxwell_struct_skips;  // (structure: forward jumps out of a region as guarded skips)
+extern __thread bool maxwell_gfind_cache;  // (gfind: the last range found first)
 // (maxwell_structured) no GLSL switch for a jump table: such a shader keeps its state machine (Qualcomm's compiler)
-extern bool maxwell_no_switch;
+extern __thread bool maxwell_no_switch;
 // (maxwell_structured) a shader with local memory keeps its state machine (Qualcomm's compiler crashed on one)
-extern bool maxwell_no_local_struct;
+extern __thread bool maxwell_no_local_struct;
 // (GLSL) fragment and compute shaders convert halves with unpackHalf2x16 instead of the bitwise h2f (vertex shaders
 // keep it: NVIDIA ran math after unpacked halves in fp16, and depth passes disagreed). Set by the Android backend.
-extern bool maxwell_native_half;
+extern __thread bool maxwell_native_half;
 // (GLSL, fragment only) execute SM53 half-precision vector ops (HADD2/HMUL2/HFMA2) natively in f16vec2 using
 // GL_EXT_shader_explicit_arithmetic_types_float16 (2x ALU throughput and half register pressure on Mali-G925).
-extern bool maxwell_fp16_alu;
+extern __thread bool maxwell_fp16_alu;
 // (GLSL vertex / fragment) the game cbufs indexed with a register (3..16) read up to 64 of their 16-byte rows from a
 // patch buffer when the draw says so - `uniform CBP { uvec4 cbp_m; uvec4 cbp[64]; };` at CBPATCH_BUFFER_INDEX: cbp_m.x
 // the cbuf (index + 1, 0: none), .y its first row there, .z how many. The runtime binds such a buffer in place and
 // copies only the rows the game rewrites between draws (vulkan/exec.c cbwin_bind).
-extern bool maxwell_cb_window;
+extern __thread bool maxwell_cb_window;
 #define CBPATCH_BUFFER_INDEX 23
 // (GLSL) fmin / fmax / saturate as GLSL min / max / clamp: the GPU returns the non-NaN operand and saturates NaN to 0
 // (Adreno, as D3D requires) - what the NaN-testing helpers do. Set by the Android backend.
-extern bool maxwell_fast_minmax;
+extern __thread bool maxwell_fast_minmax;
 // Debug: when translating the shader whose code starts at maxwell_dbg_code, output register
 // maxwell_dbg_reg as captured after the instruction at maxwell_dbg_pc (greyscale, all targets).
 extern const uint8_t *maxwell_dbg_code;

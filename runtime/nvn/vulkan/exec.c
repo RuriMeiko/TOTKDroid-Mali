@@ -3555,44 +3555,85 @@ static bool qcom_no_switch(void) {
 static bool cbwin_wanted(void);  // (below gmem_placed)
 #endif
 
-static void init_maxwell_globals(void) {
-    static _Atomic int done;
-    if (atomic_load_explicit(&done, memory_order_acquire)) return;
-    pthread_mutex_lock(&translate_lock);
-    if (!atomic_load_explicit(&done, memory_order_relaxed)) {
-        maxwell_gmem_base = HEAP_BASE;
-        maxwell_gmem_size = HEAP_MAX;
-#ifdef __ANDROID__
-        maxwell_no_int64 = !g_vk.shader_int64 || g_settings.shader_int32 || getenv("LARECOMP_VK_INT32") != NULL;
-        maxwell_subgroup_stages = g_vk.subgroup_stages;
-        maxwell_gmem_map_all = gcopy_mode || gwin_mode;
-        maxwell_gmem_bda = gmem_bda != 0;
-        maxwell_gmem_miss_log = gcopy_mode && !getenv("LARECOMP_NO_GMISS");
-        if (getenv("LARECOMP_GMISS_STAGES"))  // (a test: which stages log misses - 1 vertex, 2 fragment, 32 compute)
-            maxwell_gmem_miss_stages = (unsigned)strtoul(getenv("LARECOMP_GMISS_STAGES"), NULL, 0);
-        maxwell_brx_window = !getenv("LARECOMP_BRX_ALL_LABELS");
-        maxwell_static_stacks = !getenv("LARECOMP_DYN_STACKS");
-        maxwell_structured = structure_on();
-        maxwell_struct_skips = !getenv("LARECOMP_NO_STRUCT_SKIPS");
-        maxwell_gfind_cache = !getenv("LARECOMP_NO_GFIND_CACHE");
-        maxwell_no_switch = qcom_no_switch();
-        maxwell_no_local_struct = qcom_no_switch() && !getenv("LARECOMP_QCOM_LOCAL");
-        maxwell_native_half = !getenv("LARECOMP_BITWISE_HALF");
-        {
-            const char *fe = getenv("LARECOMP_FP16_ALU");
-            maxwell_fp16_alu = g_vk.shader_float16 && fe && atoi(fe) != 0;  // opt-in: keep exact FP32 math by default
-        }
-        maxwell_fast_minmax = !getenv("LARECOMP_SAFE_MATH");
-        maxwell_cb_window = cbwin_wanted();
-#endif
-        atomic_store_explicit(&done, 1, memory_order_release);
+// The translator's settings (translate.c, per translating thread): set before every translation from the runtime's
+// state then. The copy-mode ones change when the heap is placed (vk_heap_place: copy mode -> the Mali BDA heap) - set
+// once at the first translation, they stayed copy mode for every shader after when that came first, and those shaders
+// read global memory through tables the runtime no longer binds (TOTK: lighting wrong, text gone - by timing, so one
+// run in two). The environment's switches are read once.
+static struct {
+    bool int32_env, brx_all, dyn_stacks, no_skips, no_gfind, qcom_local, bitwise_half, fp16, safe_math, no_gmiss;
+    bool gmiss_stages_set;
+    unsigned gmiss_stages;
+} tenv;
+static pthread_once_t tenv_once = PTHREAD_ONCE_INIT;
+static void tenv_read(void) {
+    tenv.int32_env = getenv("LARECOMP_VK_INT32") != NULL;
+    tenv.brx_all = getenv("LARECOMP_BRX_ALL_LABELS") != NULL;
+    tenv.dyn_stacks = getenv("LARECOMP_DYN_STACKS") != NULL;
+    tenv.no_skips = getenv("LARECOMP_NO_STRUCT_SKIPS") != NULL;
+    tenv.no_gfind = getenv("LARECOMP_NO_GFIND_CACHE") != NULL;
+    tenv.qcom_local = getenv("LARECOMP_QCOM_LOCAL") != NULL;
+    tenv.bitwise_half = getenv("LARECOMP_BITWISE_HALF") != NULL;
+    const char *fe = getenv("LARECOMP_FP16_ALU");
+    tenv.fp16 = fe && atoi(fe) != 0;  // opt-in: keep exact FP32 math by default
+    tenv.safe_math = getenv("LARECOMP_SAFE_MATH") != NULL;
+    tenv.no_gmiss = getenv("LARECOMP_NO_GMISS") != NULL;
+    if (getenv("LARECOMP_GMISS_STAGES")) {  // (a test: which stages log misses - 1 vertex, 2 fragment, 32 compute)
+        tenv.gmiss_stages_set = true;
+        tenv.gmiss_stages = (unsigned)strtoul(getenv("LARECOMP_GMISS_STAGES"), NULL, 0);
     }
-    pthread_mutex_unlock(&translate_lock);
 }
+
+#ifdef __ANDROID__
+static bool gmiss_log_on(void) {  // (the runtime's side of maxwell_gmem_miss_log)
+    pthread_once(&tenv_once, tenv_read);
+    return gcopy_mode && !tenv.no_gmiss;
+}
+// What of the runtime's state the translated GLSL depends on (AOT program keys: a program translated in copy mode
+// isn't one for the placed heap)
+static uint32_t translator_mode_word(void) {
+    pthread_once(&tenv_once, tenv_read);
+    bool no_i64 = !g_vk.shader_int64 || g_settings.shader_int32 || tenv.int32_env;
+    return (gcopy_mode ? 1u : 0u) | (gwin_mode ? 2u : 0u) | (gmem_bda ? 4u : 0u) | (cbwin_wanted() ? 8u : 0u) |
+           (no_i64 ? 16u : 0u) | (gmiss_log_on() ? 32u : 0u);
+}
+#endif
+
+static void init_maxwell_globals(void) {
+    pthread_once(&tenv_once, tenv_read);
+    maxwell_gmem_base = HEAP_BASE;
+    maxwell_gmem_size = HEAP_MAX;
+#ifdef __ANDROID__
+    maxwell_no_int64 = !g_vk.shader_int64 || g_settings.shader_int32 || tenv.int32_env;
+    maxwell_subgroup_stages = g_vk.subgroup_stages;
+    maxwell_gmem_map_all = gcopy_mode || gwin_mode;
+    maxwell_gmem_bda = gmem_bda != 0;
+    maxwell_gmem_miss_log = gmiss_log_on();
+    if (tenv.gmiss_stages_set) maxwell_gmem_miss_stages = tenv.gmiss_stages;
+    maxwell_brx_window = !tenv.brx_all;
+    maxwell_static_stacks = !tenv.dyn_stacks;
+    maxwell_structured = structure_on();
+    maxwell_struct_skips = !tenv.no_skips;
+    maxwell_gfind_cache = !tenv.no_gfind;
+    maxwell_no_switch = qcom_no_switch();
+    maxwell_no_local_struct = qcom_no_switch() && !tenv.qcom_local;
+    maxwell_native_half = !tenv.bitwise_half;
+    maxwell_fp16_alu = g_vk.shader_float16 && tenv.fp16;
+    maxwell_fast_minmax = !tenv.safe_math;
+    maxwell_cb_window = cbwin_wanted();
+#endif
+}
+
+#ifdef __ANDROID__
+static uint64_t aot_prog_key_hash(const Prog *p);  // (below)
+#endif
 
 static void translate_program(void *arg) {
     Prog *p = arg;
     init_maxwell_globals();
+#ifdef __ANDROID__
+    if (p->prog_key_hash) p->prog_key_hash = aot_prog_key_hash(p);  // (the mode it's translated in now: the AOT record's key)
+#endif
     p->vi = maxwell_translate_bounded((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0], STAGE_VERTEX, &p->vkey);
     if (p->vi->msl) {
         p->fkey.vs_out_mask = p->vi->out_mask;
@@ -4196,6 +4237,8 @@ static uint64_t aot_prog_key_hash(const Prog *p) {
     uint64_t meta[4] = {p->cmax[0], p->const_bytes[0], p->cmax[1], p->const_bytes[1]};
     h = hash_words(h, meta, sizeof meta);
     h = hash_words(h, &p->vkey, sizeof p->vkey);
+    uint32_t mode = translator_mode_word();  // (copy mode / placed heap / cbwin / int64: other GLSL)
+    h = hash_words(h, &mode, sizeof mode);
     ShaderKey fk = p->fkey;
     fk.vs_out_mask = 0;
     h = hash_words(h, &fk, sizeof fk);
@@ -7683,7 +7726,7 @@ static bool gres_prepare(const GcRange *r, int m, bool store) {
             memset(stat_gres_fail, 0, sizeof stat_gres_fail);
         }
     }
-    if (maxwell_gmem_miss_log) {  // the accesses outside the tables lately: learned (and logged with LARECOMP_GMISS)
+    if (gmiss_log_on()) {  // the accesses outside the tables lately: learned (and logged with LARECOMP_GMISS)
         static uint64_t calls, last_frame;
         if (++calls % 256 == 0 && renderer_present_count() - last_frame >= 30) {
             last_frame = renderer_present_count();
@@ -9554,7 +9597,7 @@ static void draw_(CmdRec *r, bool indexed) {
     for (int i = 0; i < st.nattrib; i++) vkey.attr_kind[i] = (uint8_t)attr_kind(st.attrib[i] & 0xFF);
     for (int i = 0; i < st.rt.ncolor; i++) if (st.rt.color[i]) fkey.rt_kind[i] = (uint8_t)rt_kind(rt_format(i));
 #ifdef __ANDROID__
-    if (maxwell_gmem_miss_log)  // (copy mode: early depth tests for the shaders that log misses - ShaderKey)
+    if (gmiss_log_on())  // (copy mode: early depth tests for the shaders that log misses - ShaderKey)
         fkey.no_ds_write = !st.rt.depth || !((st.ds[0] && st.ds[1]) || (st.ds[3] && ((st.stencil_mask[0] | st.stencil_mask[1]) & 0xFF)));
 #endif
     {   // The fragment shader's NVN control byte +0x718, in the 0x880-byte sections (TOTK's; the size word at +0x20 says
