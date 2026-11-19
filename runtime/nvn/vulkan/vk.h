@@ -203,5 +203,7 @@ VkShaderModule vk_compile_glsl(const char *src, int stage, const char *name);  /
 VkShaderModule vk_builtin_shader(const char *name);  // internal shaders (clear, copy, present)
 
 // ---- device / window (device.c)
+int vk_roaa_mode(void);
 bool vk_roaa_on(void);
+bool vk_roaa_for(uint32_t ncolor);
 void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h);

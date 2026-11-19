@@ -64,7 +64,7 @@ static VkRenderPass make_rp(const RpKey *k) {
     }
     VkSubpassDescription sp = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = k->ncolor,
                                .pColorAttachments = cr, .pDepthStencilAttachment = &dr};
-    if (vk_roaa_on()) {
+    if (vk_roaa_for(k->ncolor)) {
         if (g_vk.roaa_color && k->ncolor) sp.flags |= VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT;
         if (g_vk.roaa_depth && k->depth) sp.flags |= VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_DEPTH_ACCESS_BIT_EXT;
         if (g_vk.roaa_stencil && k->stencil) sp.flags |= VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_STENCIL_ACCESS_BIT_EXT;

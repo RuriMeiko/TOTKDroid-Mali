@@ -4144,7 +4144,7 @@ static VkResult make_graphics_pipeline(const PipeKey *k, VkShaderModule vs_mod, 
     VkRenderPass crp = vk_rp_compat(k->ncolor, k->color, k->depth, k->stencil, ms.rasterizationSamples);
     VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                                               .attachmentCount = k->ncolor, .pAttachments = cba};
-    if (crp && vk_roaa_on()) {
+    if (crp && vk_roaa_for(k->ncolor)) {
         if (g_vk.roaa_color && k->ncolor) cb.flags |= VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT;
         if (g_vk.roaa_depth && k->depth != VK_FORMAT_UNDEFINED)
             ds.flags |= VK_PIPELINE_DEPTH_STENCIL_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_DEPTH_ACCESS_BIT_EXT;
@@ -4235,11 +4235,12 @@ static uint32_t aot_env_flags(void) {
     bool safe_math = getenv("LARECOMP_SAFE_MATH") != NULL;
     bool dyn_off = getenv("LARECOMP_NO_DYN_UBO") != NULL;
     // (the translator / runtime build: a cache written by another build may hold GLSL this one would not make)
-    uint32_t build = (uint32_t)hash_words(0xcbf29ce484222325ull, __DATE__ __TIME__, sizeof __DATE__ __TIME__) << 11;
+    uint32_t build = (uint32_t)hash_words(0xcbf29ce484222325ull, __DATE__ __TIME__, sizeof __DATE__ __TIME__) << 12;
+    int roaa = vk_roaa_mode();
     return build | (g_vk.dyn_render ? 1u : 0u) | (g_vk.eds ? 2u : 0u) | (g_vk.eds2 ? 4u : 0u) |
-           (g_vk.fsr_pipe ? 8u : 0u) | (vk_roaa_on() ? 16u : 0u) | (fp16 ? 32u : 0u) |
+           (g_vk.fsr_pipe ? 8u : 0u) | ((roaa & 1) ? 16u : 0u) | (fp16 ? 32u : 0u) |
            (no_i64 ? 64u : 0u) | (bit_half ? 128u : 0u) | (safe_math ? 256u : 0u) |
-           (dyn_off ? 512u : 0u) | (structure_on() ? 1024u : 0u);
+           (dyn_off ? 512u : 0u) | (structure_on() ? 1024u : 0u) | ((roaa & 2) ? 2048u : 0u);
 }
 
 static uint64_t pipe_pod_hash(const PipeKey *k) {
@@ -5212,13 +5213,25 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
                     int si = -1;
                     for (int k = 0; k < 8; k++) if (snap_tex[k] == t) si = k;
                     if (si < 0 || !snap_ok[si]) {
-                        static int inplace_nobreak = -1;
+                        static int inplace_nobreak = -1, inplace_barrier = -1;
                         if (inplace_nobreak < 0) {
                             const char *nb = getenv("LARECOMP_VK_INPLACE_NOBREAK");
-                            inplace_nobreak = nb && atoi(nb) != 0 && !g_vk.dyn_render && vk_roaa_on();
+                            inplace_nobreak = (nb ? atoi(nb) != 0 : vk_roaa_mode() == 2) && !g_vk.dyn_render && vk_roaa_on();
+                            inplace_barrier = env_flag("LARECOMP_VK_INPLACE_BARRIER", false);
                         }
-                        if (!inplace_nobreak && in_pass && !st.rt_dirty && (pass_written & bit))
-                            st.rt_dirty = true, stat_inplace_breaks++, prof_dirty[0]++;
+                        bool nobreak = inplace_nobreak && vk_roaa_for((uint32_t)st.rt.ncolor);
+                        if (in_pass && !st.rt_dirty && (pass_written & bit)) {
+                            if (!nobreak)
+                                st.rt_dirty = true, stat_inplace_breaks++, prof_dirty[0]++;
+                            else if (inplace_barrier) {
+                                VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                                      .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                                      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT};
+                                vkCmdPipelineBarrier(vk_cmd(), VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                                     VK_DEPENDENCY_BY_REGION_BIT, 1, &mb, 0, NULL, 0, NULL);
+                            }
+                        }
                         if (si < 0) { static int rr; si = rr++ & 7; snap_tex[si] = t; }
                         snap_ok[si] = true, snap_any = true;
                         snap_fb_dirty[si] = false;

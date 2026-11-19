@@ -1629,14 +1629,22 @@ void vk_frame_end(const char *shot_path) {
     }
 }
 
-// Spec-compliant pixel dependency ordering on tile GPUs (Mali-G925); gated for A/B via LARECOMP_VK_RASTER_ORDER=0/1.
-bool vk_roaa_on(void) {
-    static int on = -1;
-    if (on < 0) {
+// Spec-compliant pixel dependency ordering on tile GPUs (Mali-G925);
+// gated for A/B via LARECOMP_VK_RASTER_ORDER=0 (off), 1 (all passes), 2 (only ncolor >= 8 feedback passes).
+int vk_roaa_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
         const char *e = getenv("LARECOMP_VK_RASTER_ORDER");
-        on = g_vk.roaa_color && e && atoi(e) != 0;
+        bool mali_g925 = g_vk.props.vendorID == 0x13B5 && strstr(g_vk.props.deviceName, "G925") != NULL;
+        int v = e ? atoi(e) : (mali_g925 ? 2 : 0);
+        mode = g_vk.roaa_color && (v == 1 || v == 2) ? v : 0;
     }
-    return on;
+    return mode;
+}
+bool vk_roaa_on(void) { return vk_roaa_mode() != 0; }
+bool vk_roaa_for(uint32_t ncolor) {
+    int m = vk_roaa_mode();
+    return m == 1 || (m == 2 && ncolor >= 8);
 }
 
 void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h) {
