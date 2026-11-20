@@ -126,15 +126,12 @@ cd /home/ruri-meiko/TOTKDroid && git bundle create ~/TOTKDroid_KEEP_wip-aot-prew
 
 ## 5. Trạng thái Triển khai Hiện tại (2026-11-20 sáng)
 
-- **Hotlib đang cài sẵn trên Find X8:** `android/out/libmain-v22.so` (`3.69 MB`, đã đẩy bằng `--push-lib` và chạy pre-warm AOT sẵn — mở game chơi ngay không khựng biên dịch!).
-- **Cài đặt đồ họa đang áp dụng (`totkrecompandroid.ini`):** `frame_rate = 45` (Mode 4: **40.58 FPS** khi mát / **30.43 FPS** khi nóng ≥40 °C hoặc bật Tiết kiệm pin), `scene_scale = 1.20` (`2400×1120 → 2760×1256`), `upscaler = sgsr1` (`UseEdgeDirection` + HW sampler), `antialias = off`, `resolution = 1x`, `aspect = unlocked`. VRS / FP16 / thermal_res đều TẮT.
-- **Tất cả 6 hạng mục đã hoàn tất & kiểm chứng 100%:**
-  1. ✅ **40 °C không còn tụt 17–21 FPS** (`ADPF_GPU` + tách `SyncWait` + `GUEST_X4` + giảm luồng ADPF động `6→4→2` + `warm1` 37 °C).
-  2. ✅ **Hết 100% nháy chữ hội thoại / nhiệm vụ** (`nn::font` `max_slot = 1`, 8/8 `snapped=1`).
-  3. ✅ **Ống nhòm Purah Pad Scope full 20:9 không lộ viền** (viền đá Zonai áp sát 2 mép không méo).
-  4. ✅ **Địa hình xa ổn định, không nhấp nháy** (`MIN_ANISO = 4.0`, kiểm chứng frame-by-frame tĩnh & lia camera).
-  5. ✅ **Xóa sạch vòng đen bầu trời** (`d->max_aniso > 1.0f`).
-  6. ✅ **Xác minh đổ bóng chữ Loading screen** (đều `2 px` xuống-phải toàn màn — thiết kế gốc Nintendo, không lệch).
-- **Gợi ý mở rộng tương lai (tùy chọn):**
-  - Nếu chơi lâu trong phòng nóng >32 °C hoặc vừa sạc nhanh vừa chơi, có thể thử quạt sò tản nhiệt để giữ `SKIN < 40 °C` và khóa **40.58 FPS** vĩnh viễn!
-  - Log chẩn đoán nâng cao (tắt mặc định để logcat sạch): `LARECOMP_LOG_FONT_BDA=1`, `LARECOMP_LOG_MALI_FLUSH=1`, `LARECOMP_LOG_ADPF=1`.
+- **Hotlib đang chạy trên Find X8:** `android/out/libmain-v24.so` (`3.69 MB`, ống nhòm 1:1 tròn + dải `#0B131E` + bóng chữ 1:1).
+- **Hotlib mới đã build sẵn trên PC (chờ lệnh user đẩy lên máy):** `android/out/libmain-v25.so` (`3.69 MB`, sha256 `730f6f4496f8a83e`, **Giai đoạn 7 — Tối ưu Mali-G925 miễn phí & an toàn cho 30/40/60 FPS**):
+  1. **`FP16_ALU` native cho lệnh half gốc của Switch (`HADD2/HMUL2/HFMA2`) trên Fragment Shader (`exec.c`, mặc định bật trên Mali-G925, `LARECOMP_FP16_ALU=0` để tắt A/B):** KHÔNG đụng FP32, Vertex hay Depth (`translate.c:3310`); đã khóa vào cả `translator_mode_word()` lẫn `aot_env_flags()`.
+  2. **Gỡ `NoContraction` phòng thủ trên Fragment & Compute (`shaders.c:152`, giữ nguyên `NoContraction` bắt buộc cho `STAGE_VERTEX`, `LARECOMP_VK_FRAG_NC=1` để bật lại A/B):** Khớp hành vi upstream TOTKDroid, tách riêng khóa SPIR-V disk cache (`0x3333...`) và `aot_env_flags()` (`bit 12`).
+  3. **`VK_ATTACHMENT_STORE_OP_NONE` chế độ 1 — CHỈ áp cho Depth/Stencil read-only (`exec.c:3015`, mặc định `1` trên Mali-G925, `LARECOMP_VK_STORE_NONE=0/1/2`):** Tuyệt đối không đụng color attachment (0 nguy cơ nháy chữ/vật thể) và chốt an toàn thêm `CMD_DISCARD_DEPTH_STENCIL` / `CMD_RESOLVE_DEPTH`.
+  4. Giữ nguyên `LARECOMP_GAME_FXAA=1` mặc định (tránh nháy cạnh địa hình xa), sẵn sàng A/B `LARECOMP_GAME_FXAA=0` khi test.
+- **Tài liệu nghiên cứu 60 FPS & hậu kiểm phần cứng:** xem [FINDX8_60FPS_ROADMAP.md](FINDX8_60FPS_ROADMAP.md).
+- **Cài đặt đồ họa đang áp dụng (`totkrecompandroid.ini`):** `frame_rate = 45` (Mode 4: **40.58 FPS** khi mát / **30.43 FPS** khi nóng ≥40 °C hoặc bật Tiết kiệm pin), `scene_scale = 1.20` (`2400×1120 → 2760×1256`), `upscaler = sgsr1` (`UseEdgeDirection` + HW sampler), `antialias = off`, `resolution = 1x`, `aspect = unlocked`. VRS / thermal_res đều TẮT.
+- **Log chẩn đoán nâng cao:** `LARECOMP_LOG_FONT_BDA=1`, `LARECOMP_LOG_MALI_FLUSH=1`, `LARECOMP_LOG_ADPF=1`, `LARECOMP_GPUPROF_AT=1600`.

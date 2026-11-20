@@ -3009,11 +3009,18 @@ static void begin_pass(void) {
 #ifdef __ANDROID__
     // VK_KHR_load_store_op_none: scan forward in the recorded command list to see which attachments are never
     // written during this pass (e.g. read-only depth testing in lighting / sky / transparent / decal passes).
-    // Skipping their tile store saves Mali DRAM write-back bandwidth and heat with zero visual change.
+    // Mode 0: off. Mode 1 (default on Mali-G925): Depth/Stencil read-only ONLY (never touches color attachments,
+    // avoiding any color-tile loss while skipping redundant DRAM depth write-back). Mode 2: Color + Depth/Stencil.
     if (g_vk.store_op_none && g_cur_rec && ((const CmdRec *)g_cur_rec)->op != CMD_CLEAR_TEXTURE) {
-        static int snone_off = -1;
-        if (snone_off < 0) snone_off = !env_flag("LARECOMP_VK_STORE_NONE", false);  // opt-in: the look-ahead guess lost tile contents (flicker: text, objects) on the Find X8
-        if (!snone_off) {
+        static int snone_mode = -1;
+        if (snone_mode < 0) {
+            const char *se = getenv("LARECOMP_VK_STORE_NONE");
+            bool mali_g925 = g_vk.props.vendorID == 0x13B5 && strstr(g_vk.props.deviceName, "G925") != NULL;
+            snone_mode = se ? atoi(se) : (mali_g925 ? 1 : 0);
+            if (snone_mode > 0)
+                LOG("[vk] STORE_OP_NONE mode %d (%s)\n", snone_mode, snone_mode >= 2 ? "color+depth" : "depth/stencil read-only");
+        }
+        if (snone_mode > 0) {
             uint8_t lds[8];
             memcpy(lds, st.ds, 8);
             uint32_t lch = st.channel_mask;
@@ -3033,7 +3040,8 @@ static void begin_pass(void) {
                     op == CMD_COPY_BUFFER_TO_BUFFER || op == CMD_CLEAR_TEXTURE || op == CMD_FENCE_SYNC)
                     break;
                 if (op == CMD_CALL || op == CMD_JUMP || op == CMD_DRAW_TEXTURE ||
-                    op == CMD_DRAW_ARRAYS_INDIRECT || op == CMD_DRAW_ELEMENTS_INDIRECT) {
+                    op == CMD_DRAW_ARRAYS_INDIRECT || op == CMD_DRAW_ELEMENTS_INDIRECT ||
+                    op == CMD_DISCARD_DEPTH_STENCIL || op == CMD_RESOLVE_DEPTH) {
                     exact = false;
                     break;
                 }
@@ -3074,10 +3082,12 @@ static void begin_pass(void) {
                 q = (const CmdRec *)((const uint8_t *)q + q->size);
             }
             if (exact) {
-                for (uint32_t ci = 0; ci < pass_ncolor; ci++) {
-                    if (ca[ci].imageView && ca[ci].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && !(wcolor & (1u << ci))) {
-                        ca[ci].storeOp = VK_ATTACHMENT_STORE_OP_NONE;
-                        stat_store_none++;
+                if (snone_mode >= 2) {
+                    for (uint32_t ci = 0; ci < pass_ncolor; ci++) {
+                        if (ca[ci].imageView && ca[ci].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && !(wcolor & (1u << ci))) {
+                            ca[ci].storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+                            stat_store_none++;
+                        }
                     }
                 }
                 if (has_d && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && !wdepth) {
@@ -3601,7 +3611,8 @@ static bool cbwin_wanted(void);  // (below gmem_placed)
 // read global memory through tables the runtime no longer binds (TOTK: lighting wrong, text gone - by timing, so one
 // run in two). The environment's switches are read once.
 static struct {
-    bool int32_env, brx_all, dyn_stacks, no_skips, no_gfind, qcom_local, bitwise_half, fp16, safe_math, no_gmiss;
+    bool int32_env, brx_all, dyn_stacks, no_skips, no_gfind, qcom_local, bitwise_half, safe_math, no_gmiss;
+    int fp16_env;  // -1: auto (on for Mali-G925), 0: off, 1: on
     bool gmiss_stages_set;
     unsigned gmiss_stages;
 } tenv;
@@ -3615,13 +3626,31 @@ static void tenv_read(void) {
     tenv.qcom_local = getenv("LARECOMP_QCOM_LOCAL") != NULL;
     tenv.bitwise_half = getenv("LARECOMP_BITWISE_HALF") != NULL;
     const char *fe = getenv("LARECOMP_FP16_ALU");
-    tenv.fp16 = fe && atoi(fe) != 0;  // opt-in: keep exact FP32 math by default
+    tenv.fp16_env = fe ? (atoi(fe) != 0 ? 1 : 0) : -1;
     tenv.safe_math = getenv("LARECOMP_SAFE_MATH") != NULL;
     tenv.no_gmiss = getenv("LARECOMP_NO_GMISS") != NULL;
     if (getenv("LARECOMP_GMISS_STAGES")) {  // (a test: which stages log misses - 1 vertex, 2 fragment, 32 compute)
         tenv.gmiss_stages_set = true;
         tenv.gmiss_stages = (unsigned)strtoul(getenv("LARECOMP_GMISS_STAGES"), NULL, 0);
     }
+}
+
+// Native f16vec2 execution for Switch's own SM53 half-precision fragment ops (HADD2/HMUL2/HFMA2; translate.c:3310).
+// Never alters FP32 math, Vertex, or Depth passes; default on for Mali-G925 (2x FP16 throughput, half register pressure).
+static bool vk_fp16_alu_on(void) {
+    pthread_once(&tenv_once, tenv_read);
+    bool on = false;
+    if (g_vk.shader_float16) {
+        if (tenv.fp16_env >= 0) on = tenv.fp16_env != 0;
+        else on = g_vk.props.vendorID == 0x13B5 && strstr(g_vk.props.deviceName, "G925") != NULL;
+    }
+    static _Atomic bool logged;
+    if (!atomic_exchange(&logged, true)) {
+        const char *nc_e = getenv("LARECOMP_VK_FRAG_NC");
+        bool frag_nc = nc_e ? atoi(nc_e) != 0 : false;
+        LOG("[vk] shader opts: fp16_alu=%d (half-ops only), frag_nc=%d\n", on ? 1 : 0, frag_nc ? 1 : 0);
+    }
+    return on;
 }
 
 #ifdef __ANDROID__
@@ -3635,7 +3664,7 @@ static uint32_t translator_mode_word(void) {
     pthread_once(&tenv_once, tenv_read);
     bool no_i64 = !g_vk.shader_int64 || g_settings.shader_int32 || tenv.int32_env;
     return (gcopy_mode ? 1u : 0u) | (gwin_mode ? 2u : 0u) | (gmem_bda ? 4u : 0u) | (cbwin_wanted() ? 8u : 0u) |
-           (no_i64 ? 16u : 0u) | (gmiss_log_on() ? 32u : 0u);
+           (no_i64 ? 16u : 0u) | (gmiss_log_on() ? 32u : 0u) | (vk_fp16_alu_on() ? 64u : 0u);
 }
 #endif
 
@@ -3658,7 +3687,7 @@ static void init_maxwell_globals(void) {
     maxwell_no_switch = qcom_no_switch();
     maxwell_no_local_struct = qcom_no_switch() && !tenv.qcom_local;
     maxwell_native_half = !tenv.bitwise_half;
-    maxwell_fp16_alu = g_vk.shader_float16 && tenv.fp16;
+    maxwell_fp16_alu = vk_fp16_alu_on();
     maxwell_fast_minmax = !tenv.safe_math;
     maxwell_cb_window = cbwin_wanted();
 #endif
@@ -4243,19 +4272,21 @@ static uint32_t *aot_prec_idx;     // AOT_PROG_TAB open-addressed index+1 into a
 static _Atomic int aot_warmed, aot_pending, aot_progs_ready;
 
 static uint32_t aot_env_flags(void) {
-    const char *fe = getenv("LARECOMP_FP16_ALU");
-    bool fp16 = g_vk.shader_float16 && fe && atoi(fe) != 0;
+    bool fp16 = vk_fp16_alu_on();
+    const char *nc_e = getenv("LARECOMP_VK_FRAG_NC");
+    bool frag_nc = nc_e ? atoi(nc_e) != 0 : false;
     bool no_i64 = !g_vk.shader_int64 || g_settings.shader_int32 || getenv("LARECOMP_VK_INT32") != NULL;
     bool bit_half = getenv("LARECOMP_BITWISE_HALF") != NULL;
     bool safe_math = getenv("LARECOMP_SAFE_MATH") != NULL;
     bool dyn_off = getenv("LARECOMP_NO_DYN_UBO") != NULL;
     // (the translator / runtime build: a cache written by another build may hold GLSL this one would not make)
-    uint32_t build = (uint32_t)hash_words(0xcbf29ce484222325ull, __DATE__ __TIME__, sizeof __DATE__ __TIME__) << 12;
+    uint32_t build = (uint32_t)hash_words(0xcbf29ce484222325ull, __DATE__ __TIME__, sizeof __DATE__ __TIME__) << 13;
     int roaa = vk_roaa_mode();
     return build | (g_vk.dyn_render ? 1u : 0u) | (g_vk.eds ? 2u : 0u) | (g_vk.eds2 ? 4u : 0u) |
            (g_vk.fsr_pipe ? 8u : 0u) | ((roaa & 1) ? 16u : 0u) | (fp16 ? 32u : 0u) |
            (no_i64 ? 64u : 0u) | (bit_half ? 128u : 0u) | (safe_math ? 256u : 0u) |
-           (dyn_off ? 512u : 0u) | (structure_on() ? 1024u : 0u) | ((roaa & 2) ? 2048u : 0u);
+           (dyn_off ? 512u : 0u) | (structure_on() ? 1024u : 0u) | ((roaa & 2) ? 2048u : 0u) |
+           (frag_nc ? 4096u : 0u);
 }
 
 static uint64_t pipe_pod_hash(const PipeKey *k) {
