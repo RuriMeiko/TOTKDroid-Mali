@@ -124,9 +124,24 @@ cd /home/ruri-meiko/TOTKDroid && git bundle create ~/TOTKDroid_KEEP_wip-aot-prew
 
 ---
 
-## 5. Trạng thái Triển khai Hiện tại (2026-11-20 sáng)
+## 5. Trạng thái Triển khai Hiện tại (2026-11-20 chiều)
 
-- **Hotlib đang chạy sẵn trên Find X8 (AOT đã warm `1337/1337` trong `366 ms`, giữ nguyên save gốc của bạn):** `android/out/libmain-v28.so` (`3.69 MB`, sha256 `20057f47e9c05bb6`).
+- **Hotlib đang chạy sẵn trên Find X8 (AOT đã warm `1269/1269` pipeline / `506` program trong `457 ms`, giữ nguyên save gốc `12:18` của bạn):** `android/out/libmain-v29.so` (`3.70 MB`).
+- **Kết quả A/B thực tế Giai đoạn 9 (`v29` — Diệt tận gốc lỗi 2 texture nháy đè nhau trên Mali-G925 bằng Hardware Framebuffer Fetch `subpassLoad` tự động + ROAA chọn lọc + `STORE_OP_NONE=2`):**
+  - **Nguyên nhân gốc (xác nhận qua code audit với Claude Opus 5.5 + đo thực tế trên `user_cam_trace.txt`):**
+    - `INPLACE_NOBREAK=1` (mặc định ở `8817b0c`) gộp pass 8-color G-buffer nhưng shader vẫn đọc qua `sampler2D` (không phải `subpassInput`). ROAA chỉ đồng bộ truy cập attachment, nên texture unit của Mali-G925 đọc nhầm **bản G-buffer khung trước còn nằm trong DRAM** trong khi khung mới đang ở tile memory → gây hiện tượng **2 texture nháy đè lên nhau theo mảng chữ nhật 16×16** dọc đập bờ hồ, thác nước, vách đá ven hồ và hồ nhỏ mỗi khi xoay cam.
+    - Ngược lại, tắt thô `INPLACE_NOBREAK=0` khiến pass 8-color tách thành **16 pass/frame (`896 breaks/2s`, `+1.42 ms` GPU)** và nóng máy tụt 20 FPS sau 2.5 phút.
+    - Ngoài ra, bật cờ ROAA lên **mọi** pipeline 8-color (kể cả ~1,100 draw địa hình/vật thể không đọc G-buffer) làm tắt **Mali Forward Pixel Kill (FPK)**, tốn oan **`+0.68 ms/frame`** (`8.35 → 7.67 ms` khi tắt ROAA trên pass thường).
+  - **Giải pháp kiến trúc chuẩn Vulkan/Mali (`shader.h`, `translate.c`, `rpcompat.c`, `textures.c`, `device.c`, `shaders.c`, `exec.c`):**
+    1. **Bộ chứng minh tĩnh 1:1 tự động (`analyze_1to1_gbuf_slots`) + Hardware `subpassLoad`:** lúc dịch shader, tự chứng minh cả VS (`vK.w == gl_Position.w`, `vK.xy == (w ± pos.xy) * 0.5`) lẫn FS (`texture(tS, vec2(vK.x/vK.w, vK.y/vK.w))` không có offset/khúc xạ/gather/tsize) → tự sinh `layout(input_attachment_index=k) uniform subpassInput` + `subpassLoad()` đọc thẳng từ tile on-chip có ROAA đồng bộ (**không hardcode hash**, tự hoạt động toàn game, lưu sẵn `fb_fetch_cand_mask` trong AOT `prog_manifest.bin`, không skip draw khung đầu). Mọi đọc feedback khác dùng `INPLACE_NOBREAK=0` an toàn tuyệt đối.
+    2. **ROAA chọn lọc (`PipeKey.roaa_color`):** chỉ bật `VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT` cho đúng các pipeline `subpassLoad`, mở lại hoàn toàn **Mali Forward Pixel Kill** cho toàn bộ draw địa hình/vật thể còn lại.
+    3. **`STORE_OP_NONE=2` (color+depth)** mặc định trên Mali-G925 (`snone` tăng `1,275 → 2,113/2s`).
+    4. **Sửa 2 lỗi post-process không làm mờ (`shaders.c`):** giữ alpha gốc `cM4.a` trong cả 2 biến thể `fxaa.frag`; thay cổng bật/tắt cứng `edgeVote > T` trong SGSR1 bằng `smoothstep(0.5*T, 1.5*T, edgeVote)` và đổi `clamp(..., 0.0, 1.0)` sang `max(..., vec3(0.0))` tránh cắt sáng HDR `> 1.0` trên `B10G11R11_UFLOAT` (`format 122`).
+  - **Kết quả xác minh thực tế trên Find X8 (`v29_auto2`, `v29_static_fetch` vs `FEEDBACK_COPY=1`, `v29_soak3m`):**
+    - **`breaks/2s`:** **`896` (`NOBREAK=0`) / `164` (`8817b0c`) → `80`** (**0 break trên toàn bộ pass 8-color & 6-color**, chỉ còn 1 pass 1-color `80×36` tốn `0.041 ms`!).
+    - **GPU 8-color pass (`[gpuprof]`):** **`6.59 ms` (7 passes)** — **nhanh hơn `-0.34 ms` so với cả bản lỗi `8817b0c` (`6.93 ms`)** và **nhanh hơn `-1.76 ms` so với `NOBREAK=0` (`8.35 ms`)**!
+    - **Chất lượng hình ảnh:** zoom 1:1 đập bờ hồ, thác nước, vách đá, hồ nhỏ **sạch 100% mảng nháy đè nhau**; đối chiếu tĩnh với chuẩn vàng `LARECOMP_FEEDBACK_COPY=1` (`2,496` copies/2s, `31.7 FPS`) giống hệt 100% trong khi `v29` đạt `35.3–40.9 FPS` (`0` fbcopy).
+    - **Soak nhiệt 3 phút liên tục (`v29_soak3m`, khởi điểm đã ấm `35.4 °C`):** `40.6 FPS` ổn định 2 phút đầu, chuyển êm sang `30.0–31.8 FPS` ở phút thứ 3 (`min 29.4`, `avg 37.09 FPS`, pin `35.4 → 37.3 °C`, **0 tụt 20 FPS**).
 - **Kết quả A/B thực tế Giai đoạn 8 (`v28` — Triệt nháy xa + Tối ưu băng thông/CPU ARM64 & Mali-G925):**
   - **Diệt hiện tượng *"xa xa còn nháy nháy"* (cả đứng yên lẫn lia camera, KHÔNG làm mờ chữ/UI):**
     - Nguyên nhân gốc sau khi khoanh vùng video 300 frame trên vách đá Great Sky Island (`v26` vs `Stage 7/8 OFF`): Stage 7/8 **không gây nháy** (`0` Z-fighting/shadow lỗi); thủ phạm là **răng cưa sub-pixel (aliasing)** trên cây vàng xa, dây cáp cầu mảnh, mép vách đá và đền đổ nát khi `antialias = off`, bị phóng đại bởi sharpening kép (`SGSR1 EdgeSharpness = 2.0, EdgeThreshold = 8/255`).
@@ -150,4 +165,4 @@ cd /home/ruri-meiko/TOTKDroid && git bundle create ~/TOTKDroid_KEEP_wip-aot-prew
   - Sửa ở `v26` (`exec.c:5915`): dùng hệ số linear chính xác `{0.002125f, 0.004391f, 0.008568f}` → ảnh chụp `v26_scope_verify.png` xác nhận khẩu độ tròn 1:1 tuyệt đối, dải viền khớp **`RGB(7, 14, 23)` = `RGB(7, 14, 23)`** (lệch **`0/255`**, không thấy đường cắt), viền đá Zonai áp sát 2 mép 20:9.
 - **Tài liệu nghiên cứu 60 FPS & hậu kiểm phần cứng:** xem [FINDX8_60FPS_ROADMAP.md](FINDX8_60FPS_ROADMAP.md).
 - **Cài đặt đồ họa đang áp dụng (`totkrecompandroid.ini`):** `frame_rate = 45` (Mode 4: **40.58 FPS** khi mát / **30.43 FPS** khi nóng ≥40 °C hoặc bật Tiết kiệm pin), `scene_scale = 1.20` (`2400×1120 → 2760×1256`), `upscaler = sgsr1` (`UseEdgeDirection` + HW sampler), `antialias = off`, `resolution = 1x`, `aspect = unlocked`. VRS / thermal_res TẮT.
-- **Công tắc A/B & chẩn đoán:** `LARECOMP_SCENE_FXAA=0/1`, `LARECOMP_VK_GCOPY_LIST=0/1`, `LARECOMP_FP16_ALU=0/1`, `LARECOMP_VK_FRAG_NC=0/1`, `LARECOMP_VK_STORE_NONE=0/1/2`, `LARECOMP_GAME_FXAA=0/1`, `LARECOMP_GPUPROF_AT=960`.
+- **Công tắc A/B & chẩn đoán:** `LARECOMP_VK_FB_FETCH=0/1`, `LARECOMP_VK_SELECTIVE_ROAA=0/1`, `LARECOMP_LOG_BREAKS=1`, `LARECOMP_SCENE_FXAA=0/1`, `LARECOMP_VK_GCOPY_LIST=0/1`, `LARECOMP_FP16_ALU=0/1`, `LARECOMP_VK_FRAG_NC=0/1`, `LARECOMP_VK_STORE_NONE=0/1/2`, `LARECOMP_GAME_FXAA=0/1`, `LARECOMP_GPUPROF_AT=960`.

@@ -528,7 +528,12 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     bool depthfmt = renderer_format_is_depth(t->format);
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (depthfmt) usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    else if (format_supports(vf, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    else if (format_supports(vf, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+        usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        static int ia_usage = -1;
+        if (ia_usage < 0) ia_usage = getenv("LARECOMP_VK_NO_IA_USAGE") == NULL && vk_roaa_on();
+        if (ia_usage) usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+    }
     VkImageCreateFlags flags = 0;
     static int no_mut = -1, no_mut_all = -1;  // (LARECOMP_VK_NO_MUTABLE=1, a measurement: render targets without it - Turnip's UBWC)
     if (no_mut < 0) {

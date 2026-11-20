@@ -244,6 +244,7 @@ int vk_reflect(const uint32_t *spv, size_t n, VkBindingInfo *out, int max) {
             else if (w[2] == DEC_BUFFER_BLOCK) flags[w[1]] |= 2;
         } else if ((o == OP_TYPE_IMAGE || o == OP_TYPE_SAMPLER || o == OP_TYPE_SAMPLED_IMAGE || o == OP_TYPE_STRUCT) && wc >= 2 && w[1] < bound) {
             op[w[1]] = o;
+            if (o == OP_TYPE_IMAGE && wc >= 4 && w[3] == 6) flags[w[1]] |= 4;  // Dim == SubpassData (subpassInput)
         } else if ((o == OP_TYPE_ARRAY || o == OP_TYPE_RUNTIME_ARRAY) && wc >= 3 && w[1] < bound) {
             op[w[1]] = o;
             ref[w[1]] = w[2];
@@ -266,7 +267,7 @@ int vk_reflect(const uint32_t *spv, size_t n, VkBindingInfo *out, int max) {
         VkDescriptorType dt;
         if (t >= bound) continue;
         if (op[t] == OP_TYPE_SAMPLED_IMAGE) dt = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        else if (op[t] == OP_TYPE_IMAGE) dt = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        else if (op[t] == OP_TYPE_IMAGE) dt = (flags[t] & 4) ? VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
         else if (op[t] == OP_TYPE_SAMPLER) dt = VK_DESCRIPTOR_TYPE_SAMPLER;
         else if (op[t] == OP_TYPE_STRUCT && (sc[id] == SC_STORAGE_BUFFER || (flags[t] & 2))) dt = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         else if (op[t] == OP_TYPE_STRUCT && sc[id] == SC_UNIFORM) dt = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -355,12 +356,13 @@ static const char *builtin_src(const char *name, int *stage) {
                "const float steps[5] = float[](1.0, 1.5, 2.0, 4.0, 12.0);\n"
                "void main() {\n"
                "  highp vec2 px = pc.a.xy, uv = gl_FragCoord.xy * px;\n"
-               "  vec3 cM = at(uv);\n"
+               "  vec4 cM4 = textureLod(t0, uv, 0.0);\n"
+               "  vec3 cM = cM4.rgb;\n"
                "  float lM = lu(cM), lN = la(uv + vec2(0.0, -px.y)), lS = la(uv + vec2(0.0, px.y));\n"
                "  float lE = la(uv + vec2(px.x, 0.0)), lW = la(uv + vec2(-px.x, 0.0));\n"
                "  float mx = max(lM, max(max(lN, lS), max(lE, lW))), mn = min(lM, min(min(lN, lS), min(lE, lW)));\n"
                "  float range = mx - mn;\n"
-               "  if (range < max(0.0625, mx * 0.125)) { o = vec4(cM, 1.0); return; }\n"
+               "  if (range < max(0.0625, mx * 0.125)) { o = cM4; return; }\n"
                "  float lNW = la(uv - px), lSE = la(uv + px);\n"
                "  float lNE = la(uv + vec2(px.x, -px.y)), lSW = la(uv + vec2(-px.x, px.y));\n"
                "  float sub = (2.0 * (lN + lS + lE + lW) + lNW + lNE + lSW + lSE) / 12.0;\n"
@@ -389,7 +391,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "  bool sgn = pDist <= nDist ? pD >= 0.0 : nD >= 0.0;\n"
                "  float edgeBlend = sgn == (lM - edgeL >= 0.0) ? 0.0 : float(0.5 - shortest / (pDist + nDist));\n"
                "  float f = max(subBlend, edgeBlend);\n"
-               "  o = vec4(at(uv + (isH ? vec2(0.0, stepLen * f) : vec2(stepLen * f, 0.0))), 1.0);\n"
+               "  o = vec4(at(uv + (isH ? vec2(0.0, stepLen * f) : vec2(stepLen * f, 0.0))), cM4.a);\n"
                "}\n";
     }
     if (!strcmp(name, "fxaa.frag")) {
@@ -404,12 +406,13 @@ static const char *builtin_src(const char *name, int *stage) {
                "const float steps[10] = float[](1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0);\n"
                "void main() {\n"
                "  vec2 px = pc.a.xy, uv = gl_FragCoord.xy * px;\n"
-               "  vec3 cM = at(uv);\n"
+               "  vec4 cM4 = textureLod(t0, uv, 0.0);\n"
+               "  vec3 cM = cM4.rgb;\n"
                "  float lM = lu(cM), lN = la(uv + vec2(0.0, -px.y)), lS = la(uv + vec2(0.0, px.y));\n"
                "  float lE = la(uv + vec2(px.x, 0.0)), lW = la(uv + vec2(-px.x, 0.0));\n"
                "  float mx = max(lM, max(max(lN, lS), max(lE, lW))), mn = min(lM, min(min(lN, lS), min(lE, lW)));\n"
                "  float range = mx - mn;\n"
-               "  if (range < max(0.0312, mx * 0.125)) { o = vec4(cM, 1.0); return; }\n"
+               "  if (range < max(0.0312, mx * 0.125)) { o = cM4; return; }\n"
                "  float lNW = la(uv - px), lSE = la(uv + px);\n"
                "  float lNE = la(uv + vec2(px.x, -px.y)), lSW = la(uv + vec2(-px.x, px.y));\n"
                "  float sub = (2.0 * (lN + lS + lE + lW) + lNW + lNE + lSW + lSE) / 12.0;\n"
@@ -437,7 +440,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "  bool sgn = pDist <= nDist ? pD >= 0.0 : nD >= 0.0;\n"
                "  float edgeBlend = sgn == (lM - edgeL >= 0.0) ? 0.0 : 0.5 - shortest / (pDist + nDist);\n"
                "  float f = max(subBlend, edgeBlend);\n"
-               "  o = vec4(at(uv + (isH ? vec2(0.0, stepLen * f) : vec2(stepLen * f, 0.0))), 1.0);\n"
+               "  o = vec4(at(uv + (isH ? vec2(0.0, stepLen * f) : vec2(stepLen * f, 0.0))), cM4.a);\n"
                "}\n";
     }
     // SMAA 1x (third_party/smaa, runtime/nvn/smaa_data.c): the reference SMAA.hlsl in its GLSL mode, High preset,
@@ -687,7 +690,7 @@ static const char *builtin_src(const char *name, int *stage) {
                    "  vec2 pl = imgCoord - imgCoordPixel;\n"
                    "  vec4 left = gatherG(coord);\n"
                    "  float edgeVote = abs(left.z - left.y) + abs(color.y - left.y) + abs(color.y - left.z);\n"
-                   "  if (edgeVote > EdgeThreshold) {\n"
+                   "  if (edgeVote > EdgeThreshold * 0.5) {\n"
                    "    coord.x += vi.x;\n"
                    "    vec4 right = gatherG(coord + vec2(vi.x, 0.0));\n"
                    "    vec4 upDown;\n"
@@ -717,8 +720,9 @@ static const char *builtin_src(const char *name, int *stage) {
                    "    float maxY = max(max(left.y, left.z), max(right.x, right.w));\n"
                    "    float minY = min(min(left.y, left.z), min(right.x, right.w));\n"
                    "    float deltaY = clamp(EdgeSharpness * finalY, minY, maxY) - color.w;\n"
-                   "    deltaY = clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0);\n"
-                   "    color.xyz = clamp(color.xyz + deltaY, 0.0, 1.0);\n"
+                   "    float k = smoothstep(EdgeThreshold * 0.5, EdgeThreshold * 1.5, edgeVote);\n"
+                   "    deltaY = clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0) * k;\n"
+                   "    color.xyz = max(color.xyz + deltaY, vec3(0.0));\n"
                    "  }\n"
                    "  o = vec4(color.xyz, alpha);\n"
                    "}\n";
@@ -748,7 +752,7 @@ static const char *builtin_src(const char *name, int *stage) {
                    "  vec2 pl = imgCoord - imgCoordPixel;\n"
                    "  vec4 left = gatherG(coord);\n"
                    "  float edgeVote = abs(left.z - left.y) + abs(color.y - left.y) + abs(color.y - left.z);\n"
-                   "  if (edgeVote > EdgeThreshold) {\n"
+                   "  if (edgeVote > EdgeThreshold * 0.5) {\n"
                    "    coord.x += vi.x;\n"
                    "    vec4 right = gatherG(coord + vec2(vi.x, 0.0));\n"
                    "    vec4 upDown;\n"
@@ -777,8 +781,9 @@ static const char *builtin_src(const char *name, int *stage) {
                    "    float maxY = max(max(left.y, left.z), max(right.x, right.w));\n"
                    "    float minY = min(min(left.y, left.z), min(right.x, right.w));\n"
                    "    float deltaY = clamp(EdgeSharpness * finalY, minY, maxY) - color.w;\n"
-                   "    deltaY = clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0);\n"
-                   "    color.xyz = clamp(color.xyz + deltaY, 0.0, 1.0);\n"
+                   "    float k = smoothstep(EdgeThreshold * 0.5, EdgeThreshold * 1.5, edgeVote);\n"
+                   "    deltaY = clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0) * k;\n"
+                   "    color.xyz = max(color.xyz + deltaY, vec3(0.0));\n"
                    "  }\n"
                    "  o = vec4(color.xyz, alpha);\n"
                    "}\n";

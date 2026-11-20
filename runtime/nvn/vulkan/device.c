@@ -1652,7 +1652,7 @@ int vk_roaa_mode(void) {
 bool vk_roaa_on(void) { return vk_roaa_mode() != 0; }
 bool vk_roaa_for(uint32_t ncolor) {
     int m = vk_roaa_mode();
-    return m == 1 || (m == 2 && ncolor >= 8);
+    return m == 1 || (m == 2 && ncolor >= 6);
 }
 
 void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h) {
