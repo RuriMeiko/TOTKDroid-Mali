@@ -126,7 +126,18 @@ cd /home/ruri-meiko/TOTKDroid && git bundle create ~/TOTKDroid_KEEP_wip-aot-prew
 
 ## 5. Trạng thái Triển khai Hiện tại (2026-11-20 sáng)
 
-- **Hotlib đang chạy sẵn trên Find X8 (AOT đã warm, giữ nguyên save gốc của bạn):** `android/out/libmain-v26.so` (`3.69 MB`, sha256 `00a3606d9fd468f8`).
+- **Hotlib đang chạy sẵn trên Find X8 (AOT đã warm `1337/1337` trong `366 ms`, giữ nguyên save gốc của bạn):** `android/out/libmain-v28.so` (`3.69 MB`, sha256 `20057f47e9c05bb6`).
+- **Kết quả A/B thực tế Giai đoạn 8 (`v28` — Triệt nháy xa + Tối ưu băng thông/CPU ARM64 & Mali-G925):**
+  - **Diệt hiện tượng *"xa xa còn nháy nháy"* (cả đứng yên lẫn lia camera, KHÔNG làm mờ chữ/UI):**
+    - Nguyên nhân gốc sau khi khoanh vùng video 300 frame trên vách đá Great Sky Island (`v26` vs `Stage 7/8 OFF`): Stage 7/8 **không gây nháy** (`0` Z-fighting/shadow lỗi); thủ phạm là **răng cưa sub-pixel (aliasing)** trên cây vàng xa, dây cáp cầu mảnh, mép vách đá và đền đổ nát khi `antialias = off`, bị phóng đại bởi sharpening kép (`SGSR1 EdgeSharpness = 2.0, EdgeThreshold = 8/255`).
+    - Giải pháp 2 lớp (`exec.c`, `shaders.c`): (1) chạy **`fxaa.frag` (mediump FP16) CHỈ trên cảnh 3D `2400×1120` bên trong `scene_upscale()` TRƯỚC `sgsr1`** (`LARECOMP_SCENE_FXAA=1` mặc định trên Mali-G925 khi `antialias == off`, chỉ tốn **`0.288 ms`** GPU ở 40 FPS / `1.1%` frame, **0 chạm vào HUD/chữ** vì UI vẽ sau ở 1:1 `2760×1256`); (2) tinh chỉnh `SGSR1` sang `EdgeThreshold = 14/255, EdgeSharpness = 1.35` (`0.420 ms`).
+    - Xác minh zoom 3× (`exact4_bridge.png`, `exact4_temple.png`, `exact4_trees.png`, `exact4_ui_text.png`, `d2_FXAA+SGSR_pan.png`, `v28_final_scope.png`): cáp cầu xa liền mạch, mép vách đá/đền mượt không còn răng cưa nhấp nháy khi đứng yên hay lia camera, chữ `"A Climb down"` / `"Scope"` sắc nét 1:1 y hệt bản gốc, Ống nhòm 1:1 liền mạch `RGB(7,14,23)`.
+  - **Tối ưu băng thông & CPU mức chip đã xác minh A/B (`exec.c`):**
+    - `LARECOMP_VK_GCOPY_LIST=1` (mặc định trên Mali-G925, bảo vệ vòng đời bằng `Chunk.gen` + epoch `gcopy_list_seq`): giảm **`-20%`** copy UBO/frame (`0.782 → 0.632 MB/frame`), giảm `cbuf` CPU **`-26%`** (`1.33 → 0.99 ms/frame`) và `exec` CPU **`-27%`** (`15.0 → 11.0 ms/frame`).
+    - Nâng descriptor set cache từ direct-mapped `cache[4096]` → **4-way set-associative `cache[1024][4]`** (tỉ lệ hit đạt `78.5–87.3%`, không tăng RAM).
+    - Sửa lỗi đọc-sửa-ghi trực tiếp trên bộ nhớ **ARM64 Write-Combined (`memory type 0`)** trong `cbuf_info()` bằng stack buffer L1 trước khi copy 1 lần.
+    - Bỏ lệnh gọi `plat_written_pages()` vô ích trên vùng Mali BDA heap trong `vc_flush()`.
+  - **Hậu kiểm trung thực — các thử nghiệm ĐÃ LOẠI BỎ vì A/B không đạt:** `LARECOMP_VK_OPT_VS=1` (treo/stall >20s khi tối ưu VS trên Mali), `LARECOMP_VK_UBO_CACHE=1` (tăng `+134 ms/2s` CPU overhead dù chỉ giảm `0.22 MB/frame`), `LARECOMP_MALI_VCACHE_WP=1` (`vc_epoch` tăng mỗi frame khi compute dispatch chạy khiến re-protect lặp lại, 0 lợi ích thực).
 - **Kết quả A/B thực tế Giai đoạn 7 (`v25`/`v26`) so với `v24` trên Find X8 (cùng khóa 40.6 FPS, 0 lỗi hình, 0 nháy):**
   - **`fs d8e7a94dd378aa1a` (volumetric/lighting 6-color):** `0.960 → 0.428 ms` (**-55.4%**)
   - **`fs 3ff709fcfa6e5343` (1080p post/composite):** `1.033 → 0.697 ms` (**-32.5%**)
@@ -139,4 +150,4 @@ cd /home/ruri-meiko/TOTKDroid && git bundle create ~/TOTKDroid_KEEP_wip-aot-prew
   - Sửa ở `v26` (`exec.c:5915`): dùng hệ số linear chính xác `{0.002125f, 0.004391f, 0.008568f}` → ảnh chụp `v26_scope_verify.png` xác nhận khẩu độ tròn 1:1 tuyệt đối, dải viền khớp **`RGB(7, 14, 23)` = `RGB(7, 14, 23)`** (lệch **`0/255`**, không thấy đường cắt), viền đá Zonai áp sát 2 mép 20:9.
 - **Tài liệu nghiên cứu 60 FPS & hậu kiểm phần cứng:** xem [FINDX8_60FPS_ROADMAP.md](FINDX8_60FPS_ROADMAP.md).
 - **Cài đặt đồ họa đang áp dụng (`totkrecompandroid.ini`):** `frame_rate = 45` (Mode 4: **40.58 FPS** khi mát / **30.43 FPS** khi nóng ≥40 °C hoặc bật Tiết kiệm pin), `scene_scale = 1.20` (`2400×1120 → 2760×1256`), `upscaler = sgsr1` (`UseEdgeDirection` + HW sampler), `antialias = off`, `resolution = 1x`, `aspect = unlocked`. VRS / thermal_res TẮT.
-- **Công tắc A/B & chẩn đoán:** `LARECOMP_FP16_ALU=0/1`, `LARECOMP_VK_FRAG_NC=0/1`, `LARECOMP_VK_STORE_NONE=0/1/2`, `LARECOMP_GAME_FXAA=0/1`, `LARECOMP_GPUPROF_AT=1050`.
+- **Công tắc A/B & chẩn đoán:** `LARECOMP_SCENE_FXAA=0/1`, `LARECOMP_VK_GCOPY_LIST=0/1`, `LARECOMP_FP16_ALU=0/1`, `LARECOMP_VK_FRAG_NC=0/1`, `LARECOMP_VK_STORE_NONE=0/1/2`, `LARECOMP_GAME_FXAA=0/1`, `LARECOMP_GPUPROF_AT=960`.
