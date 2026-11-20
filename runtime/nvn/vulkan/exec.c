@@ -5858,11 +5858,11 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                         }
                     }
                 } else if (size >= 0x230 && g > 1.001f) {
-                    // TOTK Purah Pad Scope (zoom) builds its dark mask out of 4 aperture quadrants (1364x540 + 556x540)
-                    // and 4 outer frame panes (1557x243 + 363x837) centered at x=0, plus left/right Zonai stone border
-                    // strips anchored at x=+-960 (height 1080, width 201/228 left, 149/173 right). Without widening these,
-                    // raw 3D world strips leak past +-960 on 20:9 displays. Stretch the centered mask tiles to full width
-                    // and push the stone borders to +-960*g (keeping their artwork unstretched and the reticle centered).
+                    // TOTK Purah Pad Scope (zoom): keep the 4 circular aperture quadrants (1364x540 + 556x540) and
+                    // 4 outer mask panes (1557x243 + 363x837) UNSTRETCHED (1:1 circular aperture, zero oval distortion).
+                    // Instead, clear the exposed 20:9 side strips outside +-960 with the exact Scope navy-black fill
+                    // (#0B131E) via vkCmdClearAttachments before the first mask draw, and push the unstretched Zonai
+                    // stone border strips (h=1080, x=+-960) flush to +-960*g for a true native 20:9 Scope frame.
                     static uint64_t scope_frame = ~0ull;
                     uint64_t pf = renderer_present_count();
                     bool scope_mask = fabsf(f[19]) < 1.0f && (
@@ -5872,8 +5872,31 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                         (fabsf(f[132] - 1557.0f) < 1.0f && fabsf(f[133] - 243.0f) < 1.0f) ||
                         (fabsf(f[132] - 363.0f) < 1.0f && fabsf(f[133] - 837.0f) < 1.0f));
                     if (scope_mask) {
-                        scope_frame = pf;
-                        for (int i = 16; i < 20; i++) m[i] *= g;
+                        if (scope_frame != pf) {
+                            scope_frame = pf;
+                            if (in_pass && pass_is_out && pass_ncolor > 0 && pass_w > 4 && pass_h > 0 &&
+                                pass_color[0] != VK_FORMAT_UNDEFINED) {
+                                uint32_t margin = (uint32_t)ceilf((pass_w - (float)pass_w / g) * 0.5f) + 2u;
+                                if (margin > pass_w / 2u) margin = pass_w / 2u;
+                                bool srgb = pass_color[0] == VK_FORMAT_R8G8B8A8_SRGB ||
+                                            pass_color[0] == VK_FORMAT_B8G8R8A8_SRGB;
+                                VkClearAttachment ca = {
+                                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                                    .colorAttachment = 0,
+                                    .clearValue.color.float32 = {
+                                        srgb ? 0.00335f : 11.0f / 255.0f,
+                                        srgb ? 0.00651f : 19.0f / 255.0f,
+                                        srgb ? 0.01298f : 30.0f / 255.0f,
+                                        1.0f
+                                    }
+                                };
+                                VkClearRect cr[2] = {
+                                    {{{0, 0}, {margin, pass_h}}, 0, 1},
+                                    {{{(int32_t)(pass_w - margin), 0}, {margin, pass_h}}, 0, 1},
+                                };
+                                vkCmdClearAttachments(vk_cmd(), 1, &ca, 2, cr);
+                            }
+                        }
                     } else if (scope_frame == pf && fabsf(f[133] - 1080.0f) < 1.0f &&
                                ((fabsf(f[19] + 960.0f) < 1.0f && f[132] >= 199.0f && f[132] <= 230.0f) ||
                                 (fabsf(f[19] - 960.0f) < 1.0f && f[132] >= 147.0f && f[132] <= 175.0f))) {
