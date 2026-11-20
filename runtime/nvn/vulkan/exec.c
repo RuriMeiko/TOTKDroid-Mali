@@ -5909,15 +5909,18 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                                 pass_color[0] != VK_FORMAT_UNDEFINED) {
                                 uint32_t margin = (uint32_t)ceilf((pass_w - (float)pass_w / g) * 0.5f) + 2u;
                                 if (margin > pass_w / 2u) margin = pass_w / 2u;
-                                bool srgb = pass_color[0] == VK_FORMAT_R8G8B8A8_SRGB ||
-                                            pass_color[0] == VK_FORMAT_B8G8R8A8_SRGB;
+                                // TOTK's 1920x1080 output target (fmt 0x3f -> B10G11R11_UFLOAT / linear HDR, or SRGB)
+                                // is in linear light before final sRGB encode; only plain 8-bit UNORM takes encoded bytes.
+                                // Target display RGB (7, 14, 23) matches the outer Scope mask at +-960 with zero seam.
+                                bool linear = pass_color[0] != VK_FORMAT_R8G8B8A8_UNORM &&
+                                              pass_color[0] != VK_FORMAT_B8G8R8A8_UNORM;
                                 VkClearAttachment ca = {
                                     .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
                                     .colorAttachment = 0,
                                     .clearValue.color.float32 = {
-                                        srgb ? 0.00335f : 11.0f / 255.0f,
-                                        srgb ? 0.00651f : 19.0f / 255.0f,
-                                        srgb ? 0.01298f : 30.0f / 255.0f,
+                                        linear ? 0.002125f : 7.0f / 255.0f,
+                                        linear ? 0.004391f : 14.0f / 255.0f,
+                                        linear ? 0.008568f : 23.0f / 255.0f,
                                         1.0f
                                     }
                                 };

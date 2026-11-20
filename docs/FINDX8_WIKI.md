@@ -126,12 +126,17 @@ cd /home/ruri-meiko/TOTKDroid && git bundle create ~/TOTKDroid_KEEP_wip-aot-prew
 
 ## 5. Trạng thái Triển khai Hiện tại (2026-11-20 sáng)
 
-- **Hotlib đang chạy trên Find X8:** `android/out/libmain-v24.so` (`3.69 MB`, ống nhòm 1:1 tròn + dải `#0B131E` + bóng chữ 1:1).
-- **Hotlib mới đã build sẵn trên PC (chờ lệnh user đẩy lên máy):** `android/out/libmain-v25.so` (`3.69 MB`, sha256 `730f6f4496f8a83e`, **Giai đoạn 7 — Tối ưu Mali-G925 miễn phí & an toàn cho 30/40/60 FPS**):
-  1. **`FP16_ALU` native cho lệnh half gốc của Switch (`HADD2/HMUL2/HFMA2`) trên Fragment Shader (`exec.c`, mặc định bật trên Mali-G925, `LARECOMP_FP16_ALU=0` để tắt A/B):** KHÔNG đụng FP32, Vertex hay Depth (`translate.c:3310`); đã khóa vào cả `translator_mode_word()` lẫn `aot_env_flags()`.
-  2. **Gỡ `NoContraction` phòng thủ trên Fragment & Compute (`shaders.c:152`, giữ nguyên `NoContraction` bắt buộc cho `STAGE_VERTEX`, `LARECOMP_VK_FRAG_NC=1` để bật lại A/B):** Khớp hành vi upstream TOTKDroid, tách riêng khóa SPIR-V disk cache (`0x3333...`) và `aot_env_flags()` (`bit 12`).
-  3. **`VK_ATTACHMENT_STORE_OP_NONE` chế độ 1 — CHỈ áp cho Depth/Stencil read-only (`exec.c:3015`, mặc định `1` trên Mali-G925, `LARECOMP_VK_STORE_NONE=0/1/2`):** Tuyệt đối không đụng color attachment (0 nguy cơ nháy chữ/vật thể) và chốt an toàn thêm `CMD_DISCARD_DEPTH_STENCIL` / `CMD_RESOLVE_DEPTH`.
-  4. Giữ nguyên `LARECOMP_GAME_FXAA=1` mặc định (tránh nháy cạnh địa hình xa), sẵn sàng A/B `LARECOMP_GAME_FXAA=0` khi test.
+- **Hotlib đang chạy sẵn trên Find X8 (AOT đã warm, giữ nguyên save gốc của bạn):** `android/out/libmain-v26.so` (`3.69 MB`, sha256 `00a3606d9fd468f8`).
+- **Kết quả A/B thực tế Giai đoạn 7 (`v25`/`v26`) so với `v24` trên Find X8 (cùng khóa 40.6 FPS, 0 lỗi hình, 0 nháy):**
+  - **`fs d8e7a94dd378aa1a` (volumetric/lighting 6-color):** `0.960 → 0.428 ms` (**-55.4%**)
+  - **`fs 3ff709fcfa6e5343` (1080p post/composite):** `1.033 → 0.697 ms` (**-32.5%**)
+  - **`SGSR1 upscale` (`2400×1120 → 2760×1256`):** `0.698 → 0.486 ms` (**-30.4%**)
+  - **`fs 13fe41b7645b246c` (deferred lighting):** `1.182 → 0.841 ms` (**-28.8%**)
+  - **`fs 41e26c95606e5dcb` (8-color light masks):** `1.427 → 1.227 ms` (**-14.0%**)
+  - **Depth/Stencil `STORE_OP_NONE` (mode 1 — chỉ Depth/Stencil read-only):** bỏ **`~1,230–1,328` lần ghi ngược depth/2s** (~16 pass/frame); tổng GPU giảm **`22.16 → 20.90 ms`** dù cảnh nhiều draw hơn (`364k` vs `229k`), nhiệt SoC trung bình giảm **`78.1 → 73.0 °C`** (`-5.1 °C`).
+- **Ống nhòm Purah Pad Scope (`v26`) — Sửa triệt để lỗi 2 dải viền bị sáng xanh xám:**
+  - Nguyên nhân `v24`: target `1920×1080` của TOTK (`fmt 0x3f` → `B10G11R11_UFLOAT`) dùng **không gian màu tuyến tính (linear)** nên xóa bằng byte sRGB `11/255, 19/255, 30/255` bị gamma sáng lên thành `RGB(59, 77, 96)`.
+  - Sửa ở `v26` (`exec.c:5915`): dùng hệ số linear chính xác `{0.002125f, 0.004391f, 0.008568f}` → ảnh chụp `v26_scope_verify.png` xác nhận khẩu độ tròn 1:1 tuyệt đối, dải viền khớp **`RGB(7, 14, 23)` = `RGB(7, 14, 23)`** (lệch **`0/255`**, không thấy đường cắt), viền đá Zonai áp sát 2 mép 20:9.
 - **Tài liệu nghiên cứu 60 FPS & hậu kiểm phần cứng:** xem [FINDX8_60FPS_ROADMAP.md](FINDX8_60FPS_ROADMAP.md).
-- **Cài đặt đồ họa đang áp dụng (`totkrecompandroid.ini`):** `frame_rate = 45` (Mode 4: **40.58 FPS** khi mát / **30.43 FPS** khi nóng ≥40 °C hoặc bật Tiết kiệm pin), `scene_scale = 1.20` (`2400×1120 → 2760×1256`), `upscaler = sgsr1` (`UseEdgeDirection` + HW sampler), `antialias = off`, `resolution = 1x`, `aspect = unlocked`. VRS / thermal_res đều TẮT.
-- **Log chẩn đoán nâng cao:** `LARECOMP_LOG_FONT_BDA=1`, `LARECOMP_LOG_MALI_FLUSH=1`, `LARECOMP_LOG_ADPF=1`, `LARECOMP_GPUPROF_AT=1600`.
+- **Cài đặt đồ họa đang áp dụng (`totkrecompandroid.ini`):** `frame_rate = 45` (Mode 4: **40.58 FPS** khi mát / **30.43 FPS** khi nóng ≥40 °C hoặc bật Tiết kiệm pin), `scene_scale = 1.20` (`2400×1120 → 2760×1256`), `upscaler = sgsr1` (`UseEdgeDirection` + HW sampler), `antialias = off`, `resolution = 1x`, `aspect = unlocked`. VRS / thermal_res TẮT.
+- **Công tắc A/B & chẩn đoán:** `LARECOMP_FP16_ALU=0/1`, `LARECOMP_VK_FRAG_NC=0/1`, `LARECOMP_VK_STORE_NONE=0/1/2`, `LARECOMP_GAME_FXAA=0/1`, `LARECOMP_GPUPROF_AT=1050`.
