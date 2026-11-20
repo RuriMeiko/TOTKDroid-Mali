@@ -612,24 +612,20 @@ void vk_pace_frame(void) {
         // time is what a 60 fps frame would take, and halved it looked comfortable: the clock stayed low)
         // The render hint defaults to the established wall-time signal; CPU-only timing is opt-in.
         extern uint64_t vk_async_frame_cpu_ns(void);
-        extern int framepace_thermal_level(void);
-        int tl = framepace_thermal_level();
         double hint_busy = game_busy;
         double render_cpu = vk_async_on() ? vk_async_frame_cpu_ns() / 1e6 : 0;
         if (render_cpu > hint_busy) hint_busy = render_cpu;
-        // The frame's whole period minus vsync AND GPU fence wait (SyncWait), only while cool (tl == 0):
-        // previously, GPU fence wait counted as CPU work and drove an ADPF CPU-overboost death spiral when hot.
+        // The frame's whole period minus vsync AND GPU fence wait (SyncWait): captures guest job-worker CPU time at all
+        // thermal levels (preventing 26-28 fps CPU-worker dips when wt=23ms) while NEVER letting GPU wait over-boost CPUs.
         // LARECOMP_ADPF_PERIOD=0: threads' own CPU work only; LARECOMP_AB=<n>:adpfw alternates.
         static int adpf_period = -1;
         if (adpf_period < 0) adpf_period = !getenv("LARECOMP_ADPF_PERIOD") || atoi(getenv("LARECOMP_ADPF_PERIOD")) != 0;
         int abw = AB("adpfw");
         if (abw >= 0 ? abw == 1 : adpf_period) {
-            if (tl == 0) {
-                extern uint64_t g_present_vsync_wait_ns;  // (nvn/objects.c: this frame's wait for the vsync grid)
-                uint64_t wait_tot = g_present_vsync_wait_ns + gpu_wt;
-                uint64_t crit = p > wait_tot ? p - wait_tot : 0;
-                if (crit / 1e6 > hint_busy) hint_busy = crit / 1e6;
-            }
+            extern uint64_t g_present_vsync_wait_ns;  // (nvn/objects.c: this frame's wait for the vsync grid)
+            uint64_t wait_tot = g_present_vsync_wait_ns + gpu_wt;
+            uint64_t crit = p > wait_tot ? p - wait_tot : 0;
+            if (crit / 1e6 > hint_busy) hint_busy = crit / 1e6;
             static uint64_t hot_at;
             if (renderer_present_count() >= hot_at) {
                 hot_at = renderer_present_count() + 600;
@@ -5885,6 +5881,21 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     }
                 }
                 m[23] += dy;
+                return ubo_span(c, size);
+            }
+        }
+        // TOTK 1.4.3 blurred text drop-shadow quad (fs 7234786660b77508, size 0x100): its 4x4 NDC transform sits
+        // at f[8..23] instead of f[0..15] (row 0 = f[8..11] X, row 1 = f[12..15] Y, row 3 = 0 0 0 1). Narrow its X
+        // row by g so blurred drop shadows align 1:1 directly behind their 16:9-narrowed text on 20:9 displays.
+        if (g_game_version == 143 && g_cur_fs_hash == 0x7234786660b77508ull && size >= 0x60 &&
+            f[12] == 0.0f && f[13] > 0.0f && f[13] < 1.9f && f[14] == 0.0f &&
+            f[20] == 0.0f && f[21] == 0.0f && f[22] == 0.0f && f[23] == 1.0f) {
+            extern bool widescreen_allowed(void);
+            float g = widescreen_factor();
+            if (widescreen_allowed() && g > 1.001f) {
+                VkSpan c = vk_transient_copy(f, size, 256);
+                float *m = (float *)c.ptr;
+                for (int i = 8; i < 12; i++) m[i] /= g;
                 return ubo_span(c, size);
             }
         }

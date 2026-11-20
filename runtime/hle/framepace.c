@@ -363,11 +363,15 @@ void framepace_thermal_sample(int thermal, float headroom) {
 #endif
     bool skin_cliff = (thermal >= at) || (batt_dc > 0 && batt_dc >= batt_hot_at && thermal >= 1);
     hot_streak = skin_cliff ? (hot_streak < 1000 ? hot_streak + 1 : hot_streak) : 0;
-    bool hot2 = (thermal >= sev_at) || (have_hr && headroom >= hot_hr) || (hot_streak >= hot_need);
-    bool warm1 = (thermal >= warm_at) || (have_hr && headroom >= warm_hr);
+    // On ColorOS (Find X8), PowerManager headroom can read 0.85-0.91 even while status == 0 (SKIN < 37C, batt 35.9C)
+    // in an air-conditioned room! Only trust headroom escalation when thermal >= 1 (SKIN actually >= 37C).
+    bool hr_hot  = have_hr && thermal >= 1 && headroom >= hot_hr;
+    bool hr_warm = have_hr && thermal >= 1 && headroom >= warm_hr;
+    bool hot2 = (thermal >= sev_at) || hr_hot || (hot_streak >= hot_need);
+    bool warm1 = (thermal >= warm_at) || hr_warm;
     bool batt_ok = batt_dc <= 0 || batt_dc <= batt_cool_at;
-    bool cool1 = (thermal >= 0 && thermal < at) && batt_ok && (!have_hr || headroom < hot_hr - 0.08f);
-    bool cool0 = (thermal >= 0 && thermal < at) && batt_ok && (!have_hr || headroom < warm_hr - 0.10f);
+    bool cool1 = (thermal >= 0 && thermal < at) && batt_ok && (thermal == 0 || !have_hr || headroom < hot_hr - 0.08f);
+    bool cool0 = (thermal == 0) && batt_ok;
     int lvl = __atomic_load_n(&g_thermal_level, __ATOMIC_RELAXED);
 
     if (hot2) {

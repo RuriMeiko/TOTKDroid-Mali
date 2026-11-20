@@ -1656,7 +1656,7 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         margin_pct = mp && *mp ? atoi(mp) : (g_topo.hetero ? 0 : 20);
         const char *me = getenv("LARECOMP_ADPF_MAX_EXTRA");
         max_extra_env = (me && *me) ? 1 : 0;
-        max_extra = max_extra_env ? atoi(me) : 4;
+        max_extra = max_extra_env ? atoi(me) : 6;
         if (max_extra < 0) max_extra = 0;
         if (max_extra > 16) max_extra = 16;
         split_extra = getenv("LARECOMP_ADPF_SPLIT_EXTRA") && atoi(getenv("LARECOMP_ADPF_SPLIT_EXTRA")) != 0;
@@ -1689,21 +1689,23 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         int tl = cur_tl;
         int hm = adpf_therm >= 2 ? atomic_load_explicit(&g_headroom_milli, memory_order_relaxed) : 0;
         int bt = adpf_therm >= 2 ? read_batt_deci_c() : 0;
-        if (tl >= 2 || (adpf_therm >= 2 && (hm >= 900 || (bt > 0 && bt >= batt_crit_dc)))) {
+        // Gate headroom inflation on cur_tl >= 1 so noisy headroom=0.85-0.91 at status 0 (cold room, 35.9C batt)
+        // never downclocks 40.58 fps into 30/35 fps plateaus.
+        if (tl >= 2 || (adpf_therm >= 2 && ((tl >= 1 && hm >= 900) || (bt > 0 && bt >= batt_crit_dc)))) {
             eff_margin = 0;
             if (target_ns < 33333333ull) target_ns = 33333333ull;
-        } else if (adpf_therm >= 2 && (hm >= 850 || (bt > 0 && bt >= batt_hot_dc))) {
+        } else if (adpf_therm >= 2 && ((tl >= 1 && hm >= 850) || (bt > 0 && bt >= batt_hot_dc))) {
             eff_margin = 0;
             if (target_ns < 28500000ull) target_ns = 28500000ull;
-        } else if (tl == 1 || (adpf_therm >= 2 && (hm >= 750 || (bt > 0 && bt >= batt_warm_dc)))) {
+        } else if (tl == 1 || (adpf_therm >= 2 && (bt > 0 && bt >= batt_warm_dc))) {
             eff_margin = 0;
-            uint64_t warm_ns = adpf_therm >= 2 ? 24000000ull : 20000000ull;
+            uint64_t warm_ns = adpf_therm >= 2 ? 23500000ull : 20000000ull;
             if (target_ns < warm_ns) target_ns = warm_ns;
         }
     }
     int eff_max_extra = max_extra;
     if (!max_extra_env && adpf_therm) {
-        int tl_cap = cur_tl >= 2 ? 0 : (cur_tl == 1 ? 2 : 4);
+        int tl_cap = cur_tl >= 2 ? 2 : (cur_tl == 1 ? 4 : 6);
         if (eff_max_extra > tl_cap) eff_max_extra = tl_cap;
     }
     static int last_eff_max = -1;
