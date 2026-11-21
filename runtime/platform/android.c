@@ -284,6 +284,9 @@ void plat_discard(uint64_t addr, uint64_t size) {
 
 // ---- page write tracking (plat_written_pages), supporting up to 2 disjoint regions (e.g. ALIAS + relocated Mali heap).
 static atomic_flag wt_spin = ATOMIC_FLAG_INIT;  // (taken in the signal handler too: no mutex)
+// Reopen contiguous runs of read-only write-tracked blocks around a faulting address (up to wt_frun_bytes each way,
+// default 1024 KB; LARECOMP_WT_FAULT_RUN_KB) in one mprotect (from upstream 4fd9095 / Swap2-Native fault_run).
+static uint64_t wt_frun_bytes = 1024ull * 1024ull;
 static void wt_lock(void) { while (atomic_flag_test_and_set_explicit(&wt_spin, memory_order_acquire)) {} }
 static void wt_unlock(void) { atomic_flag_clear_explicit(&wt_spin, memory_order_release); }
 
@@ -332,6 +335,11 @@ void plat_write_tracking_enable(uint64_t lo, uint64_t hi) {
     uint8_t *s = calloc((size_t)nblks, 1);
     if (!s) return;
     wt_lock();
+    {
+        const char *fe = getenv("LARECOMP_WT_FAULT_RUN_KB");
+        long kb = fe ? atol(fe) : 1024;
+        wt_frun_bytes = kb < 4 ? 4096ull : (uint64_t)kb << 10;
+    }
     int idx = atomic_load_explicit(&wt_nregs, memory_order_relaxed);
     if (idx < MAX_WT_REGIONS && !wt_find_range(lo, hi - lo)) {
         wt_regs[idx] = (WtRegion){lo, hi, s, shift, false};
@@ -373,6 +381,26 @@ static bool wt_fault(uint64_t a) {
     else if (wt_odd_addr == a && ++wt_odd_repeats > 16) { wt_unlock(); return false; }  // (a real fault)
     else if (wt_odd_addr != a) wt_odd_addr = a, wt_odd_repeats = 0;
     if (r->state[p] != 1) wt_odd++;
+    if (r->state[p] == 1) {  // coalesce contiguous read-only run around p into one mprotect (fault_run)
+        uint64_t frun_blks = wt_frun_bytes >> r->shift;
+        if (frun_blks < 1) frun_blks = 1;
+        uint64_t s = p, e = p + 1;
+        while (s > 0 && p - s < frun_blks && r->state[s - 1] == 1) s--;
+        while (e < np && e - p <= frun_blks && r->state[e] == 1) e++;
+        for (uint64_t k = s; k < e; k++) r->state[k] = 2;
+        uint64_t mlo = r->lo + (s << r->shift);
+        uint64_t mhi = r->lo + (e << r->shift);
+        if (mhi > r->hi) mhi = r->hi;
+        if (mprotect((void *)(uintptr_t)mlo, mhi - mlo, PROT_READ | PROT_WRITE))
+            ours = wt_reopen_all();
+        else {
+            wt_stat_fault_pages += (mhi - mlo) >> 12;
+            ours = true;
+        }
+        if (ours) wt_stat_faults++;
+        wt_unlock();
+        return ours;
+    }
     for (uint64_t k = p; k < p + 2 && k < np; k++) {
         if (k != p && r->state[k] != 1) continue;
         uint64_t mlo = r->lo + (k << r->shift);

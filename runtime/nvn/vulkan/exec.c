@@ -29,6 +29,7 @@
 #include "../../kernel.h"
 #include "shaders.h"
 #include "vk.h"
+#include "vk_fpenv.h"
 #include "buffer_copy.h"
 #include "timing_trace.h"
 #include "replay.h"
@@ -97,6 +98,7 @@ uint64_t prof_up_cum;  // (the same, never reset)
 static _Atomic int stat_compiles;
 static _Atomic int live_programs, live_gpipes, live_cpipes;  // (made so far: the memory mappings log, vk_live_counts)
 static void pipe_evict(void);
+static uint64_t g_exec_ns;  // per-submit monotonic timestamp (Pipe.used: no SDL_GetTicksNS() per draw; from BOTWRecomp fd7ec98)
 static uint64_t op_counts[CMD_COUNT];
 bool g_debug_frame;
 static char stats_text[2048];
@@ -183,6 +185,7 @@ static pthread_cond_t done_cv = PTHREAD_COND_INITIALIZER;  // (sw_m: done_cached
 static _Atomic uint64_t sw_submitted;
 static void *seq_waiter(void *arg) {
     (void)arg;
+    vk_fp_thread("vk-seq");
     for (;;) {
         pthread_mutex_lock(&sw_m);
         uint64_t done;
@@ -439,6 +442,7 @@ static void note_gmem_store(int stage);  // (below: it reads the bound storage b
 // before.
 #define CQ_QUERIES (CQ_MAX + 2)
 static _Atomic uint64_t gpu_busy_total;  // (GPU ns working, all submissions so far: ADPF's GPU time per frame)
+uint64_t vk_gpu_busy_total_ns(void) { return atomic_load_explicit(&gpu_busy_total, memory_order_relaxed); }
 static double g_pace_gpu_ms;  // (the last presented frame's GPU busy time: LARECOMP_LOG_PACE)
 // The last presented frame's GPU busy time in ms, -1 unknown (the performance overlay: ui/perf_overlay.mm)
 double vk_frame_gpu_ms(void) { return g_pace_gpu_ms > 0 ? g_pace_gpu_ms : -1; }
@@ -1272,6 +1276,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     uint64_t ta = drvt_t0();
     ring_retire();
     vk_collect_dead();
+    g_exec_ns = SDL_GetTicksNS();
     pipe_evict();
     drvt_add(DT_AFTER, ta);
     if (drvt_on > 0) {
@@ -1792,6 +1797,7 @@ static pthread_cond_t jobs_cond = PTHREAD_COND_INITIALIZER;
 
 static void *worker(void *a) {
     (void)a;
+    vk_fp_thread("vk-compile");
     for (;;) {
         pthread_mutex_lock(&jobs_lock);
         while (!jobs_head) pthread_cond_wait(&jobs_cond, &jobs_lock);
@@ -1819,6 +1825,7 @@ static pthread_mutex_t tjobs_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t tjobs_cond = PTHREAD_COND_INITIALIZER;
 static void *translator(void *a) {
     (void)a;
+    vk_fp_thread("vk-translate");
 #ifdef __ANDROID__
     plat_thread_unpin();
 #endif
@@ -2178,6 +2185,7 @@ static void st_defaults(void) {
 
 void vk_exec_init(void) {
     prof = getenv("LARECOMP_VK_PROF") != NULL;
+    g_exec_ns = SDL_GetTicksNS();
 #ifdef __ANDROID__
     extern void vk_memfd_probe(void);
     vk_memfd_probe();  // (LARECOMP_MEMFD_PROBE=1: memfd_probe.c)
@@ -4315,7 +4323,10 @@ static VkResult make_graphics_pipeline(const PipeKey *k, VkShaderModule vs_mod, 
 #ifdef __ANDROID__
     if (g_vk.exec_stats) pi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
 #endif
-    return vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, out);
+    uint64_t fp = vk_fp_host("vkCreateGraphicsPipelines");
+    VkResult res = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, out);
+    vk_fp_put(fp);
+    return res;
 }
 
 #ifdef __ANDROID__
@@ -4676,6 +4687,7 @@ static void aot_build_job(void *arg) {
 
 static void *aot_loader_thread(void *arg) {
     (void)arg;
+    vk_fp_thread("vk-aot");
     plat_thread_unpin();
     uint64_t t0 = SDL_GetTicksNS();
     uint32_t envf = aot_env_flags();
@@ -9784,7 +9796,9 @@ static void build_compute(void *arg) {
                                                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main",
                                                 .pSpecializationInfo = &spec},
                                       .layout = cp->p.layout};
+    uint64_t fp = vk_fp_host("vkCreateComputePipelines");
     VkResult r = vkCreateComputePipelines(g_vk.dev, g_vk.pcache, 1, &ci, NULL, &cp->pipe);
+    vk_fp_put(fp);
     atomic_fetch_add(&stat_compiles, 1);
     if (r == VK_SUCCESS) atomic_fetch_add(&live_cpipes, 1);
     atomic_store(&cp->p.state, r == VK_SUCCESS ? 1 : 2);
@@ -10715,7 +10729,7 @@ static void draw_(CmdRec *r, bool indexed) {
     }
     ss_enabled();
     if (ss_need(SS_PIPE, ss.pipe == pp->pipe)) { ss.pipe = pp->pipe; stat_pipe_binds++; rpCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pipe); }
-    pp->used = SDL_GetTicksNS(), pp->seq = vk_pending_seq();  // (pipe_evict)
+    pp->used = g_exec_ns, pp->seq = vk_pending_seq();  // (pipe_evict: per-submit timestamp, no clock read per draw)
     uint64_t prof_td_ = prof ? SDL_GetTicksNS() : 0;
     if (prof) prof_key += prof_td_ - prof_tk_;
 

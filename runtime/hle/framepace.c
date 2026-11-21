@@ -232,6 +232,8 @@ void rt_vfr_update(uint64_t vfr) {
 // LARECOMP_THERMAL_AT=<n>: another status line.
 static volatile int g_thermal_hot;     // (1: capped now)
 static volatile int g_thermal_level;   // (0: cool, 1: warm proactive backoff, 2: hot cap)
+static int g_gpu_sat_req;              // (atomic latch from render thread when Mode 4 is GPU-saturated while warm)
+static double g_gpu_sat_ms, g_gpu_sat_fps;
 static int g_thermal_saved = -1;       // (the player's mode while capped)
 static int g_thermal_applied = -1;     // (the mode applied by the thermal cap)
 int framepace_user_fps_mode(void) {
@@ -359,9 +361,12 @@ void framepace_thermal_sample(int thermal, float headroom) {
     if (hot_need < 0) {
         hot_need = getenv("LARECOMP_THERMAL_HOT_N") ? atoi(getenv("LARECOMP_THERMAL_HOT_N")) : 3;
         if (hot_need < 1) hot_need = 1;
-        batt_warm_at = getenv("LARECOMP_THERMAL_BATT_WARM_DC") ? atoi(getenv("LARECOMP_THERMAL_BATT_WARM_DC")) : 388;
-        batt_hot_at = getenv("LARECOMP_THERMAL_BATT_HOT_DC") ? atoi(getenv("LARECOMP_THERMAL_BATT_HOT_DC")) : 395;
-        batt_cool_at = getenv("LARECOMP_THERMAL_BATT_COOL_DC") ? atoi(getenv("LARECOMP_THERMAL_BATT_COOL_DC")) : 385;
+        // ColorOS BatteryManager.EXTRA_TEMPERATURE updates in ~0.9C steps (37.6 -> 38.5 -> 39.4 -> 40.3C);
+        // at 39.4C battery, SKIN is already ~45-46.8C when Game Mode raises HAL thresholds to 53C (status == 0).
+        // Set batt_warm_at=383 (38.3C), batt_hot_at=390 (39.0C -> catches 39.4C immediately), batt_cool_at=380 (38.0C).
+        batt_warm_at = getenv("LARECOMP_THERMAL_BATT_WARM_DC") ? atoi(getenv("LARECOMP_THERMAL_BATT_WARM_DC")) : 383;
+        batt_hot_at = getenv("LARECOMP_THERMAL_BATT_HOT_DC") ? atoi(getenv("LARECOMP_THERMAL_BATT_HOT_DC")) : 390;
+        batt_cool_at = getenv("LARECOMP_THERMAL_BATT_COOL_DC") ? atoi(getenv("LARECOMP_THERMAL_BATT_COOL_DC")) : 380;
     }
 #ifdef __ANDROID__
     int batt_dc = plat_batt_deci_c();
@@ -378,7 +383,8 @@ void framepace_thermal_sample(int thermal, float headroom) {
     // in an air-conditioned room! Only trust headroom escalation when thermal >= 1 (SKIN actually >= 37C).
     bool hr_hot  = have_hr && thermal >= 1 && headroom >= hot_hr;
     bool hr_warm = have_hr && thermal >= 1 && headroom >= warm_hr;
-    bool hot2 = (thermal >= sev_at) || hr_hot || (hot_streak >= hot_need);
+    bool gpu_sat = __atomic_exchange_n(&g_gpu_sat_req, 0, __ATOMIC_ACQ_REL) != 0;
+    bool hot2 = (thermal >= sev_at) || hr_hot || (hot_streak >= hot_need) || gpu_sat;
     bool warm1 = (thermal >= warm_at) || hr_warm || (batt_dc > 0 && batt_dc >= batt_warm_at);
     bool batt_ok = batt_dc <= 0 || batt_dc <= batt_cool_at;
     bool cool1 = (thermal >= 0 && thermal < at) && batt_ok && (thermal == 0 || !have_hr || headroom < hot_hr - 0.08f);
@@ -394,8 +400,12 @@ void framepace_thermal_sample(int thermal, float headroom) {
                 g_settings.fps_mode = 1;
                 g_thermal_applied = 1;
                 g_thermal_hot = 1;
-                LOG("[framepace] thermal step 2 (status %d, headroom %.2f, batt %.1fC): 30 fps\n",
-                    thermal, headroom, batt_dc / 10.0f);
+                if (gpu_sat)
+                    LOG("[framepace] thermal step 2 (gpu-saturated %.1f ms/f, %.1f fps, status %d, batt %.1fC): 30 fps\n",
+                        g_gpu_sat_ms, g_gpu_sat_fps, thermal, batt_dc / 10.0f);
+                else
+                    LOG("[framepace] thermal step 2 (status %d, headroom %.2f, batt %.1fC): 30 fps\n",
+                        thermal, headroom, batt_dc / 10.0f);
             } else {
                 LOG("[framepace] thermal step 2 (status %d, headroom %.2f, batt %.1fC): CPU/ADPF backoff (keeping mode %d)\n",
                     thermal, headroom, batt_dc / 10.0f, g_settings.fps_mode);
@@ -444,5 +454,36 @@ void framepace_thermal_sample(int thermal, float headroom) {
         LOG("[framepace] thermal step -> 0 cooled (status %d, headroom %.2f): full pace\n", thermal, headroom);
     } else if (lvl > 0 && !cool0) {
         cool = 0;
+    }
+}
+
+// Secondary thermal safety net when OEM Game Mode hides HAL thermal status (status == 0 up to 53C SKIN) and
+// BatteryManager lags behind SKIN rise: if Mode 4 (40 FPS) is GPU-saturated (>= 24.5 ms/frame) and FPS falls
+// below 35 for 3 consecutive 2s windows (~6s) while battery >= 38.0C, cleanly step down to 30.43 FPS before
+// ColorOS slams Mali-G925 to its emergency 12-18 FPS floor. LARECOMP_GPU_SAT_STEP=0: off.
+void framepace_gpu_sat_sample(double gpu_ms_per_frame, double fps) {
+    static int on = -1, streak;
+    if (on < 0) on = !getenv("LARECOMP_GPU_SAT_STEP") || atoi(getenv("LARECOMP_GPU_SAT_STEP")) != 0;
+    if (!on) return;
+#ifdef __ANDROID__
+    int batt_dc = plat_batt_deci_c();
+#else
+    int batt_dc = 0;
+#endif
+    int fm = __atomic_load_n(&g_settings.fps_mode, __ATOMIC_RELAXED);
+    int lvl = __atomic_load_n(&g_thermal_level, __ATOMIC_RELAXED);
+    if (fm != 4 || lvl >= 2 || (batt_dc > 0 && batt_dc < 380)) {
+        streak = 0;
+        return;
+    }
+    if (gpu_ms_per_frame >= 24.5 && fps > 5.0 && fps < 35.0) {
+        if (++streak >= 3) {
+            streak = 0;
+            g_gpu_sat_ms = gpu_ms_per_frame;
+            g_gpu_sat_fps = fps;
+            __atomic_store_n(&g_gpu_sat_req, 1, __ATOMIC_RELEASE);
+        }
+    } else {
+        streak = 0;
     }
 }

@@ -15,6 +15,32 @@
 #include "replay.h"
 #include "timing_trace.h"
 #include "device_compat.h"
+#include "vk_fpenv.h"
+#if defined(__aarch64__)
+static inline uint64_t fp_get(void) { uint64_t v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v; }
+static inline void fp_set(uint64_t v) { __asm__ volatile("msr fpcr, %0" :: "r"(v)); }
+#else
+static inline uint64_t fp_get(void) { return 0; }
+static inline void fp_set(uint64_t v) { (void)v; }
+#endif
+bool vk_fp_guest_kept(void) {
+    static int kept = -1;
+    if (kept < 0) { const char *e = getenv("LARECOMP_VK_GUEST_FPCR"); kept = e && atoi(e) != 0; }
+    return kept;
+}
+uint64_t vk_fp_host(const char *where) {
+    uint64_t v = fp_get();
+    if (!v) return 0;
+    static atomic_int logged;
+    if (!atomic_exchange(&logged, 1))
+        LOG("[vk] %s: started with the game's FPCR 0x%llx, %s\n", where, (unsigned long long)v,
+            vk_fp_guest_kept() ? "kept (LARECOMP_VK_GUEST_FPCR)" : "the host's (0) set");
+    if (vk_fp_guest_kept()) return 0;
+    fp_set(0);
+    return v;
+}
+void vk_fp_put(uint64_t v) { if (v) fp_set(v); }
+void vk_fp_thread(const char *name) { (void)vk_fp_host(name); }
 #include "../output_scale.h"
 #include "../renderer.h"
 
@@ -973,7 +999,9 @@ static void create_device(void) {
                                   .queueCount = 1, .pQueuePriorities = &prio};
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f, .queueCreateInfoCount = 1,
                              .pQueueCreateInfos = &qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
+    uint64_t fp_dev = vk_fp_host("vkCreateDevice");
     VK_CHECK(vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev));
+    vk_fp_put(fp_dev);
 #ifdef __ANDROID__
     volkLoadDevice(g_vk.dev);
     compat_aliases();
@@ -2274,9 +2302,21 @@ void backend_present(NvnTexture *t) {
     prev_present = now;
     if (now - last_fps_time >= fps_iv) {
         extern const char *game_level_name(void);
-        if (last_fps_time > 0)
+        if (last_fps_time > 0) {
+            double dt_s = now - last_fps_time;
+            double cur_fps = frames / dt_s;
             LOG("[vk] t=%.1f frame %llu %.1f fps max %.0fms level %s (%s)\n", now, (unsigned long long)total_frames,
-                frames / (now - last_fps_time), max_gap * 1000.0, game_level_name(), renderer_stats());
+                cur_fps, max_gap * 1000.0, game_level_name(), renderer_stats());
+#ifdef __ANDROID__
+            extern uint64_t vk_gpu_busy_total_ns(void);
+            extern void framepace_gpu_sat_sample(double gpu_ms_per_frame, double fps);
+            static uint64_t last_gbusy;
+            uint64_t gtot = vk_gpu_busy_total_ns();
+            uint64_t gdelta = gtot >= last_gbusy ? gtot - last_gbusy : 0;
+            last_gbusy = gtot;
+            if (frames > 0 && gdelta > 0) framepace_gpu_sat_sample((gdelta / 1e6) / frames, cur_fps);
+#endif
+        }
         max_gap = 0;
         frames = 0;
         last_fps_time = now;
