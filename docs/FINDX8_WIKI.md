@@ -126,7 +126,15 @@ cd /home/ruri-meiko/TOTKDroid && git bundle create ~/TOTKDroid_KEEP_wip-aot-prew
 
 ## 5. Trạng thái Triển khai Hiện tại (2026-11-21)
 
-- **Hotlib đang chạy sẵn trên Find X8 (giữ nguyên save gốc của bạn):** `android/out/libmain-v32.so` (`3.54 MB`).
+- **Hotlib đang chạy sẵn trên Find X8 (giữ nguyên save gốc của bạn):** `android/out/libmain-v33.so` (`3.54 MB`).
+- **Kết quả thực tế Giai đoạn 13 (`v33` — Adaptive Near-Plane Push triệt sọc Z-fighting ở xa trên Mali-G925):**
+  - **Đo trực tiếp pipeline depth & ma trận chiếu thực tế của TOTK (`depth_probe.log` / `proj_probe.log`):**
+    - G-buffer depth là `0x34` = `VK_FORMAT_D32_SFLOAT`, dùng **Standard-Z** (`LESS` / `LESS_OR_EQUAL`), `depthBias = 0`, `near = 0.10 m` (`0x3dcccccd`), `far = 25,000 m` (`0x46c35000`) → tỉ lệ `250,000 : 1` khiến 1 ULP ở 250 m là **`3.73 cm`** (khớp chính xác độ rộng sọc ngang trên bọt thác nước & phiến đá!).
+    - Mali-G925 `r49p1` không có `VK_EXT_depth_clip_control` / `VK_EXT_depth_bias_control`, và trong Standard-Z kể cả có `depth_clip_control` cũng chỉ cứu ≤0.5 ULP; giảm `far` cũng vô tác dụng.
+  - **Giải pháp `fix_near_plane` (`runtime/native.c`, `runtime/nvn/objects.c`):**
+    - Hook chính xác lệnh `ldr s0, [x19, #0x134]` tại `main+0x628c20` (`0xbd413660`) ngay trước khi TOTK lưu vào `sead::PerspectiveProjection::mNear` (`[x20 + 0x98]`) và tự dựng lại `P`, `invP`, `cbuf 0` (đồng bộ 100% sương mù, nước, SSAO, DOF, ánh sáng, đổ bóng, `0.00 ms` GPU, giữ nguyên AOT v5).
+    - **Chơi thường:** đẩy `near` `0.10 → 0.90 m` (**9×** độ chính xác độ sâu, `4.1 mm/ULP` ở 250 m, gần bằng chuẩn `1.00 m` của BOTW gốc); **khi zoom Scope (`fovy < 34°`)**: nâng mượt lên **`1.50 m`** (**15×**, `2.5 mm/ULP` ở 250 m). Tự nhả về mặc định khi vào cutscene hoặc hội thoại cận mặt (`rt_in_cutscene() || widescreen_talk()`), không ghi đè `[x19 + 0x134]` trong RAM. Biến tinh chỉnh: `LARECOMP_NEAR_MIN` (mặc định `0.90`, `0` = tắt) và `LARECOMP_NEAR_ZOOM` (mặc định `1.50`).
+  - **Xác minh mắt thật trên Find X8 (`v33_verify.log` + test người dùng):** Hết sạch sọc Z-fighting ở cả khi mở zoom lẫn khi tắt zoom, không lỗi đồ họa, không cắt gần bất thường, `fbcopy = 0`, `breaks = 0`.
 - **Kết quả thực tế Giai đoạn 12 (`v32` — Port hoàn chỉnh `4fd9095` + Đối chiếu chuẩn vàng `gold_ref` 2760×1256 + PR #80):**
   - **Mở PR #80 lên `mamcjr/TOTKDroid`** (`RuriMeiko:pr/mali-gpu-cpu-optimizations`, đóng PR #79 cũ): gộp sạch 4 commit trên `main` (`85dbbf0`): ADPF Mali GPU/SyncWait/repin, 4-way DS cache + intra-list `gcopy` + WC staging, `STORE_OP_NONE`, và `subpassLoad` tự động 1:1 + selective ROAA.
   - **Đối chiếu video `v31` vs chuẩn vàng `gold_ref` (`2760×1256` @ 16 Mbps, `fbcopy = 2,640–2,706`, `breaks = 0`, `snone = 0`, tắt toàn bộ tối ưu Mali):** xác nhận dải sọc ngang 1-pixel ở bọt thác nước và phiến đá xa ~250m khi zoom Scope xuất hiện **giống hệt 100% trong `gold_ref`** (Z-fighting độ sâu đồng phẳng ở cự ly xa khi `near=1m, far=25000m`, không phải lỗi của tối ưu Mali; đã dò extension Mali-G925 `r49p1` xác nhận driver chưa hỗ trợ `VK_EXT_depth_clip_control`).
