@@ -170,6 +170,8 @@ TexBackend *vk_tex(NvnTexture *t, bool for_render);  // backend image (uploads C
 void vk_tex_upload_for_mips(NvnTexture *t);  // (drawn into at a level past 0: the CPU's contents first, if never uploaded)
 VkFormat vk_format(uint32_t nvn_format);
 bool vk_format_alpha_one(uint32_t nvn_format);
+bool vk_format_view_exact(uint32_t nvn_format);
+int vk_format_components(uint32_t nvn_format);
 bool renderer_texture_scalable(NvnTexture *t);
 uint8_t vk_texture_scale_group(NvnTexture *t);
 void vk_make_scalable_like(NvnTexture *t, NvnTexture *like);  // (a pass's attachment the size of a scaled one)

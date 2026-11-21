@@ -311,9 +311,15 @@ void framepace_thermal_sample(int thermal, float headroom) {
     }
     {   // (every 30 readings: what Android says, to tune the line - android/autotest.sh logs)
         static unsigned n;
-        if (n++ % 30 == 0)
+        if (n++ % 30 == 0) {
+#ifdef __ANDROID__
+            LOG("[thermal] status %d, headroom %.2f, batt %.1fC, lvl %d%s\n", thermal, headroom,
+                plat_batt_deci_c() / 10.0f, g_thermal_level, g_thermal_hot ? ", capped" : "");
+#else
             LOG("[thermal] status %d, headroom %.2f, lvl %d%s\n", thermal, headroom, g_thermal_level,
                 g_thermal_hot ? ", capped" : "");
+#endif
+        }
     }
     bool have_hr = headroom >= 0.0f;
     int sev_at = at > 3 ? at : 3;
@@ -349,10 +355,11 @@ void framepace_thermal_sample(int thermal, float headroom) {
     //   level 2 (hot):  thermal >= 3 (SEVERE), headroom >= 0.88, OR sustained thermal >= at (2 = ColorOS SKIN 40.0 C
     //                   hard GPU throttle cliff, where headroom still reads ~0.50) / battery >= 39.5 C -> cleanly step
     //                   down 40.58 -> 30.43 fps to cut ~35-40% power and prevent ColorOS's 13-20 fps emergency clamp.
-    static int hot_streak, hot_need = -1, batt_hot_at = -1, batt_cool_at = -1;
+    static int hot_streak, hot_need = -1, batt_warm_at = -1, batt_hot_at = -1, batt_cool_at = -1;
     if (hot_need < 0) {
         hot_need = getenv("LARECOMP_THERMAL_HOT_N") ? atoi(getenv("LARECOMP_THERMAL_HOT_N")) : 3;
         if (hot_need < 1) hot_need = 1;
+        batt_warm_at = getenv("LARECOMP_THERMAL_BATT_WARM_DC") ? atoi(getenv("LARECOMP_THERMAL_BATT_WARM_DC")) : 388;
         batt_hot_at = getenv("LARECOMP_THERMAL_BATT_HOT_DC") ? atoi(getenv("LARECOMP_THERMAL_BATT_HOT_DC")) : 395;
         batt_cool_at = getenv("LARECOMP_THERMAL_BATT_COOL_DC") ? atoi(getenv("LARECOMP_THERMAL_BATT_COOL_DC")) : 385;
     }
@@ -361,14 +368,18 @@ void framepace_thermal_sample(int thermal, float headroom) {
 #else
     int batt_dc = 0;
 #endif
-    bool skin_cliff = (thermal >= at) || (batt_dc > 0 && batt_dc >= batt_hot_at && thermal >= 1);
+    // On ColorOS Android 17 (Find X8), PowerManager.getCurrentThermalStatus() can stay 0 (headroom ~0.53) even
+    // while HAL SKIN >= 41C (status 2) and PhoneTemp reaches 45C — while BatteryManager temp accurately reads
+    // 39.5..41.4C. Gate noisy headroom on thermal >= 1 (cold-room protection at ~35.9C batt), but trust physical
+    // battery temperature >= 39.5C (hot2) and >= 38.8C (warm1) regardless of PowerManager status.
+    bool skin_cliff = (thermal >= at) || (batt_dc > 0 && batt_dc >= batt_hot_at);
     hot_streak = skin_cliff ? (hot_streak < 1000 ? hot_streak + 1 : hot_streak) : 0;
     // On ColorOS (Find X8), PowerManager headroom can read 0.85-0.91 even while status == 0 (SKIN < 37C, batt 35.9C)
     // in an air-conditioned room! Only trust headroom escalation when thermal >= 1 (SKIN actually >= 37C).
     bool hr_hot  = have_hr && thermal >= 1 && headroom >= hot_hr;
     bool hr_warm = have_hr && thermal >= 1 && headroom >= warm_hr;
     bool hot2 = (thermal >= sev_at) || hr_hot || (hot_streak >= hot_need);
-    bool warm1 = (thermal >= warm_at) || hr_warm;
+    bool warm1 = (thermal >= warm_at) || hr_warm || (batt_dc > 0 && batt_dc >= batt_warm_at);
     bool batt_ok = batt_dc <= 0 || batt_dc <= batt_cool_at;
     bool cool1 = (thermal >= 0 && thermal < at) && batt_ok && (thermal == 0 || !have_hr || headroom < hot_hr - 0.08f);
     bool cool0 = (thermal == 0) && batt_ok;

@@ -157,6 +157,15 @@ bool renderer_format_is_depth(uint32_t f) { return f >= 0x31 && f <= 0x36; }
 bool renderer_format_has_stencil(uint32_t f) { return f == 0x31 || f == 0x35 || f == 0x36; }
 VkFormat vk_format(uint32_t f) { return fmt_of(f).vf; }
 bool vk_format_alpha_one(uint32_t f) { return fmt_of(f).alpha_one; }
+// (sampling it reads exactly what a subpassLoad of its attachment view would: no forced alpha, channel remap or RGB expand)
+bool vk_format_view_exact(uint32_t f) { VkFmt m = fmt_of(f); return !m.alpha_one && !m.chan[0] && !m.expand_rgb; }
+// Number of stored color channels in the Vulkan image format (missing G/B read as 0.0, missing A reads as 1.0 in Vulkan).
+int vk_format_components(uint32_t f) {
+    if (f >= 0x01 && f <= 0x0C) return 1;
+    if (f >= 0x0D && f <= 0x18) return 2;
+    if (f == 0x3F || f == 0x40) return 3;
+    return 4;
+}
 bool renderer_format_alpha_one(uint32_t f) { return fmt_of(f).alpha_one; }
 
 static VkImageAspectFlags aspect_of(uint32_t f) {

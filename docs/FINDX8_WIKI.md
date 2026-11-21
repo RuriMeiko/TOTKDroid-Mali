@@ -124,9 +124,13 @@ cd /home/ruri-meiko/TOTKDroid && git bundle create ~/TOTKDroid_KEEP_wip-aot-prew
 
 ---
 
-## 5. Trạng thái Triển khai Hiện tại (2026-11-20 chiều)
+## 5. Trạng thái Triển khai Hiện tại (2026-11-21)
 
-- **Hotlib đang chạy sẵn trên Find X8 (AOT đã warm `1269/1269` pipeline / `506` program trong `457 ms`, giữ nguyên save gốc `12:18` của bạn):** `android/out/libmain-v29.so` (`3.70 MB`).
+- **Hotlib đang chạy sẵn trên Find X8 (AOT v5 đã warm `1227/1227` pipeline / `516` program trong `560 ms`, giữ nguyên save gốc của bạn):** `android/out/libmain-v30.so` (`3.53 MB`).
+- **Kết quả thực tế Giai đoạn 10 (`v30` — Sửa triệt để `fetch_entry_exact` cho format 1/2/3 kênh + Sửa mù nhiệt ColorOS Android 17 `status == 0` + AOT Cache sống vĩnh viễn qua các bản build):**
+  - **Sửa `breaks/2s` `902–914 → 82` (`-91%`) & `0` lỗi từ chối `fb fetch` (`textures.c`, `vk.h`, `exec.c`, `fb_fetch_analyze.h`):** thêm `vk_format_components()` để `fetch_entry_exact()` chấp nhận swizzle mặc định Vulkan cho các kênh không tồn tại (`0x3F` `B10G11R11_UFLOAT` `{R,G,B,1}` và `0x0A` `R32_SFLOAT` `{R,0,0,1}`); tách bộ chứng minh 1:1 ra `fb_fetch_analyze.h` (nâng buffer dòng `1024`, xử lý `na > 16`, chặn `flip_y/flip_x`). Xác minh trên 254 cặp shader thật của TOTK (`35` proven 1:1) và test sống trên Find X8: `0` lỗi `not exact`, `breaks/2s = 81–82` (`0` break toàn bộ pass 8-color & 6-color), khóa cứng `40.6 FPS` (`24.6 ms`, `wait 20 ms`).
+  - **Sửa mù bộ điều nhiệt ColorOS Android 17 (`hle/framepace.c`):** khi `PowerManager.getCurrentThermalStatus()` bị kẹt `0` dù `SKIN >= 41 °C` / pin `39.5–41.4 °C`, vẫn giữ chặn `thermal >= 1` cho `headroom` ảo phòng lạnh, nhưng tin nhiệt pin vật lý `>= 38.8 °C` (`warm1`) và `>= 39.5 °C` (`hot2`, 3s) để tự lùi êm `40.58 → 30.43 FPS` (KHÔNG hạ `scene_scale`).
+  - **AOT Cache bền vững qua rebuild & nâng trần toàn game (`CMakeLists.txt`, `gen_trans_hash.cmake`, `exec.c`, `device_compat.h`):** thay `__DATE__ __TIME__` bằng SHA-256 build-time của 4 file dịch shader (`AOT_TRANS_SRC_HASH`), `AOT_VER=5`, nâng `AOT_CAP=16384`, `AOT_PROG_CAP=8192`, `LARECOMP_AOT_MAX=16384`, `pipe_keep=10000` (14 GB+), `VK_BACKEND_PIPELINE_CACHE_MAX=256 MiB`, đổi `aot_record()` sang hash `O(1)`, mở `aot_progs_ready` trước vòng chờ pipeline worker. Kết quả A/B Lượt 1 → Lượt 2: `compile` `-98.7%` (`1,130 → 15`), `skipped` `-99.7%` (`7,339 → 23`), `waited` `-97.6%` (`577 → 14 ms`).
 - **Kết quả A/B thực tế Giai đoạn 9 (`v29` — Diệt tận gốc lỗi 2 texture nháy đè nhau trên Mali-G925 bằng Hardware Framebuffer Fetch `subpassLoad` tự động + ROAA chọn lọc + `STORE_OP_NONE=2`):**
   - **Nguyên nhân gốc (xác nhận qua code audit với Claude Opus 5.5 + đo thực tế trên `user_cam_trace.txt`):**
     - `INPLACE_NOBREAK=1` (mặc định ở `8817b0c`) gộp pass 8-color G-buffer nhưng shader vẫn đọc qua `sampler2D` (không phải `subpassInput`). ROAA chỉ đồng bộ truy cập attachment, nên texture unit của Mali-G925 đọc nhầm **bản G-buffer khung trước còn nằm trong DRAM** trong khi khung mới đang ở tile memory → gây hiện tượng **2 texture nháy đè lên nhau theo mảng chữ nhật 16×16** dọc đập bờ hồ, thác nước, vách đá ven hồ và hồ nhỏ mỗi khi xoay cam.

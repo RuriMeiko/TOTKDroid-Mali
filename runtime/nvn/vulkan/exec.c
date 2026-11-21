@@ -2,6 +2,7 @@
 #include <SDL3/SDL_cpuinfo.h>
 #include "writeback_policy.h"
 #include <SDL3/SDL_timer.h>
+#include <ctype.h>
 #include <float.h>
 #include <math.h>
 #include <stdarg.h>
@@ -3764,171 +3765,7 @@ static void init_maxwell_globals(void) {
 static uint64_t aot_prog_key_hash(const Prog *p);  // (below)
 #endif
 
-// Statically proves which fragment texture slots (0..15) sample ONLY the exact 1:1 current fragment pixel:
-// VS must compute vK.w = gl_Position.w, vK.x = (w + pos.x) * 0.5, vK.y = (w - pos.y) * 0.5;
-// FS must sample tS ONLY with vec2(vK.x * (1/vK.w), vK.y * (1/vK.w)) (no offset, refraction, gather, or tsize).
-// Works automatically for every 1:1 G-buffer shader across the entire game (zero hardcoded hashes, zero false positives).
-static uint16_t analyze_1to1_gbuf_slots(const char *vs, const char *fs) {
-    if (!vs || !fs) return 0;
-    int pos_r[4] = {-1, -1, -1, -1};
-    int16_t add_a[256], add_b[256], mh_a[256], mh_b[256];
-    uint8_t add_neg[256], mh_neg[256];
-    int16_t v_w[32], vx_a[32], vx_b[32], vy_a[32], vy_b[32];
-    uint8_t vx_neg[32], vy_neg[32];
-    memset(add_a, -1, sizeof add_a); memset(add_b, -1, sizeof add_b);
-    memset(mh_a, -1, sizeof mh_a);   memset(mh_b, -1, sizeof mh_b);
-    memset(add_neg, 0, sizeof add_neg); memset(mh_neg, 0, sizeof mh_neg);
-    memset(v_w, -1, sizeof v_w);
-    memset(vx_a, -1, sizeof vx_a); memset(vx_b, -1, sizeof vx_b);
-    memset(vy_a, -1, sizeof vy_a); memset(vy_b, -1, sizeof vy_b);
-    memset(vx_neg, 0, sizeof vx_neg); memset(vy_neg, 0, sizeof vy_neg);
-
-    for (const char *p = vs; *p;) {
-        const char *eol = strchr(p, '\n');
-        size_t len = eol ? (size_t)(eol - p) : strlen(p);
-        const char *s = p;
-        while (len && (*s == ' ' || *s == '\t')) s++, len--;
-        if (len > 10) {
-            char line[256];
-            size_t cl = len < sizeof line - 1 ? len : sizeof line - 1;
-            memcpy(line, s, cl); line[cl] = 0;
-            int c, r0, r1, r2, vk;
-            if (sscanf(line, "gl_Position[%d] = uintBitsToFloat(r%d);", &c, &r0) == 2 && c >= 0 && c < 4 && r0 >= 0 && r0 < 256) {
-                pos_r[c] = r0;
-            } else if (sscanf(line, "v%d[%d] = uintBitsToFloat(r%d);", &vk, &c, &r0) == 3 && vk >= 0 && vk < 32 && r0 >= 0 && r0 < 256) {
-                if (c == 3) v_w[vk] = (int16_t)r0;
-                else if (c == 0) { vx_a[vk] = mh_a[r0]; vx_b[vk] = mh_b[r0]; vx_neg[vk] = mh_neg[r0]; }
-                else if (c == 1) { vy_a[vk] = mh_a[r0]; vy_b[vk] = mh_b[r0]; vy_neg[vk] = mh_neg[r0]; }
-            } else if (sscanf(line, "r%d = floatBitsToUint((uintBitsToFloat(r%d) + uintBitsToFloat(r%d)));", &r0, &r1, &r2) == 3 &&
-                       r0 >= 0 && r0 < 256 && r1 >= 0 && r1 < 256 && r2 >= 0 && r2 < 256) {
-                add_a[r0] = (int16_t)r1; add_b[r0] = (int16_t)r2; add_neg[r0] = 0; mh_a[r0] = -1;
-            } else if (sscanf(line, "r%d = floatBitsToUint((uintBitsToFloat(r%d) + (-uintBitsToFloat(r%d))));", &r0, &r1, &r2) == 3 &&
-                       r0 >= 0 && r0 < 256 && r1 >= 0 && r1 < 256 && r2 >= 0 && r2 < 256) {
-                add_a[r0] = (int16_t)r1; add_b[r0] = (int16_t)r2; add_neg[r0] = 1; mh_a[r0] = -1;
-            } else if (sscanf(line, "r%d = floatBitsToUint((uintBitsToFloat(r%d) * uintBitsToFloat(0x3f000000u)));", &r0, &r1) == 2 &&
-                       r0 >= 0 && r0 < 256 && r1 >= 0 && r1 < 256) {
-                int16_t aa = add_a[r1], ab = add_b[r1]; uint8_t an = add_neg[r1];
-                mh_a[r0] = aa; mh_b[r0] = ab; mh_neg[r0] = an;
-                add_a[r0] = -1;
-            } else if (line[0] == 'r' && sscanf(line, "r%d = ", &r0) == 1 && r0 >= 0 && r0 < 256) {
-                add_a[r0] = -1; mh_a[r0] = -1;
-            }
-        }
-        p = eol ? eol + 1 : p + strlen(p);
-    }
-    if (pos_r[0] < 0 || pos_r[1] < 0 || pos_r[3] < 0) return 0;
-    uint32_t sv_mask = 0;
-    for (int k = 0; k < 32; k++) {
-        if (v_w[k] != pos_r[3]) continue;
-        bool xok = vx_a[k] >= 0 && !vx_neg[k] &&
-                   ((vx_a[k] == pos_r[3] && vx_b[k] == pos_r[0]) || (vx_a[k] == pos_r[0] && vx_b[k] == pos_r[3]));
-        bool yok = vy_a[k] >= 0 && vy_neg[k] && vy_a[k] == pos_r[3] && vy_b[k] == pos_r[1];
-        if (xok && yok) sv_mask |= 1u << k;
-    }
-    if (!sv_mask) return 0;
-
-    const char *mpos = strstr(fs, "void main()");
-    if (!mpos) return 0;
-    uint8_t kind[256] = {0}, var[256] = {0};  // 1=vx 2=vy 3=vw 4=invw 5=uvx 6=uvy
-    uint8_t skind[16][256], svar[16][256];
-    uint8_t sis_if[16] = {0};
-    int sp_d = 0;
-    uint32_t proven = 0, bad = 0;
-
-    for (const char *p = mpos; *p;) {
-        const char *eol = strchr(p, '\n');
-        size_t len = eol ? (size_t)(eol - p) : strlen(p);
-        const char *s = p;
-        while (len && (*s == ' ' || *s == '\t')) s++, len--;
-        if (len > 0) {
-            char line[320];
-            size_t cl = len < sizeof line - 1 ? len : sizeof line - 1;
-            memcpy(line, s, cl); line[cl] = 0;
-            // Track control flow braces carefully so `if { ... } else { ... }` restores register state
-            if (!strncmp(line, "} else {", 8)) {
-                if (sp_d > 0 && sis_if[sp_d - 1]) {
-                    memcpy(kind, skind[sp_d - 1], sizeof kind);
-                    memcpy(var, svar[sp_d - 1], sizeof var);
-                }
-            } else {
-                bool has_open = strchr(line, '{') != NULL;
-                bool has_close = strchr(line, '}') != NULL;
-                if (has_open && !has_close) {
-                    if (sp_d < 16) {
-                        bool is_if = !strncmp(line, "if (", 4);
-                        sis_if[sp_d] = is_if ? 1 : 0;
-                        if (is_if) {
-                            memcpy(skind[sp_d], kind, sizeof kind);
-                            memcpy(svar[sp_d], var, sizeof var);
-                        }
-                        sp_d++;
-                    }
-                } else if (has_close && !has_open) {
-                    if (sp_d > 0) {
-                        sp_d--;
-                        if (sis_if[sp_d]) {
-                            for (int q = 0; q < 256; q++)
-                                if (kind[q] != skind[sp_d][q] || var[q] != svar[sp_d][q]) kind[q] = 0;
-                        }
-                    }
-                }
-            }
-            // Check texture calls on tN
-            const char *tp;
-            if ((tp = strstr(line, "texture(t")) != NULL || (tp = strstr(line, "textureLod(t")) != NULL) {
-                int slot = -1, ru = -1, rv = -1;
-                const char *tnum = strchr(tp, '(');
-                if (tnum) tnum++;
-                if (tnum && (sscanf(tnum, "t%d, vec2(uintBitsToFloat(r%d), uintBitsToFloat(r%d))", &slot, &ru, &rv) == 3)) {
-                    if (slot >= 0 && slot < 16) {
-                        if (ru >= 0 && ru < 256 && rv >= 0 && rv < 256 &&
-                            kind[ru] == 5 && kind[rv] == 6 && var[ru] == var[rv])
-                            proven |= 1u << slot;
-                        else
-                            bad |= 1u << slot;
-                    }
-                } else if (tnum && sscanf(tnum, "t%d,", &slot) == 1 && slot >= 0 && slot < 16) {
-                    bad |= 1u << slot;
-                }
-            }
-            if ((tp = strstr(line, "textureGather(t")) != NULL || (tp = strstr(line, "texelFetch(t")) != NULL ||
-                (tp = strstr(line, "textureGrad(t")) != NULL || (tp = strstr(line, "tsize")) != NULL) {
-                int slot = -1;
-                const char *d = tp;
-                while (*d && (*d < '0' || *d > '9')) d++;
-                if (*d && sscanf(d, "%d", &slot) == 1 && slot >= 0 && slot < 16) bad |= 1u << slot;
-            }
-            // Track register assignments rD = ...
-            int rd, ra, rb, vk, vc;
-            if (line[0] == 'r' && sscanf(line, "r%d = ", &rd) == 1 && rd >= 0 && rd < 256) {
-                const char *eq = strstr(line, " = ");
-                uint8_t nk = 0, nv = 0;
-                if (eq) {
-                    const char *rhs = eq + 3;
-                    if (sscanf(rhs, "as_u(v%d[%d]", &vk, &vc) == 2 && vk >= 0 && vk < 32 && (sv_mask & (1u << vk))) {
-                        if (vc == 0) nk = 1, nv = (uint8_t)vk;
-                        else if (vc == 1) nk = 2, nv = (uint8_t)vk;
-                        else if (vc == 3) nk = 3, nv = (uint8_t)vk;
-                    } else if (sscanf(rhs, "floatBitsToUint((1.0f / uintBitsToFloat(r%d)));", &ra) == 1 &&
-                               ra >= 0 && ra < 256 && kind[ra] == 3) {
-                        nk = 4, nv = var[ra];
-                    } else if (sscanf(rhs, "floatBitsToUint((uintBitsToFloat(r%d) * uintBitsToFloat(r%d)));", &ra, &rb) == 2 &&
-                               ra >= 0 && ra < 256 && rb >= 0 && rb < 256 && kind[ra] && kind[rb] && var[ra] == var[rb]) {
-                        if ((kind[ra] == 1 && kind[rb] == 4) || (kind[rb] == 1 && kind[ra] == 4)) nk = 5, nv = var[ra];
-                        else if ((kind[ra] == 2 && kind[rb] == 4) || (kind[rb] == 2 && kind[ra] == 4)) nk = 6, nv = var[ra];
-                    } else if (rhs[0] == 'r' && sscanf(rhs, "r%d;", &ra) == 1 && ra >= 0 && ra < 256) {
-                        char chk[16];
-                        snprintf(chk, sizeof chk, "r%d;", ra);
-                        if (!strcmp(rhs, chk)) nk = kind[ra], nv = var[ra];
-                    }
-                }
-                kind[rd] = nk; var[rd] = nv;
-            }
-        }
-        p = eol ? eol + 1 : p + strlen(p);
-    }
-    return (uint16_t)(proven & ~bad);
-}
+#include "fb_fetch_analyze.h"
 
 static void translate_program(void *arg) {
     Prog *p = arg;
@@ -3984,7 +3821,7 @@ static void translate_program(void *arg) {
 #endif
     p->vs_uses_vid = strstr(p->vi->msl, "gl_VertexIndex") != NULL;
     if (!p->fkey.fb_fetch_mask && p->fi)
-        p->fi->fb_fetch_cand_mask = analyze_1to1_gbuf_slots(p->vi->msl, p->fi->msl);
+        p->fi->fb_fetch_cand_mask = analyze_1to1_gbuf_slots(p->vi->msl, p->fi->msl, p->vkey.flip_y != 0, p->vkey.flip_x != 0);
     {
         const char *gp = strstr(p->fi->msl, "textureGather(t");
         int gslot = gp ? atoi(gp + 15) : -1;
@@ -4333,11 +4170,11 @@ static int pipe_keep(void) {
         // (every GPU but Adreno's, BOTWRecomp a3db759: an Xclipse 530 reached 8165 pipelines and 1.6 GB of malloc in an
         // hour, BOTW #327)
         keep = e ? atoi(e) : (g_vk.props.vendorID != 0x5143 || vk_low_ram()) ? 1500 : 0;
-        // (14 GB+ of RAM, a Mali: 5000 for open world; 11-14 GB: 3000 - at 1500 a Find X8 (16 GB) evicted ~500 every 10 s in TOTK's caves and
+        // (14 GB+ of RAM, a Mali: 10000 for multi-region open world; 11-14 GB: 3000 - at 1500 a Find X8 (16 GB) evicted ~500 every 10 s in TOTK's caves and
         // rebuilt them as it turned, 23 -> 28 fps with 3000 in android/autotest.sh; the 1500 is for the 6-8 GB phones)
         uint64_t phys_bytes = (uint64_t)sysconf(_SC_PHYS_PAGES) * (uint64_t)sysconf(_SC_PAGESIZE);
         if (!e && keep == 1500 && !vk_low_ram() && phys_bytes >= (11ull << 30))
-            keep = phys_bytes >= (14ull << 30) ? 5000 : 3000;
+            keep = phys_bytes >= (14ull << 30) ? 10000 : 3000;
         if (keep > 0) LOG("[vk] pipelines kept: at most %d (the least recently used ones destroyed)\n", keep);
     }
     return keep;
@@ -4488,15 +4325,20 @@ static VkResult make_graphics_pipeline(const PipeKey *k, VkShaderModule vs_mod, 
 // VkPipeline from cache/spirv/ + cache/vk_pipelines.bin and RETAIN the shader modules & layouts in aot_prog_tab,
 // so get_program() + get_pipeline() adopt cached programs & pipelines synchronously in ~3 us with ZERO translate,
 // ZERO compile wait, and ZERO skipped draws.
-// LARECOMP_AOT_PIPELINES=0: off; LARECOMP_AOT_MAX=<n>: cap pre-warmed pipelines (default 2500 on >=11 GB RAM).
+// LARECOMP_AOT_PIPELINES=0: off; LARECOMP_AOT_MAX=<n>: cap pre-warmed pipelines (default 16384 on >=11 GB RAM).
 #define AOT_MAGIC      0x544F4150u
 #define AOT_PROG_MAGIC 0x52504F41u
-#define AOT_VER        4u  // 4: BDA shaders read heap base/size dynamically via GHeapAddr (ASLR-invariant)
-#define AOT_CAP        3000
-#define AOT_TAB        8192  // power of 2
-#define AOT_PROG_CAP   2048
-#define AOT_PROG_TAB   4096  // power of 2
-typedef struct { uint32_t magic, ver, key_size, env_flags, count; } AotHdr;
+#define AOT_VER        5u  // 5: v29.3 1:1 fb_fetch prover + content-hashed translator key (survives non-translator rebuilds)
+#define AOT_CAP        16384
+#define AOT_TAB        32768  // power of 2
+#define AOT_PROG_CAP   8192
+#define AOT_PROG_TAB   16384  // power of 2
+#if __has_include("aot_trans_hash.h")
+#include "aot_trans_hash.h"
+#else
+#define AOT_TRANS_SRC_HASH 0x0ull
+#endif
+typedef struct { uint32_t magic, ver, key_size, env_flags, count; uint64_t trans_hash; } AotHdr;
 typedef struct { uint64_t vs_hash, fs_hash, pod_hash; PipeKey k; } AotRec;
 typedef struct { uint64_t vs_hash, fs_hash, pod_hash; VkPipeline pipe; bool used; } AotEnt;
 typedef struct {
@@ -4518,6 +4360,7 @@ typedef struct {
 static pthread_mutex_t aot_lock = PTHREAD_MUTEX_INITIALIZER;
 static AotEnt aot_tab[AOT_TAB];
 static AotRec *aot_recs;
+static uint32_t *aot_rec_idx;      // AOT_TAB open-addressed index+1 into aot_recs by (vh, fh, ph)
 static uint32_t aot_nrecs, aot_saved_nrecs;
 static AotProg *aot_prog_tab;      // AOT_PROG_TAB open-addressed by (vh, fh), retained for get_program()
 static AotProgRec *aot_precs;      // recorded/loaded Prog metadata (AOT_PROG_CAP)
@@ -4529,18 +4372,36 @@ static uint32_t aot_env_flags(void) {
     bool fp16 = vk_fp16_alu_on();
     const char *nc_e = getenv("LARECOMP_VK_FRAG_NC");
     bool frag_nc = nc_e ? atoi(nc_e) != 0 : false;
+    const char *opt_e = getenv("LARECOMP_VK_OPT");
+    const char *opt_fc = getenv("LARECOMP_VK_OPT_FRAG_CS");
+    bool mali_g925 = g_vk.props.vendorID == 0x13B5 && strstr(g_vk.props.deviceName, "G925") != NULL;
+    bool spv_opt_v = opt_e ? atoi(opt_e) != 0 : false;
+    bool spv_opt_fc = opt_e ? atoi(opt_e) != 0 : (opt_fc ? atoi(opt_fc) != 0 : mali_g925);
     bool no_i64 = !g_vk.shader_int64 || g_settings.shader_int32 || getenv("LARECOMP_VK_INT32") != NULL;
     bool bit_half = getenv("LARECOMP_BITWISE_HALF") != NULL;
     bool safe_math = getenv("LARECOMP_SAFE_MATH") != NULL;
     bool dyn_off = getenv("LARECOMP_NO_DYN_UBO") != NULL;
-    // (the translator / runtime build: a cache written by another build may hold GLSL this one would not make)
-    uint32_t build = (uint32_t)hash_words(0xcbf29ce484222325ull, __DATE__ __TIME__, sizeof __DATE__ __TIME__) << 15;
     int roaa = vk_roaa_mode();
-    return build | (g_vk.dyn_render ? 1u : 0u) | (g_vk.eds ? 2u : 0u) | (g_vk.eds2 ? 4u : 0u) |
+    uint32_t api_bucket = g_vk.api >= VK_API_VERSION_1_3 ? 0u : (g_vk.api >= VK_API_VERSION_1_2 ? 1u : 2u);
+    uint32_t flags = (g_vk.dyn_render ? 1u : 0u) | (g_vk.eds ? 2u : 0u) | (g_vk.eds2 ? 4u : 0u) |
            (g_vk.fsr_pipe ? 8u : 0u) | ((roaa & 1) ? 16u : 0u) | (fp16 ? 32u : 0u) |
            (no_i64 ? 64u : 0u) | (bit_half ? 128u : 0u) | (safe_math ? 256u : 0u) |
            (dyn_off ? 512u : 0u) | (structure_on() ? 1024u : 0u) | ((roaa & 2) ? 2048u : 0u) |
-           (frag_nc ? 4096u : 0u) | (vk_fb_fetch_on() ? 8192u : 0u) | (vk_selective_roaa_on() ? 16384u : 0u);
+           (frag_nc ? 4096u : 0u) | (vk_fb_fetch_on() ? 8192u : 0u) | (vk_selective_roaa_on() ? 16384u : 0u) |
+           (spv_opt_v ? (1u << 15) : 0u) | (spv_opt_fc ? (1u << 16) : 0u) |
+           (qcom_no_switch() ? (1u << 17) : 0u) | (g_vk.divisor ? (1u << 18) : 0u) |
+           (api_bucket << 19);
+    if (getenv("LARECOMP_BRX_ALL_LABELS")) flags ^= 1u << 21;
+    if (getenv("LARECOMP_DYN_STACKS")) flags ^= 1u << 22;
+    if (getenv("LARECOMP_NO_STRUCT_SKIPS")) flags ^= 1u << 23;
+    if (getenv("LARECOMP_NO_GFIND_CACHE")) flags ^= 1u << 24;
+    if (getenv("LARECOMP_QCOM_LOCAL")) flags ^= 1u << 25;
+    if (getenv("LARECOMP_NO_VS_SNAP") || getenv("LARECOMP_FS_SNAP") ||
+        getenv("LARECOMP_NO_GATHER_SNAP") || getenv("LARECOMP_NO_GATHER_DREF_ROUND") ||
+        getenv("LARECOMP_TXD_ORDER") || getenv("LARECOMP_NO_TXD") ||
+        getenv("LARECOMP_NO_BANK2") || getenv("LARECOMP_NO_DISCARD"))
+        flags ^= 1u << 26;
+    return flags;
 }
 
 static uint64_t pipe_pod_hash(const PipeKey *k) {
@@ -4684,21 +4545,38 @@ static bool aot_try_adopt_prog(Prog *p) {
     return true;
 }
 
+static void aot_rec_index_insert(uint64_t vh, uint64_t fh, uint64_t ph, uint32_t idx) {  // aot_lock held
+    if (!aot_rec_idx) return;
+    uint32_t s = aot_slot(vh, fh, ph);
+    for (uint32_t i = 0; i < 64; i++, s = (s + 1) & (AOT_TAB - 1)) {
+        if (!aot_rec_idx[s]) { aot_rec_idx[s] = idx + 1; return; }
+        const AotRec *e = &aot_recs[aot_rec_idx[s] - 1];
+        if (e->vs_hash == vh && e->fs_hash == fh && e->pod_hash == ph) return;
+    }
+}
+
 static void aot_record(uint64_t vh, uint64_t fh, const PipeKey *k) {
     if (!vh || !fh) return;
     if (!aot_on()) return;
     uint64_t ph = pipe_pod_hash(k);
     pthread_mutex_lock(&aot_lock);
     if (!aot_recs) aot_recs = calloc(AOT_CAP, sizeof *aot_recs);
-    if (aot_recs && aot_nrecs < AOT_CAP) {
+    if (!aot_rec_idx) aot_rec_idx = calloc(AOT_TAB, sizeof *aot_rec_idx);
+    if (aot_recs && aot_rec_idx && aot_nrecs < AOT_CAP) {
         bool dup = false;
-        for (uint32_t i = 0; i < aot_nrecs && !dup; i++)
-            dup = aot_recs[i].vs_hash == vh && aot_recs[i].fs_hash == fh && aot_recs[i].pod_hash == ph;
+        uint32_t s = aot_slot(vh, fh, ph);
+        for (uint32_t i = 0; i < 64; i++, s = (s + 1) & (AOT_TAB - 1)) {
+            if (!aot_rec_idx[s]) break;
+            const AotRec *e = &aot_recs[aot_rec_idx[s] - 1];
+            if (e->vs_hash == vh && e->fs_hash == fh && e->pod_hash == ph) { dup = true; break; }
+        }
         if (!dup) {
-            AotRec *r = &aot_recs[aot_nrecs++];
+            uint32_t idx = aot_nrecs++;
+            AotRec *r = &aot_recs[idx];
             r->vs_hash = vh, r->fs_hash = fh, r->pod_hash = ph;
             r->k = *k;
             r->k.prog = NULL;
+            aot_rec_index_insert(vh, fh, ph, idx);
         }
     }
     pthread_mutex_unlock(&aot_lock);
@@ -4743,7 +4621,7 @@ void vk_aot_save(void) {
     if (copy) {
         FILE *f = fopen("cache/pipeline_manifest.bin.tmp", "wb");
         if (f) {
-            AotHdr hdr = {AOT_MAGIC, AOT_VER, (uint32_t)sizeof(PipeKey), envf, n};
+            AotHdr hdr = {AOT_MAGIC, AOT_VER, (uint32_t)sizeof(PipeKey), envf, n, AOT_TRANS_SRC_HASH};
             bool ok = fwrite(&hdr, sizeof hdr, 1, f) == 1 && fwrite(copy, sizeof *copy, n, f) == n;
             fclose(f);
             if (ok) { remove("cache/pipeline_manifest.bin"); rename("cache/pipeline_manifest.bin.tmp", "cache/pipeline_manifest.bin"); }
@@ -4754,7 +4632,7 @@ void vk_aot_save(void) {
     if (pcopy) {
         FILE *f = fopen("cache/prog_manifest.bin.tmp", "wb");
         if (f) {
-            AotHdr hdr = {AOT_PROG_MAGIC, AOT_VER, (uint32_t)sizeof(AotProgRec), envf, pn};
+            AotHdr hdr = {AOT_PROG_MAGIC, AOT_VER, (uint32_t)sizeof(AotProgRec), envf, pn, AOT_TRANS_SRC_HASH};
             bool ok = fwrite(&hdr, sizeof hdr, 1, f) == 1 && fwrite(pcopy, sizeof *pcopy, pn, f) == pn;
             fclose(f);
             if (ok) { remove("cache/prog_manifest.bin"); rename("cache/prog_manifest.bin.tmp", "cache/prog_manifest.bin"); }
@@ -4808,7 +4686,8 @@ static void *aot_loader_thread(void *arg) {
         if (pf) {
             AotHdr ph;
             if (fread(&ph, sizeof ph, 1, pf) == 1 && ph.magic == AOT_PROG_MAGIC && ph.ver == AOT_VER &&
-                ph.key_size == sizeof(AotProgRec) && ph.env_flags == envf && ph.count && ph.count <= AOT_PROG_CAP) {
+                ph.key_size == sizeof(AotProgRec) && ph.env_flags == envf && ph.trans_hash == AOT_TRANS_SRC_HASH &&
+                ph.count && ph.count <= AOT_PROG_CAP) {
                 AotProgRec *tmp = malloc((size_t)ph.count * sizeof *tmp);
                 if (tmp && fread(tmp, sizeof *tmp, ph.count, pf) == ph.count) {
                     pthread_mutex_lock(&aot_lock);
@@ -4847,9 +4726,10 @@ static void *aot_loader_thread(void *arg) {
     if (!f) return NULL;
     AotHdr hdr;
     if (fread(&hdr, sizeof hdr, 1, f) != 1 || hdr.magic != AOT_MAGIC || hdr.ver != AOT_VER ||
-        hdr.key_size != sizeof(PipeKey) || hdr.env_flags != envf || !hdr.count || hdr.count > AOT_CAP) {
+        hdr.key_size != sizeof(PipeKey) || hdr.env_flags != envf || hdr.trans_hash != AOT_TRANS_SRC_HASH ||
+        !hdr.count || hdr.count > AOT_CAP) {
         fclose(f);
-        LOG("[aot] manifest ignored (format/flags changed); rebuilding\n");
+        LOG("[aot] manifest ignored (format/flags/translator changed); rebuilding\n");
         return NULL;
     }
     AotRec *recs = malloc((size_t)hdr.count * sizeof *recs);
@@ -4859,15 +4739,18 @@ static void *aot_loader_thread(void *arg) {
     fclose(f);
     pthread_mutex_lock(&aot_lock);
     if (!aot_recs) aot_recs = calloc(AOT_CAP, sizeof *aot_recs);
-    if (aot_recs) {
+    if (!aot_rec_idx) aot_rec_idx = calloc(AOT_TAB, sizeof *aot_rec_idx);
+    if (aot_recs && aot_rec_idx) {
         uint32_t take = hdr.count < AOT_CAP ? hdr.count : AOT_CAP;
         memcpy(aot_recs, recs, (size_t)take * sizeof *recs);
         aot_nrecs = aot_saved_nrecs = take;
+        for (uint32_t i = 0; i < take; i++)
+            aot_rec_index_insert(aot_recs[i].vs_hash, aot_recs[i].fs_hash, aot_recs[i].pod_hash, i);
     }
     pthread_mutex_unlock(&aot_lock);
 
     const char *me = getenv("LARECOMP_AOT_MAX");
-    uint32_t limit = me && atoi(me) > 0 ? (uint32_t)atoi(me) : 2500;
+    uint32_t limit = me && atoi(me) > 0 ? (uint32_t)atoi(me) : AOT_CAP;
     if (limit > hdr.count) limit = hdr.count;
     AotProg *ptab = calloc(AOT_PROG_TAB, sizeof *ptab);
     uint32_t nprogs = 0, queued = 0;
@@ -4920,12 +4803,13 @@ static void *aot_loader_thread(void *arg) {
         run_job(aot_build_job, j);
         queued++;
     }
-    while (atomic_load(&aot_pending) > 0) usleep(2000);
-    // Retain ptab so get_program() adopts pre-built VkShaderModules & VkPipelineLayouts synchronously!
+    // Publish ptab as soon as all VkShaderModules & VkPipelineLayouts are created (immutable from here on),
+    // so early boot draws adopt cached programs immediately while worker threads finish building VkPipelines!
     pthread_mutex_lock(&aot_lock);
     aot_prog_tab = ptab;
     pthread_mutex_unlock(&aot_lock);
     atomic_store_explicit(&aot_progs_ready, 1, memory_order_release);
+    while (atomic_load(&aot_pending) > 0) usleep(2000);
     free(recs);
     LOG("[aot] pre-warmed %d / %u pipelines (%u programs, %u prog-meta) in %.0f ms\n",
         atomic_load(&aot_warmed), queued, nprogs, loaded_precs, (SDL_GetTicksNS() - t0) / 1e6);
@@ -5102,6 +4986,37 @@ static bool is_attachment_entry(const NvnTexEntry *e) {
     for (int i = 0; i < st.rt.ncolor; i++)
         if (e->tex == st.rt.color[i] && view_overlaps_rt(e, &st.rt.cview[i], st.rt.has_cview[i] != 0)) return true;
     return false;
+}
+
+
+// A sampled texture whose lookup a subpassLoad of colour target k returns unchanged (framebuffer fetch): the
+// target's own single level and layer, read in the target's format, through no swizzle - a mip chain's other
+// level, a reinterpreting view, forced alpha or a channel remap would each read something else.
+static bool fetch_entry_exact(const NvnTexEntry *e, int k) {
+    const NvnTexture *t = e->tex;
+    if (!t || t->samples > 1 || st.rt.color[k] != t) return false;
+    if (!view_overlaps_rt(e, &st.rt.cview[k], st.rt.has_cview[k] != 0)) return false;  // (target at level 0, layer 0)
+    bool hv = e->has_view;
+    uint32_t lv0 = hv && (e->view.setmask & 1) ? e->view.base_level : 0;
+    uint32_t nlv = hv && (e->view.setmask & 1) && e->view.num_levels ? e->view.num_levels : (t->levels > lv0 ? t->levels - lv0 : 1);
+    uint32_t ly0 = hv && (e->view.setmask & 2) ? e->view.min_layer : 0;
+    if (lv0 != 0 || nlv != 1 || ly0 != 0) return false;
+    uint32_t ef = hv && (e->view.setmask & 4) ? e->view.format : t->format;
+    if (ef != rt_format(k) || !vk_format_view_exact(ef)) return false;
+    const uint8_t *sw = hv && (e->view.setmask & 8) ? e->view.swizzle : t->swizzle;
+    uint8_t c[4];
+    for (int i = 0; i < 4; i++) c[i] = sw[i] <= 5 ? sw[i] : (uint8_t)(2 + i);
+    if (!(c[0] || c[1] || c[2] || c[3])) return true;  // (never set: identity)
+    // Vulkan subpassLoad() on an IDENTITY-swizzled input attachment fills omitted channels with
+    // G=0, B=0, A=1 (e.g. B10G11R11_UFLOAT 0x3F -> {R,G,B,1}, R32_SFLOAT 0x0A -> {R,0,0,1}).
+    int nc = vk_format_components(ef);
+    for (int i = 0; i < 4; i++) {
+        uint8_t expect = (uint8_t)(2 + i);
+        if (c[i] == expect) continue;
+        if (i >= nc && c[i] == (i == 3 ? 1u : 0u)) continue;
+        return false;
+    }
+    return true;
 }
 
 static TexBackend *snapshot_image(NvnTexture *t, TexBackend *src) {
@@ -10305,7 +10220,9 @@ static void draw_(CmdRec *r, bool indexed) {
     // When this shader's VS+FS were statically proven to read texture slot(s) at exact 1:1 current pixel
     // (fi->fb_fetch_cand_mask) AND those slot(s) currently bind active color attachment(s), transparently switch
     // to its subpassLoad variant (zero hardcoded hashes, works across the entire game, zero skipped draws while warming).
-    if (pr->fi->fb_fetch_cand_mask && vk_fb_fetch_on() && vk_roaa_for((uint32_t)st.rt.ncolor)) {
+    // (single-sampled passes only: a multisampled target would need subpassInputMS)
+    if (pr->fi->fb_fetch_cand_mask && vk_fb_fetch_on() && vk_roaa_for((uint32_t)st.rt.ncolor) &&
+        (!in_pass || st.rt_dirty || pass_samples == 1)) {
         static int copy_env = -1;
         if (copy_env < 0) copy_env = getenv("LARECOMP_FEEDBACK_COPY") != NULL;
         if (!copy_env && g_inplace_copy <= 0) {
@@ -10320,6 +10237,17 @@ static void draw_(CmdRec *r, bool indexed) {
                 int att = -1, cnt = 0;
                 for (int k = 0; k < st.rt.ncolor; k++)
                     if (st.rt.color[k] == t) { att = k; cnt++; }
+                if (cnt == 1 && att >= 0 && !fetch_entry_exact(e, att)) {
+                    static int nlog;  // (the first few: a view the proven 1:1 read can't take as an input attachment)
+                    if (nlog++ < 8) {
+                        const uint8_t *sw = e->has_view && (e->view.setmask & 8) ? e->view.swizzle : t->swizzle;
+                        LOG("[vk] fb fetch: t%d of fs %016llx not exact (levels %u layers %u view %d mask %#x fmt %#x/%#x samples %u sw %u%u%u%u)\n",
+                            ti, (unsigned long long)last_hash, t->levels, t->layout.layers, e->has_view, e->has_view ? e->view.setmask : 0,
+                            e->has_view && (e->view.setmask & 4) ? e->view.format : t->format, rt_format(att), t->samples,
+                            sw[0], sw[1], sw[2], sw[3]);
+                    }
+                    continue;
+                }
                 if (cnt == 1 && att >= 0 && !(in_pass && !st.rt_dirty && (pass_dup_null & (1u << att)))) {
                     fm |= (uint16_t)(1u << ti);
                     fatt[ti] = (uint8_t)att;

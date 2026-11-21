@@ -64,6 +64,26 @@ set_source_files_properties(${UI_SRC} PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-
 set_source_files_properties(${R}/runtime/gamelib.c PROPERTIES COMPILE_DEFINITIONS "GAMELIB_ID=\"${GAMELIB_ID}\"")
 set_source_files_properties(${R}/runtime/gamebuild.c PROPERTIES COMPILE_DEFINITIONS "GAMELIB_ID=\"${GAMELIB_ID}\"")
 
+# Content hash of shader-translation & 1:1 fb-fetch analyzer sources (generated at build time, written only on change)
+# so AOT pipeline/program caches survive non-translator rebuilds instead of invalidating on __DATE__ __TIME__.
+set(AOT_TRANS_HDR ${TOTK_GEN_DIR}/aot_trans_hash.h)
+set(AOT_TRANS_DEPS
+    ${R}/runtime/nvn/maxwell/translate.c
+    ${R}/runtime/nvn/maxwell/shader.h
+    ${R}/runtime/nvn/vulkan/shader_cache.h
+    ${R}/runtime/nvn/vulkan/fb_fetch_analyze.h)
+string(JOIN "," AOT_TRANS_DEPS_CSV ${AOT_TRANS_DEPS})
+add_custom_command(
+    OUTPUT ${AOT_TRANS_HDR}
+    COMMAND ${CMAKE_COMMAND}
+        "-DFILES=${AOT_TRANS_DEPS_CSV}"
+        "-DOUT_FILE=${AOT_TRANS_HDR}"
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/gen_trans_hash.cmake
+    DEPENDS ${AOT_TRANS_DEPS} ${CMAKE_CURRENT_SOURCE_DIR}/gen_trans_hash.cmake
+    COMMENT "Updating AOT translator source hash"
+    VERBATIM)
+set_source_files_properties(${R}/runtime/nvn/vulkan/exec.c PROPERTIES OBJECT_DEPENDS ${AOT_TRANS_HDR})
+
 target_include_directories(main PRIVATE ${R}/runtime ${R}/runtime/nvn ${IMGUI} ${IMGUI}/backends ${FFMPEG}/include ${DEPS}/include
                            ${DEPS}/volk ${TOTK_GEN_DIR} ${R}/third_party/smaa/Textures ${R}/android/common
                            ${R}/third_party/zstd)
