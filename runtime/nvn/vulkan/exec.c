@@ -12447,7 +12447,29 @@ static void exec_list(uint64_t handle, int depth) {
             const int32_t *rg = ct->region;
             if (rg[3] > 0 && rg[4] > 0) { st.scissor[0][0] = rg[0]; st.scissor[0][1] = rg[1]; st.scissor[0][2] = rg[3]; st.scissor[0][3] = rg[4]; }
             else { st.scissor[0][0] = st.scissor[0][1] = 0; st.scissor[0][2] = st.scissor[0][3] = 16384; }
-            clear(0, (int)r->x[6], ct->color, (uint32_t)r->x[4] ? (uint32_t)r->x[4] : 0xF, false, 0, false, 0, 0);
+            const uint32_t cmask = (uint32_t)r->x[4] ? (uint32_t)r->x[4] : 0xF;
+            uint32_t nz = 1, z0 = 0, nlay = 0;
+            if (rg[2] != 0 || rg[5] > 1) {
+                TexBackend *tb = vk_tex(t, true);
+                if (tb && tb->layers > 1 && tb->depth == 1) {
+                    nlay = tb->layers;
+                    nz = rg[5] > 1 ? (uint32_t)rg[5] : 1;
+                    z0 = rg[2] > 0 ? (uint32_t)rg[2] : 0;
+                    if (ct->has_view && (ct->view.setmask & 2)) z0 += ct->view.min_layer;
+                }
+            }
+            if (!nlay) clear(0, (int)r->x[6], ct->color, cmask, false, 0, false, 0, 0);
+            else
+                for (uint32_t i = 0; i < nz && z0 + i < nlay; i++) {
+                    NvnTextureView v = ct->has_view ? ct->view : (NvnTextureView){0};
+                    v.setmask |= 2;
+                    v.min_layer = (uint16_t)(z0 + i);
+                    st.rt.cview[0] = v;
+                    st.rt.has_cview[0] = 1;
+                    st.rt_dirty = true;
+                    clear(0, (int)r->x[6], ct->color, cmask, false, 0, false, 0, 0);
+                    vk_end_pass();
+                }
             vk_end_pass();
             st.rt = saved;
             memcpy(st.scissor[0], sc, sizeof sc);

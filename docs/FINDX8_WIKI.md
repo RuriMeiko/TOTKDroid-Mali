@@ -126,7 +126,15 @@ cd /home/ruri-meiko/TOTKDroid && git bundle create ~/TOTKDroid_KEEP_wip-aot-prew
 
 ## 5. Trạng thái Triển khai Hiện tại (2026-11-21)
 
-- **Hotlib đang chạy sẵn trên Find X8 (AOT v5 đã warm `2246/2246` pipeline / `804` program trong `1094 ms` sống nguyên qua rebuild `v30 → v31`, giữ nguyên save gốc của bạn):** `android/out/libmain-v31.so` (`3.54 MB`).
+- **Hotlib đang chạy sẵn trên Find X8 (giữ nguyên save gốc của bạn):** `android/out/libmain-v32.so` (`3.54 MB`).
+- **Kết quả thực tế Giai đoạn 12 (`v32` — Port hoàn chỉnh `4fd9095` + Đối chiếu chuẩn vàng `gold_ref` 2760×1256 + PR #80):**
+  - **Mở PR #80 lên `mamcjr/TOTKDroid`** (`RuriMeiko:pr/mali-gpu-cpu-optimizations`, đóng PR #79 cũ): gộp sạch 4 commit trên `main` (`85dbbf0`): ADPF Mali GPU/SyncWait/repin, 4-way DS cache + intra-list `gcopy` + WC staging, `STORE_OP_NONE`, và `subpassLoad` tự động 1:1 + selective ROAA.
+  - **Đối chiếu video `v31` vs chuẩn vàng `gold_ref` (`2760×1256` @ 16 Mbps, `fbcopy = 2,640–2,706`, `breaks = 0`, `snone = 0`, tắt toàn bộ tối ưu Mali):** xác nhận dải sọc ngang 1-pixel ở bọt thác nước và phiến đá xa ~250m khi zoom Scope xuất hiện **giống hệt 100% trong `gold_ref`** (Z-fighting độ sâu đồng phẳng ở cự ly xa khi `near=1m, far=25000m`, không phải lỗi của tối ưu Mali; đã dò extension Mali-G925 `r49p1` xác nhận driver chưa hỗ trợ `VK_EXT_depth_clip_control`).
+  - **Port bổ sung các bản vá ổn định từ upstream `4fd9095` vào `v32` (`objects.c`, `textures.c`, `async.c`, `exec.c`):**
+    1. `vk_texture_read_texels()` (`LARECOMP_READTEXELS_GPU=1`): `ReadTexels` trên texture do GPU vẽ đọc trực tiếp từ ảnh Vulkan thay vì RAM CPU cũ (giảm lỗi icon/minimap trống).
+    2. `BOOT_SETTLE = 30` (thay vì `150`, từ `BOTWRecomp eefafaf`): `sync_lag` bật lại chỉ sau <1s sau khi tải save.
+    3. `async.c`: nhả Core 0 (`kernel_blocking_begin/end`) khi chờ `vk_async_wait_id` / `vk_async_drain`, sửa `Snap.deep` cho `CMD_CALL` lồng sâu > 8 không bị sót fence, cache `LARECOMP_NO_LIST_COPY`.
+    4. `exec.c`: `CMD_CLEAR_TEXTURE` hỗ trợ xóa đúng nhiều lớp (`z`, `depth`) trên texture array.
 - **Kết quả thực tế Giai đoạn 11 (`v31` — Chặn tụt 12.6 FPS do ColorOS Game Mode & Port tối ưu upstream `03c8c07` + `4fd9095`):**
   - **Chẩn đoán log phiên chơi dài 15 phút (`v30_longplay.log`):**
     - Ở phút 14–15, **ColorOS Game Mode** đẩy ngưỡng `ThermalHAL` `SKIN` lên **`[53, 54, 55] °C`** khiến `PowerManager.getCurrentThermalStatus()` vẫn báo **`0`** (`headroom ~0.54`) dù `SKIN` thực đạt **`46.9 °C`** (`PhoneTemp 46.0 °C`).

@@ -340,7 +340,7 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     static int force_lag = -1;
     if (force_lag < 0) force_lag = getenv("LARECOMP_SYNC_LAG_FORCE") && atoi(getenv("LARECOMP_SYNC_LAG_FORCE")) != 0;
     if (lag > 0 && !force_lag) {
-        enum { BOOT_SETTLE = 150 };
+        enum { BOOT_SETTLE = 30 };  // (from BOTWRecomp eefafaf: pond check holds with 30 frames)
         static int settle_frames = -1, away_s = -1;
         if (settle_frames < 0) settle_frames = getenv("LARECOMP_LAG_SETTLE") ? atoi(getenv("LARECOMP_LAG_SETTLE")) : 15;
         if (away_s < 0) away_s = getenv("LARECOMP_LAG_AWAY_S") ? atoi(getenv("LARECOMP_LAG_AWAY_S")) : 15;
@@ -1169,7 +1169,12 @@ static void texels_region(Cpu *c, bool to_linear, bool strided) {
     uint64_t row = strided && A(4) ? A(4) : (uint64_t)wb * fi->bpb, img = strided && A(5) ? A(5) : row * hb;
     uint8_t *lin = AP(3), *base = (uint8_t *)(uintptr_t)t->addr;
     bool layers = t->layout.depth <= 1;  // (array / cube: one level slice per layer)
-    for (uint32_t k = 0; k < (layers ? d : 1); k++) {
+    // A read of a texture the GPU drew in comes from its image (vulkan/textures.c; from upstream 4fd9095 / totk-android):
+    // guest memory holds only what the CPU wrote there. LARECOMP_READTEXELS_GPU=0: memory, as before.
+    extern bool vk_texture_read_texels(NvnTexture *t, uint32_t level, uint32_t first_layer, uint32_t nlayers, uint32_t x0,
+                                       uint32_t y0, uint32_t wb, uint32_t hb, uint8_t *dst, uint64_t row, uint64_t img);
+    bool from_gpu = to_linear && layers && vk_texture_read_texels(t, level, layer0 + (uint32_t)r[2], d, x0, y0, wb, hb, lin, row, img);
+    for (uint32_t k = 0; k < (layers ? d : 1) && !from_gpu; k++) {
         uint64_t at = layers ? (uint64_t)(layer0 + (uint32_t)r[2] + k) * tegra_layer_size(&t->layout) : 0;
         if (layers && layer0 + (uint32_t)r[2] + k >= (t->layout.layers ? t->layout.layers : 1)) break;
         tegra_copy_region(base + at + l.offset, lin + k * img, row, img, &l, fi->bpb, x0, y0, layers ? 0 : (uint32_t)r[2],
@@ -1190,7 +1195,7 @@ static void texels_region(Cpu *c, bool to_linear, bool strided) {
     if (nlog++ < 8 || (level && nlog_lv++ < 40))
         LOG("[nvn] %s %ux%u fmt %#x level %u region %d,%d,%d %dx%dx%d, first bytes %02x %02x %02x %02x%s\n",
             to_linear ? "ReadTexels" : "WriteTexels", t->width, t->height, t->format, level, r[0], r[1], r[2], r[3], r[4],
-            r[5], lin[0], lin[1], lin[2], lin[3], renderer_is_gpu_owned(t) ? " (drawn by the GPU)" : "");
+            r[5], lin[0], lin[1], lin[2], lin[3], from_gpu ? " (read back from the GPU image)" : renderer_is_gpu_owned(t) ? " (drawn by the GPU, memory read)" : "");
 }
 NVN(nvnTextureWriteTexels) { texels_region(c, false, false); }
 NVN(nvnTextureWriteTexelsStrided) { texels_region(c, false, true); }

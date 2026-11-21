@@ -2371,3 +2371,95 @@ VkSampler vk_default_sampler(bool linear) {
     }
     return s[linear];
 }
+
+// ReadTexels of a GPU-drawn texture reads back the Vulkan image instead of stale CPU RAM (from upstream 4fd9095 / totk-android).
+// LARECOMP_READTEXELS_GPU=0: off.
+static const char *readtex_gpu_check(NvnTexture *t, TexBackend *b, uint32_t level, uint32_t first, uint32_t n, uint32_t x0,
+                                     uint32_t y0, uint32_t wb, uint32_t hb, uint64_t row) {
+    if (!b || !b->image || !b->gpu_owned) return "";
+    const FormatInfo *fi = t->layout.fmt;
+    if (!fi || !fi->bpb || fi->bw != 1 || fi->bh != 1 || fi->bpb == 3) return "format with blocks or 3-byte texels";
+    if (b->pending_rgba || b->cw) return "CPU texels waiting to go up (memory is newer)";
+    if (b->astc_bw || b->format != fmt_of(t->format).vf) return "image decoded / in another format than NVN's";
+#ifdef __ANDROID__
+    if (b->bc_vf) return "BC decoded on the GPU";
+#endif
+    if ((t->flags & 0x50) || b->depth != 1 || t->depth > 1) return "linear or 3D texture";
+    if (b->samples > 1 || b->aspect != VK_IMAGE_ASPECT_COLOR_BIT) return "multisampled, depth or stencil";
+    if (b->width != t->width || b->height != t->height) return "scaled image";
+    if (level < b->skip || level - b->skip >= b->levels) return "level not in the image";
+    uint32_t il = level - b->skip;
+    uint32_t lw = b->width >> il; if (!lw) lw = 1;
+    uint32_t lh = b->height >> il; if (!lh) lh = 1;
+    if (first + n > (b->layers ? b->layers : 1)) return "layer past the image's";
+    if (x0 + wb > lw || y0 + hb > lh) return "region past the level";
+    if (row < (uint64_t)wb * fi->bpb) return "row stride below the row's bytes";
+    if ((uint64_t)wb * hb * fi->bpb * n > (32u << 20)) return "region over 32 MB";
+    return NULL;
+}
+
+bool vk_texture_read_texels(NvnTexture *t, uint32_t level, uint32_t first_layer, uint32_t nlayers, uint32_t x0, uint32_t y0,
+                            uint32_t wb, uint32_t hb, uint8_t *dst, uint64_t row, uint64_t img) {
+    static int on = -1;
+    if (on < 0) on = !getenv("LARECOMP_READTEXELS_GPU") || atoi(getenv("LARECOMP_READTEXELS_GPU"));
+    if (!on || !t || !t->layout.fmt) return false;
+#ifdef __ANDROID__
+    extern bool vk_async_on(void);
+    extern void vk_async_drain(void);
+    extern void kernel_blocking_begin(void), kernel_blocking_end(void);
+#endif
+    const char *why = readtex_gpu_check(t, t->backend, level, first_layer, nlayers, x0, y0, wb, hb, row);
+    if (why && !*why) return false;
+    if (!why) {
+#ifdef __ANDROID__
+        if (vk_async_on()) vk_async_drain();
+#endif
+        why = readtex_gpu_check(t, t->backend, level, first_layer, nlayers, x0, y0, wb, hb, row);
+        if (why && !*why) return false;
+    }
+    if (why) {
+        static const char *reasons[32];
+        uint32_t i = 0;
+        while (i < 32 && reasons[i] && reasons[i] != why) i++;
+        if (i < 32 && !reasons[i]) {
+            reasons[i] = why;
+            LOG("[tex] ReadTexels of a GPU-drawn %ux%u fmt %#x from memory: %s\n", t->width, t->height, t->format, why);
+        }
+        return false;
+    }
+    TexBackend *b = t->backend;
+    uint32_t bpb = t->layout.fmt->bpb, il = level - b->skip;
+    uint64_t one = (uint64_t)wb * hb * bpb, total = one * nlayers;
+    vk_end_pass();
+    VkCommandBuffer cb = vk_cmd();
+    vk_full_barrier(cb);
+    VkSpan out = vk_readback(total);
+    for (uint32_t k = 0; k < nlayers; k++) {
+        VkBufferImageCopy c = {.bufferOffset = out.off + one * k, .bufferRowLength = wb, .bufferImageHeight = hb,
+                               .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, il, first_layer + k, 1},
+                               .imageOffset = {(int32_t)x0, (int32_t)y0, 0}, .imageExtent = {wb, hb, 1}};
+        vkCmdCopyImageToBuffer(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, out.buf, 1, &c);
+    }
+    VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                           .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+                           .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    vkCmdPipelineBarrier2(cb, &di);
+#ifdef __ANDROID__
+    kernel_blocking_begin();
+#endif
+    extern void renderer_flush(void);
+    renderer_flush();
+#ifdef __ANDROID__
+    kernel_blocking_end();
+#endif
+    vk_readback_ready(total);
+    for (uint32_t k = 0; k < nlayers; k++)
+        for (uint32_t y = 0; y < hb; y++)
+            memcpy(dst + k * img + (uint64_t)y * row, (const uint8_t *)out.ptr + one * k + (uint64_t)y * wb * bpb, (uint64_t)wb * bpb);
+    static int nlog;
+    if (nlog++ < 8)
+        LOG("[tex] ReadTexels of a GPU-drawn %ux%u fmt %#x level %u: %ux%u x %u read back from the image\n", t->width, t->height,
+            t->format, level, wb, hb, nlayers);
+    return true;
+}
