@@ -373,11 +373,12 @@ void framepace_thermal_sample(int thermal, float headroom) {
 #else
     int batt_dc = 0;
 #endif
-    // On ColorOS Android 17 (Find X8), PowerManager.getCurrentThermalStatus() can stay 0 (headroom ~0.53) even
-    // while HAL SKIN >= 41C (status 2) and PhoneTemp reaches 45C — while BatteryManager temp accurately reads
-    // 39.5..41.4C. Gate noisy headroom on thermal >= 1 (cold-room protection at ~35.9C batt), but trust physical
-    // battery temperature >= 39.5C (hot2) and >= 38.8C (warm1) regardless of PowerManager status.
-    bool skin_cliff = (thermal >= at) || (batt_dc > 0 && batt_dc >= batt_hot_at);
+    // On ColorOS Android 17 (Find X8), PowerManager.getCurrentThermalStatus() can report status 2 while battery is
+    // still cool (36.6C) and headroom is ~0.38 (62% spare) during power/USB transitions, or conversely stay 0 while
+    // battery climbs to 39.4C under Game Mode. Require status >= at to corroborate with batt >= batt_cool_at (38.0C)
+    // or headroom >= 0.70, while still trusting physical battery >= batt_hot_at (39.0C) regardless of status.
+    bool status_hot = (thermal >= at) && (batt_dc <= 0 || batt_dc >= batt_cool_at || (have_hr && headroom >= 0.70f));
+    bool skin_cliff = status_hot || (batt_dc > 0 && batt_dc >= batt_hot_at);
     hot_streak = skin_cliff ? (hot_streak < 1000 ? hot_streak + 1 : hot_streak) : 0;
     // On ColorOS (Find X8), PowerManager headroom can read 0.85-0.91 even while status == 0 (SKIN < 37C, batt 35.9C)
     // in an air-conditioned room! Only trust headroom escalation when thermal >= 1 (SKIN actually >= 37C).

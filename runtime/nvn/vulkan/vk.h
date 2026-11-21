@@ -65,6 +65,7 @@ typedef struct {
     bool astc_decode_mode;        // VK_EXT_astc_decode_mode (LDR ASTC decoded as UNORM8 instead of FP16)
     bool store_op_none;           // VK_KHR_load_store_op_none / VK_EXT_load_store_op_none (skip read-only tile stores)
     bool fsr_pipe;                // VK_KHR_fragment_shading_rate (pipelineFragmentShadingRate dynamic VRS)
+    bool dyn_vtx_input;           // VK_EXT_vertex_input_dynamic_state (vertex layout dynamic, out of PipeKey)
     bool sync2;                   // synchronization2 in use; without it, Vulkan 1.0 barriers (device.c sync1_*)
     bool eds;                     // extended dynamic state in use; without it, those states (and extended dynamic state
                                   // 2's) baked into pipelines (exec.c PipeKey.fx)

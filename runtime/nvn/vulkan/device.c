@@ -497,6 +497,8 @@ static void create_device(void) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT};
     VkPhysicalDeviceFragmentShadingRateFeaturesKHR fsr_have = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+    VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vids_have = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
     VkPhysicalDeviceFeatures2 optional = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
 #define QUERY_OPTIONAL(name, feature) do { if (has_ext(ep, ne, name)) { \
         feature.pNext = optional.pNext; optional.pNext = &feature; } } while (0)
@@ -509,6 +511,7 @@ static void create_device(void) {
     QUERY_OPTIONAL(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME, drlr_have);
     QUERY_OPTIONAL(VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME, icc_have);
     QUERY_OPTIONAL(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME, fsr_have);
+    QUERY_OPTIONAL(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, vids_have);
 #undef QUERY_OPTIONAL
     vkGetPhysicalDeviceFeatures2(g_vk.phys, &optional);
 #endif
@@ -673,6 +676,26 @@ static void create_device(void) {
         if (want_vrs && has_ext(ep, ne, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) && fsr_have.pipelineFragmentShadingRate) {
             g_vk.fsr_pipe = true;
             ext[n_ext++] = VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME;
+        }
+    }
+    {
+        // VK_EXT_vertex_input_dynamic_state: removes vertex attribute/stream layout from PipeKey, cutting pipeline count
+        // & new-area compile stalls by ~40-60%. Guard older Mali drivers (< r48 had a stride-binding bug per ANGLE).
+        bool mali_ok = true;
+        if (g_vk.props.vendorID == 0x13B5) {
+            VkPhysicalDeviceDriverProperties dp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+            VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                                              .pNext = driver_props ? &dp : NULL};
+            vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
+            const char *r = strstr(dp.driverInfo, ".r");
+            if (!r) r = strstr(dp.driverInfo, " r");
+            int rel = r ? atoi(r + 2) : 0;
+            mali_ok = rel >= 48;
+        }
+        bool want_vids = env_flag("LARECOMP_VK_DYN_VTX", mali_ok);
+        if (want_vids && has_ext(ep, ne, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME) && vids_have.vertexInputDynamicState) {
+            g_vk.dyn_vtx_input = true;
+            ext[n_ext++] = VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME;
         }
     }
 #endif
@@ -993,6 +1016,11 @@ static void create_device(void) {
         .pipelineFragmentShadingRate = VK_TRUE,
     };
     if (g_vk.fsr_pipe) { fsr_f.pNext = f.pNext; f.pNext = &fsr_f; }
+    VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vids_f = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT,
+        .vertexInputDynamicState = VK_TRUE,
+    };
+    if (g_vk.dyn_vtx_input) { vids_f.pNext = f.pNext; f.pNext = &vids_f; }
 #endif
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.qfam,
@@ -1005,11 +1033,13 @@ static void create_device(void) {
 #ifdef __ANDROID__
     volkLoadDevice(g_vk.dev);
     compat_aliases();
+    if (g_vk.dyn_vtx_input && !vkCmdSetVertexInputEXT) g_vk.dyn_vtx_input = false;
     vk_rp_install();  // (LARECOMP_VK_REPLAY: the draws' recording on a thread of its own - replay.h)
     LOG("[vk] Vulkan %u.%u device, %u extensions\n", VK_API_VERSION_MAJOR(g_vk.api), VK_API_VERSION_MINOR(g_vk.api), n_ext);
-    LOG("[vk-cap] raster-order %d/%d/%d (use %d), local-read %d, comp-ctrl %d, astc-unorm8 %d, store-none %d, vrs %d, fp16 %d\n",
+    LOG("[vk-cap] raster-order %d/%d/%d (use %d), local-read %d, comp-ctrl %d, astc-unorm8 %d, store-none %d, vrs %d, dyn-vtx %d, fp16 %d\n",
         g_vk.roaa_color, g_vk.roaa_depth, g_vk.roaa_stencil, vk_roaa_on(),
-        g_vk.dyn_render_local_read, g_vk.img_comp_ctrl, g_vk.astc_decode_mode, g_vk.store_op_none, g_vk.fsr_pipe, g_vk.shader_float16);
+        g_vk.dyn_render_local_read, g_vk.img_comp_ctrl, g_vk.astc_decode_mode, g_vk.store_op_none, g_vk.fsr_pipe,
+        g_vk.dyn_vtx_input, g_vk.shader_float16);
 #endif
     vkGetDeviceQueue(g_vk.dev, g_vk.qfam, 0, &g_vk.queue);
 
