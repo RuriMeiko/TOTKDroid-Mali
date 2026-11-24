@@ -11343,9 +11343,25 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     VkCommandBuffer cb = vk_cmd_rp();  // (the barrier, binds and dispatch: packets for the replay thread while rp_on)
     bool gc = gcopy_dchain();  // (copy mode: the barrier owed by a chained dispatch is carried on, from BOTWRecomp 7845d58)
     bool chained = dchain && cb == dchain_cb && dchain_ok();
+    bool heap_barrier = false, narrow = true;
+#ifdef __ANDROID__
+    heap_barrier = gmem_mali_bda && chained && dchain_after;
+    if (heap_barrier) {
+        static int narrow_compute = -1;
+        if (narrow_compute < 0) narrow_compute = env_flag("LARECOMP_VK_DCHAIN_COMPUTE_BARRIER", true);
+        narrow = narrow_compute != 0;
+    }
+#endif
     bool owe_after = gc && chained && dchain_after;
-    if (chained) stat_dchained++;
-    else rpFullBarrier(cb);
+    if (chained && narrow) {
+        stat_dchained++;
+        if (heap_barrier)
+            rpMemBarrier(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                         VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_UNIFORM_READ_BIT);
+    } else {
+        rpFullBarrier(cb);
+    }
     dchain = false;
     dchain_after = owe_after;
     gp_mark(cb, "dispatch %ux%ux%u (local %ux%ux%u) cs %llx gmem %d", gx, gy, gz, cp->local[0], cp->local[1], cp->local[2],
@@ -11373,7 +11389,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     vtx_hazard = true;  // (a later pass's vertex stage may read what it wrote: begin_pass)
     if (cp->si->uses_gmem_map && cp->si->uses_gmem_store) gfast_finish(cb);
 #ifdef __ANDROID__
-    if (gc && (cp->si->uses_gmem_store || cs_writes_image(cp->si))) {  // (owes one barrier after it; at once if the buffer changed)
+    if ((gc || gmem_mali_bda) && (cp->si->uses_gmem_store || cs_writes_image(cp->si))) {  // (owes one barrier after it; at once if the buffer changed)
         if (vk_cmd_rp() == cb) dchain_after = true;
         else rpFullBarrier(vk_cmd_rp());
     }
