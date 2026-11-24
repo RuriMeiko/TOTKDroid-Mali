@@ -2063,6 +2063,19 @@ void backend_present(NvnTexture *t) {
         extern void widescreen_present_crop(uint64_t, double, float *, double *, double *, double *, double *);
         float crop[4];  // uv origin and size
         widescreen_present_crop(total_frames, shape, crop, &vx, &vy, &vw, &vh);
+        // The opener is a complete 16:9 picture. Fit the final image and use its
+        // native layout proportions, including when it bypasses the UI pane path.
+#ifndef LARECOMP_NO_FFMPEG
+        extern bool movie_showing_opening(void);
+        if (shape > 1.001 && movie_showing_opening()) {
+            double fitted = os.vh * (16.0 / 9.0);
+            vx = os.vx + (os.vw - fitted) * 0.5;
+            vw = fitted;
+            crop[0] = crop[1] = 0;
+            crop[2] = crop[3] = 1;
+            shape = 1;
+        }
+#endif
         widescreen_set_factor((float)shape);
         renderer_set_scale((float)sx, (float)sy);
         renderer_set_scene_scale((float)os.scene_sx, (float)os.scene_sy);
