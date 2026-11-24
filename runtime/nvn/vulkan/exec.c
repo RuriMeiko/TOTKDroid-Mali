@@ -1747,7 +1747,7 @@ static VkSpan copy_dedupe(int slot, const void *data, uint64_t size, uint64_t al
 // Guest memory copied once per submission (or across mid-list chunk submits on Mali-G925, LARECOMP_VK_GCOPY_LIST=1):
 // draws binding the same range share the copy. Chunk lifetime is guarded by Chunk.gen + bumping Chunk.seq on hit.
 #define GCOPY_TAB 8192
-static struct { uint64_t addr, size, seq, cgen; int cidx; VkSpan span; } gcopy[GCOPY_TAB];
+static struct { uint64_t addr, size, seq, listed_seq, cgen; int cidx; VkSpan span; } gcopy[GCOPY_TAB];
 static uint16_t gcopy_active[GCOPY_TAB];
 static int gcopy_nactive;
 static uint64_t gcopy_active_seq;
@@ -1933,7 +1933,11 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size, int kind) {
     prof_gcopy_kind[kind] += size;
     prof_gcopy_where[addr >= HEAP_BASE && addr < HEAP_BASE + HEAP_MAX ? 0 : addr >= ALIAS_BASE && addr < ALIAS_BASE + ALIAS_SIZE ? 1 : 2] += size;
     if (addr >= ALIAS_BASE && addr < ALIAS_BASE + ALIAS_SIZE) prof_gcopy_alias[(addr - ALIAS_BASE) >> 28] += size;
-    if (gcopy[slot].seq != seq && gcopy_nactive < GCOPY_TAB) gcopy_active[gcopy_nactive++] = (uint16_t)slot;
+    // A slot stays on this list after invalidation. Reusing it must not hide later slots by filling the list twice.
+    if (gcopy[slot].listed_seq != seq) {
+        gcopy[slot].listed_seq = seq;
+        gcopy_active[gcopy_nactive++] = (uint16_t)slot;
+    }
     VkSpan s = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
     static int log_copy = -1, logged_copy;
     if (log_copy < 0) log_copy = getenv("LARECOMP_LOG_GUEST_COPY") != NULL;
