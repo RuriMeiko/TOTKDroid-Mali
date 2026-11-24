@@ -8,6 +8,7 @@
 #include "shaders.h"
 #include "vk_fpenv.h"
 #include "shader_cache.h"
+#include "vk_fpenv.h"
 
 void vk_shaders_init(void) {  // (compilers are per thread: check shaderc works at all)
     shaderc_compiler_t c = shaderc_compiler_initialize();
@@ -50,6 +51,8 @@ static uint32_t *cache_load(uint64_t h, size_t *nwords) {
 
 static pthread_once_t cache_dirs_once = PTHREAD_ONCE_INIT;
 static void cache_dirs_init(void) { mkdir("cache", 0755); mkdir("cache/spirv", 0755); }
+void vk_shader_cache_ensure_dirs(void) { pthread_once(&cache_dirs_once, cache_dirs_init); }  // (from BOTWRecomp b4e80e7: .smeta files)
+// (from BOTWRecomp b4e80e7) a cached module by its hash (what a .smeta file names), NULL if there is none or it is malformed
 static void cache_store(uint64_t h, const uint32_t *spv, size_t nwords) {
     pthread_once(&cache_dirs_once, cache_dirs_init);
     char path[64], tmp[80];
@@ -181,7 +184,7 @@ uint32_t *vk_glsl_to_spirv_h(const char *src, int stage, const char *name, size_
 #endif
     shaderc_compile_options_set_optimization_level(o, optimized ? shaderc_optimization_level_performance
                                                                                   : shaderc_optimization_level_zero);
-    uint64_t fp = vk_fp_host("shaderc");
+    uint64_t fp = vk_fp_host("shaderc");  // (its optimizer folds constants in the host's FP mode: vk_fpenv.h)
     shaderc_compilation_result_t r = shaderc_compile_into_spv(comp, src, strlen(src), kind_of(stage), name, "main", o);
     vk_fp_put(fp);
     shaderc_compile_options_release(o);

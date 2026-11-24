@@ -245,7 +245,9 @@ static void boot(const char *root) {
     g_heap_base = HEAP_BASE_DEFAULT;
     g_heap_max = HEAP_MAX_DEFAULT;
     static bool fallback_reserved;
-    if (android_want_mali_bda()) {
+    const char *ahb_mode = getenv("LARECOMP_VK_MEMFD_AHB");
+    bool want_block_heap = env_flag("LARECOMP_VK_MEMFD", false) && ahb_mode && atoi(ahb_mode) == 3;
+    if (android_want_mali_bda() && !want_block_heap) {
         extern bool vk_prealloc_mali_heap(uint64_t *base_out, uint64_t *size_out);
         uint64_t hb = 0, hs = 0;
         if (vk_prealloc_mali_heap(&hb, &hs) && hb && hs >= 0x86000000ull) {

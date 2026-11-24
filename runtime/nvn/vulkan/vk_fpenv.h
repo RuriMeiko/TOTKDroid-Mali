@@ -1,9 +1,16 @@
-// Host floating-point mode for Vulkan's side (from upstream TOTKDroid 03c8c07 / igawa6/peanuts-native / Swap2-Native).
+// The host's floating-point mode for Vulkan's side (device.c).
 //
-// The game's code sets FPCR itself (flush-to-zero), and Linux copies it to host threads spawned from game threads.
-// Every Vulkan-side thread sets FPCR 0 when it starts (vk_fp_thread), and compile calls set it around themselves
-// on any thread, putting the caller's back (vk_fp_host / vk_fp_put). The game's code keeps its FPCR.
-// LARECOMP_VK_GUEST_FPCR=1 (diagnostic): keeps the inherited FPCR everywhere.
+// The game's code sets FPCR itself (tools/lifter.py lifts MSR FPCR to rt_set_fpcr: its SDK's threads run with
+// flush-to-zero), and it stays set through the NVN calls the game makes on its threads - and Linux copies it to a thread
+// created there. So the driver's shader compiler ran with the game's flush-to-zero: on a vkCreate*Pipelines or
+// vkCreateShaderModule made on a game thread, on the render, replay and translator threads, and on the driver's own
+// threads made at vkCreateDevice. Swap2-Native measured on Qualcomm's driver (891.11) that pipelines compiled so give other
+// results than the same SPIR-V compiled with FPCR 0 (a lit scene ~2^12 too bright at a bloom pass), through
+// igawa6/peanuts-native's notes (2026-11). Turnip: not measured. This is our own implementation of the idea.
+//
+// Every Vulkan-side thread the host creates sets FPCR 0 when it starts (vk_fp_thread), and the calls that compile set it
+// around themselves on any thread, putting the caller's back (vk_fp_host / vk_fp_put). The game's code keeps its FPCR.
+// LARECOMP_VK_GUEST_FPCR=1 (diagnostic): the inherited FPCR kept everywhere, and no pipeline cache file read or written.
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>

@@ -70,6 +70,22 @@ static void log_file_line(const char *line) {
     pthread_mutex_unlock(&g_logf_lock);
 }
 
+// The fastest refresh rate the screen offers at its current resolution (TOTKRecompAndroidActivity.maxRefreshRate;
+// SDL registers only the current mode): 0 unknown. (from BOTWRecomp 8964997)
+float plat_max_refresh_hz(void) {
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (!env || !act) return 0;
+    float hz = 0;
+    jclass c = (*env)->GetObjectClass(env, act);
+    jmethodID m = (*env)->GetStaticMethodID(env, c, "maxRefreshRate", "()F");
+    if (m) hz = (*env)->CallStaticFloatMethod(env, c, m);
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); hz = 0; }
+    (*env)->DeleteLocalRef(env, c);
+    (*env)->DeleteLocalRef(env, act);
+    return hz;
+}
+
 static int picked_folder_log(bool first) {  // TOTKRecompAndroidActivity.openLog: a descriptor, -1 without a usable folder
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
     jobject act = (jobject)SDL_GetAndroidActivity();
@@ -282,6 +298,22 @@ void plat_discard(uint64_t addr, uint64_t size) {
     if (madvise((void *)(uintptr_t)lo, hi - lo, MADV_DONTNEED) != 0) memset((void *)(uintptr_t)lo, 0, hi - lo);
 }
 
+// ---- page write tracking (plat_written_pages), for the copy mode of Qualcomm's driver: there the heap isn't GPU
+// memory, so the vertex cache and the texture checks need to know what the CPU wrote (else every vertex and index
+// buffer was copied each frame: ~90 MB, ~7 ms of the render thread). Linux has no GetWriteWatch: a page asked about
+// is made read-only; the first write to it faults (crash_handler -> wt_fault), marks it written and makes it
+// writable again. A page not asked about before counts as written. The OS's own writes into guest memory (pread)
+// can't fault - they fail with EFAULT - so those make their pages writable first (plat_write_prepare).
+// LARECOMP_NO_WRITE_TRACKING=1: off.
+static uint64_t wt_lo, wt_hi;
+static uint8_t *wt_state;  // per 4 KB page: 0 not tracked (counts as written), 1 read-only since asked, 2 written since
+                           // (all three: tentative definitions, declared above plat_reset_guest)
+// A write fault reopens the run of still-read-only pages around the faulting one, up to wt_frun pages each way
+// (LARECOMP_WT_FAULT_RUN_KB, default 1024), in one mprotect instead of a page (and the next) per fault: fewer SIGSEGV round
+// trips, and fewer splits of the driver's mapping of the memory (each page made writable alone in a read-only stretch
+// leaves two more maps, which never merge again). From Swap2-Native's fault_run (Banana Native 6624426f, MIT). The pages
+// of the run count as written (state 2), as the faulting one: the textures over them upload again at their next use.
+static uint64_t wt_frun = 256;  // (pages)
 // ---- page write tracking (plat_written_pages), supporting up to 2 disjoint regions (e.g. ALIAS + relocated Mali heap).
 static atomic_flag wt_spin = ATOMIC_FLAG_INIT;  // (taken in the signal handler too: no mutex)
 // Reopen contiguous runs of read-only write-tracked blocks around a faulting address (up to wt_frun_bytes each way,
@@ -370,6 +402,10 @@ static bool wt_reopen_all(void) {
     return true;
 }
 
+// (counted for the log: plat_written_pages says them every 10 s - faults taken, pages made read-only, by region)
+static uint64_t wt_n_faults, wt_n_faults_alias, wt_n_protected, wt_n_protected_alias;
+static uint64_t wt_n_runs, wt_n_run_pages;
+#define WT_HEAP_LO HEAP_BASE  // (below it: the physical memory region, tracked since 0.3.1 - exec.c VC_BASE)
 static bool wt_fault(uint64_t a) {
     WtRegion *r = wt_find_region(a);
     if (!r) return false;
