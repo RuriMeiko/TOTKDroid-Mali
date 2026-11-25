@@ -5508,40 +5508,28 @@ static bool aot_try_adopt_prog(Prog *p) {
     return true;
 }
 
-static void aot_rec_index_insert(uint64_t vh, uint64_t fh, uint64_t ph, uint32_t idx) {  // aot_lock held
-    if (!aot_rec_idx) return;
-    uint32_t s = aot_slot(vh, fh, ph);
-    for (uint32_t i = 0; i < 64; i++, s = (s + 1) & (AOT_TAB - 1)) {
-        if (!aot_rec_idx[s]) { aot_rec_idx[s] = idx + 1; return; }
+// Used under aot_lock by both runtime compilation and manifest loading.
+static bool aot_add_record(const AotRec *rec) {
+    if (!aot_recs) aot_recs = calloc(AOT_CAP, sizeof *aot_recs);
+    if (!aot_rec_idx) aot_rec_idx = calloc(AOT_TAB, sizeof *aot_rec_idx);
+    if (!aot_recs || !aot_rec_idx || aot_nrecs >= AOT_CAP) return false;
+    uint32_t s = aot_slot(rec->vs_hash, rec->fs_hash, rec->pod_hash);
+    while (aot_rec_idx[s]) {
         const AotRec *e = &aot_recs[aot_rec_idx[s] - 1];
-        if (e->vs_hash == vh && e->fs_hash == fh && e->pod_hash == ph) return;
+        if (e->vs_hash == rec->vs_hash && e->fs_hash == rec->fs_hash && e->pod_hash == rec->pod_hash) return false;
+        s = (s + 1) & (AOT_TAB - 1);  // AOT_TAB is larger than AOT_CAP.
     }
+    aot_recs[aot_nrecs] = *rec;
+    aot_rec_idx[s] = ++aot_nrecs;
+    return true;
 }
 
 static void aot_record(uint64_t vh, uint64_t fh, const PipeKey *k) {
-    if (!vh || !fh) return;
-    if (!aot_on()) return;
-    uint64_t ph = pipe_pod_hash(k);
+    if (!vh || !fh || !aot_on()) return;
+    AotRec rec = {.vs_hash = vh, .fs_hash = fh, .pod_hash = pipe_pod_hash(k), .k = *k};
+    rec.k.prog = NULL;
     pthread_mutex_lock(&aot_lock);
-    if (!aot_recs) aot_recs = calloc(AOT_CAP, sizeof *aot_recs);
-    if (!aot_rec_idx) aot_rec_idx = calloc(AOT_TAB, sizeof *aot_rec_idx);
-    if (aot_recs && aot_rec_idx && aot_nrecs < AOT_CAP) {
-        bool dup = false;
-        uint32_t s = aot_slot(vh, fh, ph);
-        for (uint32_t i = 0; i < 64; i++, s = (s + 1) & (AOT_TAB - 1)) {
-            if (!aot_rec_idx[s]) break;
-            const AotRec *e = &aot_recs[aot_rec_idx[s] - 1];
-            if (e->vs_hash == vh && e->fs_hash == fh && e->pod_hash == ph) { dup = true; break; }
-        }
-        if (!dup) {
-            uint32_t idx = aot_nrecs++;
-            AotRec *r = &aot_recs[idx];
-            r->vs_hash = vh, r->fs_hash = fh, r->pod_hash = ph;
-            r->k = *k;
-            r->k.prog = NULL;
-            aot_rec_index_insert(vh, fh, ph, idx);
-        }
-    }
+    aot_add_record(&rec);
     pthread_mutex_unlock(&aot_lock);
 }
 
@@ -5702,15 +5690,21 @@ static void *aot_loader_thread(void *arg) {
     }
     fclose(f);
     pthread_mutex_lock(&aot_lock);
-    if (!aot_recs) aot_recs = calloc(AOT_CAP, sizeof *aot_recs);
-    if (!aot_rec_idx) aot_rec_idx = calloc(AOT_TAB, sizeof *aot_rec_idx);
-    if (aot_recs && aot_rec_idx) {
-        uint32_t take = hdr.count < AOT_CAP ? hdr.count : AOT_CAP;
-        memcpy(aot_recs, recs, (size_t)take * sizeof *recs);
-        aot_nrecs = aot_saved_nrecs = take;
-        for (uint32_t i = 0; i < take; i++)
-            aot_rec_index_insert(aot_recs[i].vs_hash, aot_recs[i].fs_hash, aot_recs[i].pod_hash, i);
+    uint32_t unique = 0;
+    bool rewrite = aot_nrecs != 0;
+    for (uint32_t i = 0; i < hdr.count; i++) {
+        AotRec *r = &recs[i];
+        if (r->k.ncolor > 8) { rewrite = true; continue; }
+        // Old records included the preceding pass's unused color formats.
+        memset(r->k.color + r->k.ncolor, 0, (8 - r->k.ncolor) * sizeof r->k.color[0]);
+        uint64_t ph = pipe_pod_hash(&r->k);
+        if (ph != r->pod_hash) rewrite = true;
+        r->pod_hash = ph;
+        if (aot_add_record(r)) recs[unique++] = *r;
+        else rewrite = true;
     }
+    aot_saved_nrecs = rewrite ? 0 : aot_nrecs;
+    hdr.count = unique;
     pthread_mutex_unlock(&aot_lock);
 
     const char *me = getenv("LARECOMP_AOT_MAX");
@@ -11649,6 +11643,13 @@ static void draw_(CmdRec *r, bool indexed) {
             kd = st.rt.depth;
             kframe = frame;
             kkeep = !st.rt.depth && st.rt.ncolor && wait_no_depth();
+            // On G925 these depth-tested scene draws leave holes when the
+            // frame's compile budget expires. Queue them at foreground priority.
+            NvnTexture *scene = kn > 0 ? kc[0] : kd;
+            if (kd && scene && g_game_version == 143 && g_vk.props.vendorID == 0x13B5 &&
+                ((scene->width == 800 && scene->height == 448) || (scene->width == 1600 && scene->height == 896)) &&
+                strstr(g_vk.props.deviceName, "G925"))
+                kkeep = true;
             for (int i = 0; i < st.rt.ncolor; i++) {  // (every target: rt_one_off records each one's frame)
                 bool once = rt_one_off(st.rt.color[i], frame);
                 kkeep |= rt_is_persistent(st.rt.color[i]) | (once && !st.rt.depth);
@@ -12126,7 +12127,7 @@ static void draw_(CmdRec *r, bool indexed) {
         k.roaa_color = pr->fkey.fb_fetch_mask != 0 ? 1 : 0;
         k.fx = fx;
         k.ncolor = pass_ncolor;
-        memcpy(k.color, pass_color, sizeof k.color);
+        memcpy(k.color, pass_color, k.ncolor * sizeof k.color[0]);
         k.depth = pass_depth;
         k.stencil = pass_stencil;
         k.samples = pass_samples;
