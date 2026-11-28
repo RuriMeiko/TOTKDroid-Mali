@@ -42,11 +42,15 @@ extern int g_screen_h_px;
 float g_perf_rect[4];
 
 static void place(ImVec2 display, ImVec2 size) {  // its saved place, kept on the screen
-    ImVec2 p(display.x - size.x - 16, 16);  // (Swap2's: the top right)
+    int inL = 0, inT = 0, inR = 0, inB = 0;
+    plat_safe_insets(&inL, &inT, &inR, &inB);
+    ImVec2 p(display.x - size.x - fmaxf(16.0f, (float)inR + 16.0f), fmaxf(16.0f, (float)inT + 16.0f));  // (Swap2's: the top right)
     if (g_settings.overlay_pos[0] >= 0 && g_settings.overlay_pos[1] >= 0)
         p = ImVec2(g_settings.overlay_pos[0] * display.x, g_settings.overlay_pos[1] * display.y);
-    p.x = fminf(fmaxf(p.x, 0), fmaxf(display.x - size.x, 0));
-    p.y = fminf(fmaxf(p.y, 0), fmaxf(display.y - size.y, 0));
+    float min_x = fmaxf(0.0f, (float)inL), max_x = fmaxf(min_x, display.x - (float)inR - size.x);
+    float min_y = fmaxf(0.0f, (float)inT), max_y = fmaxf(min_y, display.y - (float)inB - size.y);
+    p.x = fminf(fmaxf(p.x, min_x), max_x);
+    p.y = fminf(fmaxf(p.y, min_y), max_y);
     ImGui::SetNextWindowPos(p);
     ImGui::SetNextWindowSize(size);
 }

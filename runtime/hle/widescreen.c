@@ -72,8 +72,9 @@ uint32_t rt_aspect_bits(int site) {
 // projection's matrix: a 16:9 one takes the window's shape (mAspect at +0xB0) - the game sets 16:9 again before each
 // rebuild, so this is where the main camera (and its frustum's culling, from that matrix) widens.
 static volatile bool g_widened;  // (rt_persp_update has widened a camera)
+static uint64_t scope_seen_frame;
 static bool is_16_9(float a) { return a > 1.7767f && a < 1.7789f; }
-RT_ON_RESET(widescreen_reset) { g_boot_aspect = -1, g_hooked = false, g_widened = false; }  // (Return to start: a new boot)
+RT_ON_RESET(widescreen_reset) { g_boot_aspect = -1, g_hooked = false, g_widened = false, scope_seen_frame = 0; }  // (Return to start: a new boot)
 void rt_persp_update(uint64_t proj) {
     g_hooked = true;
     if (!proj || !widescreen_allowed() || g_shape <= 1.001f) return;
@@ -172,6 +173,14 @@ void widescreen_talk_seen(void) {
     extern uint64_t renderer_present_count(void);
     talk_frame = renderer_present_count();
 }
+void widescreen_scope_seen(void) {
+    extern uint64_t renderer_present_count(void);
+    scope_seen_frame = renderer_present_count();
+}
+bool widescreen_in_scope(void) {
+    extern uint64_t renderer_present_count(void);
+    return scope_seen_frame && renderer_present_count() - scope_seen_frame <= 3 && in_world();
+}
 
 // The minimap group up at the top right while the on-screen controls are up (ui/touch_controls.mm touch_hud_top: their
 // buttons sat over it) and the player is in the world with the minimap on screen: a pane of the HUD's layout in its lower
@@ -185,6 +194,10 @@ float widescreen_hud_top(float x, float y) {
     extern bool touch_hud_top(void);
     if (x < HUD_TOP_X || y > HUD_TOP_Y || !touch_hud_top() || !widescreen_world_play() || !minimap_on()) return 0;
     return HUD_TOP_DY;
+}
+float widescreen_hud_top_x(float x, float y) {
+    if (widescreen_hud_top(x, y) == 0 || !widescreen_in_scope() || g_wide <= 1.001f) return 0;
+    return 960.0f * (g_wide - 1.0f) * 0.55f;
 }
 
 // A talk's box is on screen (in the world): the touch controls give way to it (ui/touch_controls.mm)

@@ -11,7 +11,7 @@
 
 #include "vk.h"
 
-#define RP_MAX 512
+#define RP_MAX 2048
 #define FB_MAX 8192            // (a power of two: open addressing)
 #define FB_VIEWS 9             // 8 colors and a depth / stencil
 #define VSET_MAX 8192          // (a power of two) views some framebuffer holds, and how many

@@ -396,6 +396,9 @@ static int c0_nevicted;  // (c0_m)
 static uint64_t c0_slice_ns;  // affinity handles BOTW's cross-core waits; slicing is diagnostic only
 static void *core0_slicer(void *arg) {
     (void)arg;
+#ifdef __ANDROID__
+    plat_thread_unpin();
+#endif
     for (;;) {
         struct timespec ts = {0, 2000000};
         nanosleep(&ts, NULL);

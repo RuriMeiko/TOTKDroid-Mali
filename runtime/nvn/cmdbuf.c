@@ -501,15 +501,19 @@ PLAIN(nvnCommandBufferClearBuffer, CMD_CLEAR_BUFFER)
 NVN(nvnCommandBufferDiscardColor) {
     static int keep = -1, logged;
     if (keep < 0) keep = getenv("LARECOMP_KEEP_DISCARD") != NULL;
-    if (logged < 5) { logged++; LOG("[nvn] DiscardColor index %llu%s\n", (unsigned long long)c->x[1], keep ? " (kept)" : " -> clear"); }
-    if (keep) return;
+    if (logged < 5) { logged++; LOG("[nvn] DiscardColor index %llu%s\n", (unsigned long long)c->x[1], keep ? " (kept)" : ""); }
     Snap s = snap(c);
-    CmdRec *r = record(c, CMD_CLEAR_COLOR, 16, &s);
+    CmdRec *r = record(c, CMD_DISCARD_COLOR, 16, &s);
     memset(r->extra, 0, 16);
     r->x[2] = 0xF;  // all channels
     r->x[5] = 0;    // float clear
 }
-NVN(nvnCommandBufferDiscardDepthStencil) { (void)c; }
+NVN(nvnCommandBufferDiscardDepthStencil) {
+    static int logged;
+    if (logged < 5) { logged++; LOG("[nvn] DiscardDepthStencil\n"); }
+    Snap s = snap(c);
+    record(c, CMD_DISCARD_DEPTH_STENCIL, 0, &s);
+}
 
 // ---- draws (all integer arguments fit in x1..x7)
 NVN(nvnCommandBufferDrawArrays) { Snap s = snap(c); CmdRec *r = record(c, CMD_DRAW_ARRAYS, 0, &s); r->x[3] = 0; r->x[4] = 1; }

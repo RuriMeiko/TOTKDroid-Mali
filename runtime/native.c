@@ -502,24 +502,19 @@ static int fix_game_fxaa(Cpu *c) {  // strb w9, [x0, #0x18c]
     *(uint8_t *)(uintptr_t)(c->x[0] + 0x18c) = 0;
     return 3;
 }
-// Adaptive Near-Plane Push (TOTK 1.4.3): main+0x628c20 (ldr s0, [x19, #0x134]) loads the render camera's near plane
-// right before storing it into sead::PerspectiveProjection::mNear ([x20 + 0x98]) and rebuilding P / invP / cbuf 0.
-// TOTK uses Standard-Z (D32_SFLOAT, LESS_OR_EQUAL) with near=0.10 m and far=25000 m (250,000:1 ratio), leaving only
-// ~3.7 cm/ULP at 250 m and ~15 cm/ULP at 500 m (visible Z-fighting bands on distant waterfall foam & ground slabs).
-// Pushing near to 0.90 m in normal 3rd-person play (9x depth precision, close to BOTW's native 1.0 m) and smoothly
-// up to 1.50 m when zoomed in with Scope (fovy < 34 deg, 15x precision = 2.5 mm/ULP at 250 m) keeps every shader's
-// depth linearization, fog, water, SSAO, and lighting 100% consistent at 0 GPU cost without VK_EXT_depth_clip_control.
-// Does NOT modify [x19 + 0x134] in memory so exiting Scope restores immediately and CPU camera collision stays untouched.
-// LARECOMP_NEAR_MIN=<metres> (default 0.90; 0 = off), LARECOMP_NEAR_ZOOM=<metres> (default 1.50).
+// The game's near plane also applies when collision pushes the camera against Link
+// or a wall. Keeping the world default at 0.45 m boosts D32_SFLOAT depth precision 4.5x
+// to reduce distant terrain Z-fighting while staying safely inside camera wall/head clearance (~0.50 m).
+// LARECOMP_NEAR_MIN overrides this (0 = guest 0.10 m); LARECOMP_NEAR_ZOOM sets narrow-FOV target.
 bool rt_in_cutscene(void);   // nvn/objects.c
 bool widescreen_talk(void);  // hle/widescreen.c
 static int fix_near_plane(Cpu *c) {  // ldr s0, [x19, #0x134]
     static float near_min = -1.0f, near_zoom = -1.0f;
     if (near_min < 0.0f) {
         const char *e = getenv("LARECOMP_NEAR_MIN");
-        near_min = e ? (float)atof(e) : 0.90f;
+        near_min = e ? (float)atof(e) : 0.45f;
         const char *ez = getenv("LARECOMP_NEAR_ZOOM");
-        near_zoom = ez ? (float)atof(ez) : 1.50f;
+        near_zoom = ez ? (float)atof(ez) : 0.65f;
         if (near_zoom < near_min) near_zoom = near_min;
     }
     if (near_min <= 0.0f) return 0;
@@ -529,10 +524,10 @@ static int fix_near_plane(Cpu *c) {  // ldr s0, [x19, #0x134]
     memcpy(&fovy, (const void *)(uintptr_t)(c->x[19] + 0x13c), 4);
     // Guard: only touch 3D world cameras (far >= 1000 m, standard near ~0.1 m, valid perspective fovy)
     if (!(far_v >= 1000.0f && near_v >= 0.04f && near_v < near_zoom && fovy > 0.05f && fovy < 2.5f)) return 0;
-    if (rt_in_cutscene() || widescreen_talk()) return 0;  // never clip close-up dialogue / cutscene faces
+    if (widescreen_talk() || rt_in_cutscene() || fovy < 0.42f) return 0;  // keep Switch 0.10 m near plane in dialogue, cutscenes & telephoto shots (prevents DOF CoC glitches)
     float target = near_min;
-    if (fovy < 0.60f && near_zoom > near_min) {
-        float t = (0.60f - fovy) / 0.30f;
+    if (fovy < 0.55f && near_zoom > near_min) {
+        float t = (0.55f - fovy) / 0.13f;
         if (t > 1.0f) t = 1.0f;
         t = t * t * (3.0f - 2.0f * t);
         target = near_min + (near_zoom - near_min) * t;
@@ -644,6 +639,173 @@ static int fix_point_shadows(Cpu *c) {  // ldr w1, [x0]
     c->x[1] = (uint32_t)n;
     return 3;
 }
+// Far-cascade shadow caster culling (main+0x683700: str s7, [x6, x7, lsl #2] for cascades 1..N-1).
+// Cascade 0 ([x8, #0xd50]) stays untouched so near-field shadows remain sharp; cascades >= 1 enforce
+// world-meter min-caster floors (~3 calls/f) so tiny/distant casters drop early without hurting visuals.
+static int fix_shadow_cull_far(Cpu *c) {
+    static float scale = -1.0f, floor_c[3];
+    if (scale < 0.0f) {
+        const char *e = getenv("LARECOMP_SHADOW_CULL_SCALE");
+        scale = e && *e ? (float)atof(e) : 1.0f;
+        const char *e1 = getenv("LARECOMP_SHADOW_CULL_C1");
+        const char *e2 = getenv("LARECOMP_SHADOW_CULL_C2");
+        const char *e3 = getenv("LARECOMP_SHADOW_CULL_C3");
+        floor_c[0] = (e1 && *e1) ? (float)atof(e1) : 0.35f;
+        floor_c[1] = (e2 && *e2) ? (float)atof(e2) : 1.40f;
+        floor_c[2] = (e3 && *e3) ? (float)atof(e3) : 4.00f;
+    }
+    if (scale <= 0.0f) return 0;
+    uint64_t ci = c->x[7];  // 0 -> cascade 1, 1 -> cascade 2, 2 -> cascade 3
+    float orig = vget(c, 7);
+    if (!(orig > 0.0f) || ci > 2) return 0;
+    float target = floor_c[ci] * scale;
+    float scaled = orig > target ? orig : target;
+    memcpy((void *)(uintptr_t)(c->x[6] + ci * 4), &scaled, 4);
+    static uint32_t logged_mask;
+    if (!(logged_mask & (1u << ci))) {
+        logged_mask |= (1u << ci);
+        LOG("[totk] shadow cull c%llu: %.4f -> %.4f\n", (unsigned long long)(ci + 1), orig, scaled);
+    }
+    return 3;  // skip original str s7 (do not mutate s7 across loop iterations)
+}
+extern uint64_t renderer_present_count(void);
+// Cubemap/LightProbe scheduler throttle (main+0x0bf360: ldrb w8, [x8, #0x530] before CubeMapMgr::calc).
+// Keeps full rate on boot/scene transitions, then steps every N frames (default 4) and clears CubeMapMgr
+// active bit 2 so both 64x64 face draws and the 145-pass filter mip chain skip together without backlog.
+static int fix_cubemap_throttle(Cpu *c) {
+    static int div = -1;
+    if (div < 0) {
+        const char *e = getenv("LARECOMP_CUBEMAP_DIV");
+        div = e && *e ? atoi(e) : 4;
+        if (div > 16) div = 16;
+    }
+    if (div <= 1) return 0;
+    uint8_t en = *(const uint8_t *)(uintptr_t)(c->x[8] + 0x530);
+    if (!en) return 0;
+    static uint64_t last_mgr, last_pf, calls, warmup_left = 180;
+    uint64_t pf = renderer_present_count();
+    if (c->x[0] != last_mgr || (last_pf && pf > last_pf + 10)) warmup_left = 48;
+    last_mgr = c->x[0];
+    last_pf = pf;
+    if (warmup_left > 0) {
+        warmup_left--;
+        return 0;
+    }
+    calls++;
+    if ((calls % (uint64_t)div) == 0) return 0;
+    uint16_t flags;
+    memcpy(&flags, (const void *)(uintptr_t)(c->x[0] + 8), 2);
+    flags &= (uint16_t)~4u;
+    memcpy((void *)(uintptr_t)(c->x[0] + 8), &flags, 2);
+    c->x[8] = 0;
+    static bool logged;
+    if (!logged) {
+        logged = true;
+        LOG("[totk] cubemap/IBL scheduler throttled 1/%d (steady-state; boot warmup 180, gap warmup 48)\n", div);
+    }
+    return 3;
+}
+// Native FrameBufferMultiFilter CapturePane 20:9 UV fix (main+0x028fbc04: fdiv s0, s0, s9).
+// Partial CapturePanes (e.g., Quick Weapon Switch 72x200 fade masks at x=+-816) are drawn inside the
+// centered 16:9 UI box (scaled by 1/g), while the source framebuffer is 20:9. Scaling layout width s9
+// by g (only when pane_w < layout_w - 0.5) aligns UV center (0x028fbc04), UV scale (0x028fbc28), and
+// filter tap step (0x028fbc38) simultaneously with the 20:9 framebuffer pixels directly behind the pane.
+// Fullscreen CapturePanes (pane_w >= layout_w) are stretched to 20:9 by full_width handling and stay untouched.
+static int fix_capture_pane_wide(Cpu *c) {
+    extern bool widescreen_allowed(void);
+    extern float widescreen_factor(void);
+    static int off = -1;
+    if (off < 0) off = getenv("LARECOMP_NO_NATIVE_CAPTURE_WIDE") != NULL;
+    if (off || !widescreen_allowed()) return 0;
+    float g = widescreen_factor();
+    if (!(g > 1.001f)) return 0;
+    uint64_t p_addr = c->x[28] + 0x28;
+    if (!c->x[28] || !rt_in_guest(p_addr, 4)) return 0;
+    float pane_w = 0.0f;
+    memcpy(&pane_w, (const void *)(uintptr_t)p_addr, 4);
+    float layout_w = vget(c, 9);
+    if (layout_w > 100.0f && pane_w > 0.0f && pane_w < layout_w - 0.5f) {
+        vset(c, 9, layout_w * g);
+        static bool logged;
+        if (!logged) {
+            logged = true;
+            LOG("[totk] native CapturePane 20:9 UV fix active (layout_w %.0f -> %.1f for pane_w %.0f, g=%.4f)\n",
+                layout_w, layout_w * g, pane_w, g);
+        }
+    }
+    return 0;  // execute original fdiv s0, s0, s9 with updated s9
+}
+// Native nn::ui2d::CapturePane 20:9 UV fix (main+0x001c030c: fdiv s6, s10, s6).
+// s10 = pane_w (e.g. 72.0 for Quick Weapon Switch edge fade masks), s6 = layout_w (1920.0).
+// Capture shader evaluates u = 0.5 + (v_pos_x * pane_w + pane_center_x) / layout_w via
+// uv_scale_x = pane_w / layout_w (0x001c030c) and uv_offset_x = pane_center_x / pane_w (0x001c0328).
+// Scaling layout_w s6 by g for partial CapturePanes (pane_w < layout_w - 0.5) aligns sampled 20:9
+// framebuffer UVs 1:1 with where the 1/g-narrowed pane draws on screen. Fullscreen panes stay untouched.
+static int fix_capture_pane_uv_wide(Cpu *c) {
+    extern bool widescreen_allowed(void);
+    extern float widescreen_factor(void);
+    static int off = -1;
+    if (off < 0) off = getenv("LARECOMP_NO_NATIVE_CAPTURE_WIDE") != NULL;
+    if (off || !widescreen_allowed()) return 0;
+    float g = widescreen_factor();
+    if (!(g > 1.001f)) return 0;
+    float pane_w = vget(c, 10);
+    float layout_w = vget(c, 6);
+    if (layout_w > 100.0f && pane_w > 0.0f && pane_w < layout_w - 0.5f) {
+        vset(c, 6, layout_w * g);
+        static bool logged;
+        if (!logged) {
+            logged = true;
+            LOG("[totk] native CapturePane UV 20:9 fix active (layout_w %.0f -> %.1f for pane_w %.0f, g=%.4f)\n",
+                layout_w, layout_w * g, pane_w, g);
+        }
+    }
+    return 0;  // execute original fdiv s6, s10, s6 with scaled s6
+}
+// Zero-copy range check for agl::utl::DynamicUniformBlockAllocator (*0x3accff8, 4 MiB linear bump ring).
+// Safe under sync_lag=1 whenever 3 frames stay inside the ring and live head distance < half ring size.
+static uintptr_t g_dyn_ubo_cached_ptr;
+static uint64_t g_dyn_ubo_cached_base, g_dyn_ubo_cached_size;
+RT_ON_RESET(totk_dyn_ubo_ring_reset) {
+    g_dyn_ubo_cached_ptr = 0;
+    g_dyn_ubo_cached_base = g_dyn_ubo_cached_size = 0;
+}
+bool rt_totk_dyn_ubo_ring_safe(uint64_t addr, uint64_t size) {
+    if (!native_on() || g_game_version != 143 || !addr || !size) return false;
+    uintptr_t ptr = *(const volatile uintptr_t *)(uintptr_t)(MAIN_BASE + 0x3accff8ull);
+    if (!ptr) return false;
+    if (ptr == g_dyn_ubo_cached_ptr && g_dyn_ubo_cached_size) {
+        if (addr < g_dyn_ubo_cached_base || size > g_dyn_ubo_cached_size ||
+            addr - g_dyn_ubo_cached_base > g_dyn_ubo_cached_size - size)
+            return false;
+    } else {
+        if (!rt_in_guest(ptr, 0xa8)) return false;
+        uint64_t pool_base = 0, pool_size = 0;
+        memcpy(&pool_base, (const void *)(ptr + 0x10), 8);
+        memcpy(&pool_size, (const void *)(ptr + 0x38), 8);
+        if (!pool_base || pool_size < (4u << 20) || pool_size > (64u << 20)) return false;
+        g_dyn_ubo_cached_base = pool_base;
+        g_dyn_ubo_cached_size = pool_size;
+        g_dyn_ubo_cached_ptr = ptr;
+        if (addr < pool_base || size > pool_size || addr - pool_base > pool_size - size) return false;
+    }
+    uint64_t pool_base = g_dyn_ubo_cached_base, pool_size = g_dyn_ubo_cached_size;
+    uint32_t cur_bytes = __atomic_load_n((const uint32_t *)(ptr + 0x74), __ATOMIC_RELAXED);
+    uint32_t max_bytes = __atomic_load_n((const uint32_t *)(ptr + 0x7c), __ATOMIC_RELAXED);
+    if ((uint64_t)max_bytes * 3u >= pool_size || (uint64_t)cur_bytes * 3u >= pool_size) return false;
+    uint32_t head = __atomic_load_n((const uint32_t *)(ptr + 0x6c), __ATOMIC_RELAXED);
+    if ((uint64_t)head >= pool_size) return false;
+    uint64_t off = addr - pool_base;
+    uint64_t dist = ((uint64_t)head >= off) ? ((uint64_t)head - off) : (pool_size - off + (uint64_t)head);
+    if (dist >= pool_size / 2u) return false;
+    static bool logged;
+    if (!logged) {
+        logged = true;
+        LOG("[totk] dynamic UBO ring zero-copy active: pool %llx+%llx (maxFrame %u KB, cur %u KB)\n",
+            (unsigned long long)pool_base, (unsigned long long)pool_size, max_bytes >> 10, cur_bytes >> 10);
+    }
+    return true;
+}
 static int fix_fade_w8(Cpu *c) { return fade_step(c, 8); }
 static int fix_fade_w10(Cpu *c) { return fade_step(c, 10); }
 typedef struct { int version; uint64_t addr, alt; uint32_t word; int (*fn)(Cpu *); const char *what; } Fix;
@@ -691,6 +853,10 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {143, 0x70002db3f0, 0, 0xb9401689, fix_hyst_cooldown9, "frame controller cooldown"},
     {143, 0x7000683500, 0, 0x52817606, fix_shadow_cascades, "shadow cascade count"},
     {143, 0x7000b866b4, 0, 0xb9400001, fix_point_shadows, "point light shadow budget"},
+    {143, 0x7000683700, 0, 0xbc2778c7, fix_shadow_cull_far, "far-cascade shadow caster cull threshold"},
+    {143, 0x70000bf360, 0, 0x3954c108, fix_cubemap_throttle, "cubemap/IBL scheduler throttle"},
+    {143, 0x70028fbc04, 0, 0x1e291800, fix_capture_pane_wide, "CapturePane 20:9 UV"},
+    {143, 0x70001c030c, 0, 0x1e261946, fix_capture_pane_uv_wide, "CapturePane 20:9 UV (nn::ui2d)"},
 };
 // The words around the shadow cap hooks, only checked (a different build stops the start, as a changed fix word does):
 // the cascade update's loads and stores of w15 / w16, and the point shadow pool's call.
@@ -698,8 +864,17 @@ typedef struct { uint64_t addr; uint32_t word; } Guard;
 static const Guard guards[] = {
     {0x7000683418, 0xb940fc0f}, {0x70006834f8, 0x2a0f03f0}, {0x70006834fc, 0xaa0903f1}, {0x7000683504, 0x3800ce30},
     {0x7000683518, 0x6b01009f}, {0x700068351c, 0x1a9f8024}, {0x700068362c, 0xb904da0f},
+    {0x7000683694, 0x5280002e}, {0x7000683698, 0xbd0d5107}, {0x70006836cc, 0x91355106},
+    {0x70006836fc, 0xbd000711}, {0x7000683704, 0xb9400219},
+    {0x70003da70c, 0xd001ac68}, {0x70003da710, 0xf9474d08}, {0x70003da714, 0xf9400108},
     {0x7000b866b0, 0x940003a8}, {0x7000b866b8, 0xaa1703e0}, {0x7000b866bc, 0xaa1403e2}, {0x7000b866c0, 0xaa1303e3},
     {0x7000b866c4, 0x94000c6d}, {0x7000b87574, 0x91013260},
+    {0x70000bf354, 0xf940f800}, {0x70000bf358, 0xb40003e0}, {0x70000bf35c, 0xf9400668},
+    {0x70000bf364, 0x34000388}, {0x70000bf36c, 0x94000451},
+    {0x70028fbc00, 0x1e214021}, {0x70028fbc08, 0x79409348}, {0x70028fbc0c, 0x2d450f82},
+    {0x70028fbc28, 0x1e221922}, {0x70028fbc38, 0x1e201929},
+    {0x70001c02ec, 0x2d454106}, {0x70001c0300, 0x1e2418c4}, {0x70001c0318, 0x1e301922},
+    {0x70001c0324, 0x2d070be6}, {0x70001c0328, 0x1e2a1821},
 };
 int native_patch_c(Cpu *c, uint32_t i) { return fixes[i].fn(c); }
 
@@ -836,4 +1011,5 @@ void native_prepare(void) {}
 void native_call(Cpu *c, uint64_t addr) { (void)c; (void)addr; }
 void native_thread_end(void) {}
 uint64_t native_ticks(void) { return 0; }
+bool rt_totk_dyn_ubo_ring_safe(uint64_t addr, uint64_t size) { (void)addr; (void)size; return false; }
 #endif

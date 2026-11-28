@@ -47,6 +47,8 @@ _Atomic int32_t g_touch_lx, g_touch_ly;  // left stick, -32767..32767, y up
 _Atomic int32_t g_touch_rx, g_touch_ry;  // right stick
 bool widescreen_world_play(void);                       // hle/widescreen.c
 bool widescreen_talk(void);
+bool widescreen_in_scope(void);
+void plat_safe_insets(int *left, int *top, int *right, int *bottom);
 uint8_t *fs_romfs_read(const char *path, size_t *size);  // services/fs.c
 }
 
@@ -127,28 +129,36 @@ static bool icons_wanted(void) {
 }
 
 static void default_pos(int k, float *x, float *y) {  // in pixels
-    float w = disp_w, h = disp_h, u = h / 100.0f, gap = 13.0f * u, fx = w - 20 * u, fy = h - 27 * u, sw = 15 * u;
-    float dx = 15 * u, dy = h - 58 * u, dg = 7.5f * u;  // the d-pad: above the left stick
+    int inL = 0, inT = 0, inR = 0, inB = 0;
+    plat_safe_insets(&inL, &inT, &inR, &inB);
+    float w = disp_w, h = disp_h, u = h / 100.0f, gap = 13.0f * u, sw = 15 * u;
+    float padL = inL > 0 ? fmaxf(0.0f, (float)inL - 2.0f * u) : 0.0f;
+    float padR = inR > 0 ? fmaxf(0.0f, (float)inR - 2.0f * u) : 0.0f;
+    float fx = w - 20 * u - padR, fy = h - 27 * u;
+    float dx = 15 * u + padL, dy = h - 58 * u, dg = 7.5f * u;  // the d-pad: above the left stick
     switch (k) {
     case K_A: *x = fx + gap, *y = fy; break;  // face buttons: a diamond, Switch layout (A east)
     case K_B: *x = fx, *y = fy + gap; break;
     case K_X: *x = fx, *y = fy - gap; break;
     case K_Y: *x = fx - gap, *y = fy; break;
-    case K_L: *x = 4 * u + sw / 2, *y = 20 * u; break;  // shoulders: L / ZL top left, R / ZR top right
-    case K_ZL: *x = 4 * u + sw / 2, *y = 10 * u; break;
-    case K_R: *x = w - 4 * u - sw / 2, *y = 20 * u; break;
-    case K_ZR: *x = w - 4 * u - sw / 2, *y = 10 * u; break;
+    case K_L: *x = 4 * u + sw / 2 + padL, *y = 20 * u; break;  // shoulders: L / ZL top left, R / ZR top right
+    case K_ZL: *x = 4 * u + sw / 2 + padL, *y = 10 * u; break;
+    case K_R: *x = w - 4 * u - sw / 2 - padR, *y = 20 * u; break;
+    case K_ZR: *x = w - 4 * u - sw / 2 - padR, *y = 10 * u; break;
     case K_MINUS: *x = w / 2 - 9 * u, *y = h - 7 * u; break;
     case K_PLUS: *x = w / 2 + 9 * u, *y = h - 7 * u; break;
-    case K_MENU: *x = w / 2, *y = 6 * u; break;
-    case K_RSTICK: *x = w - 62 * u, *y = h - 27 * u; break;  // the right stick's resting place
-    case K_LS: *x = 40 * u, *y = h - 8 * u; break;  // the sticks' clicks, under each stick's resting place
-    case K_RS: *x = w - 50 * u, *y = h - 8 * u; break;
+    case K_MENU:
+        if (!editing && widescreen_in_scope()) *x = fmaxf((float)inL + 7.0f * u, 12.0f * u), *y = 10.0f * u;
+        else *x = w / 2, *y = 6 * u;
+        break;
+    case K_RSTICK: *x = w - 62 * u - padR, *y = h - 27 * u; break;  // the right stick's resting place
+    case K_LS: *x = 40 * u + padL, *y = h - 8 * u; break;  // the sticks' clicks, under each stick's resting place
+    case K_RS: *x = w - 50 * u - padR, *y = h - 8 * u; break;
     case K_UP: *x = dx, *y = dy - dg; break;
     case K_DOWN: *x = dx, *y = dy + dg; break;
     case K_LEFT: *x = dx - dg, *y = dy; break;
     case K_RIGHT: *x = dx + dg, *y = dy; break;
-    default: *x = 20 * u, *y = h - 27 * u; break;  // the left stick's resting place
+    default: *x = 20 * u + padL, *y = h - 27 * u; break;  // the left stick's resting place
     }
 }
 
@@ -167,14 +177,30 @@ static float stick_r(int s) {  // (a stick's own: the left one's size in either 
     return stick_radius() * (icons_on ? (s ? 1.0f : size_of2(I_MOVE)) : size_of(s ? K_RSTICK : K_STICK));
 }
 
-static void pos_of2(int k, float *x, float *y) {  // (icon layout) in pixels
-    const float *p = editing ? edit_pos2[k] : g_settings.touch_pos2[k];
-    if (p[0] >= 0 && p[1] >= 0) *x = p[0] * disp_w, *y = p[1] * disp_h;
-    else *x = IC[k].x * disp_w, *y = IC[k].y * disp_h;
-}
 static float radius2(int k) { return IC[k].r * disp_h * size_scale() * size_of2(k); }
 static bool shown2(int k);
 static bool talk_on(void);
+static bool scope_on(void);
+
+static void pos_of2(int k, float *x, float *y) {  // (icon layout) in pixels
+    int inL = 0, inT = 0, inR = 0, inB = 0;
+    plat_safe_insets(&inL, &inT, &inR, &inB);
+    if (scope_on()) {
+        float sL = (float)inL / fmaxf(disp_w, 1.0f), sR = (float)inR / fmaxf(disp_w, 1.0f);
+        if (k == I_MENU) { *x = fmaxf(0.065f, sL + 0.055f) * disp_w; *y = 0.11f * disp_h; return; }
+        if (k == I_PAD) { *x = fminf(0.91f, 1.0f - sR - 0.065f) * disp_w; *y = 0.48f * disp_h; return; }
+        if (k == I_A) { *x = fminf(0.91f, 1.0f - sR - 0.065f) * disp_w; *y = 0.67f * disp_h; return; }
+        if (k == I_SPRINT) { *x = fminf(0.84f, 1.0f - sR - 0.135f) * disp_w; *y = 0.83f * disp_h; return; }
+    }
+    const float *p = editing ? edit_pos2[k] : g_settings.touch_pos2[k];
+    if (p[0] >= 0 && p[1] >= 0) *x = p[0] * disp_w, *y = p[1] * disp_h;
+    else {
+        *x = IC[k].x * disp_w, *y = IC[k].y * disp_h;
+        float r = radius2(k) + disp_h * 0.015f;
+        if (IC[k].x < 0.25f && inL > 0) *x = fmaxf(*x, (float)inL + r);
+        if (IC[k].x > 0.75f && inR > 0) *x = fminf(*x, disp_w - (float)inR - r);
+    }
+}
 
 enum { C_SMALLER = 106, C_BIGGER = 107 };
 static bool is_bar(int bit) { return (bit >= C_DONE && bit <= C_CANCEL) || bit == C_SMALLER || bit == C_BIGGER; }
@@ -346,6 +372,7 @@ static bool bow_held;  // (icon layout) a finger holds the bow or throw (recompu
 static bool shown2(int k) {
     if (IC[k].r == 0) return false;
     if (talk_on()) return k == I_A || k == I_SPRINT || k == I_MENU;  // (a talk: A, B, the app's menu - and the stick)
+    if (scope_on()) return k == I_A || k == I_SPRINT || k == I_PAD || k == I_MENU;
     if (k >= I_PUSH && k <= I_MRIGHT) return editing || ability_now == AB_ULTRAHAND;
     if (k == I_CANCEL) return editing || bow_held;
     return true;
@@ -354,6 +381,7 @@ static bool shown2(int k) {
 // A talk (hle/widescreen.c widescreen_talk: its box on screen) in the icon layout: the controls give way to it but the
 // stick, A and B (its answers picked with them, as on a controller)
 static bool talk_on(void) { return icons_on && !editing && g_settings.touch_talk && widescreen_talk(); }
+static bool scope_on(void) { return icons_on && !editing && widescreen_in_scope(); }
 static bool wheel_held;  // (the power held into the game's wheel)
 
 #define WHEEL_PI 3.14159265f

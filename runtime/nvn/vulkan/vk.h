@@ -137,6 +137,8 @@ typedef struct TexBackend {
     uint64_t data_hash, sample_hash, checked_frame, full_frame;
     uint8_t skip;                 // first guest mip retained on low-RAM devices
     uint32_t wgen;  // page write tracking generation at the last upload check (textures.c)
+    uint32_t pool_gen, pool_flags;  // cached NVN pool table generation/flags (exec.c vk_pages_changed_cached)
+    bool pool_valid;
     int wp_slot;    // texture write protection slot + 1 (platform/android.c plat_tex_wp_check; 0: none)
     uint16_t same_run;    // (a large dynamic texture: full hashes in a row that found it unchanged - textures.c)
     uint8_t check_suspect;  // (textures.c tex_check thread: its sample differed - checked on the render thread at the next
@@ -167,6 +169,8 @@ typedef struct TexBackend {
     // cw_x0..cw_x1 x cw_y0..cw_y1), 2 more than one level - the whole texture from memory
     uint8_t cw;
     uint32_t cw_lv, cw_l0, cw_l1, cw_x0, cw_y0, cw_x1, cw_y1;
+    uint16_t view_slots[4];  // tracked view_tab slots for O(1) views_forget (textures.c)
+    uint8_t view_count;      // 0..4 exact slots; >4 means overflow (fall back to full scan)
 } TexBackend;
 
 VkFormat vk_view_format(NvnTexture *t, VkFormat vf);  // the format a view asking for vf gets (textures.c)
@@ -203,6 +207,9 @@ void vk_defer_image(VkImage img, VmaAllocation mem);
 void vk_defer_view(VkImageView v);
 void vk_views_forget(TexBackend *b);  // drop (deferred) the cached views of an image being replaced
 uint64_t vk_frame_counter(void);
+int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
+int vk_pages_changed_cached(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now,
+                            uint32_t *cgen, uint32_t *cflags, bool *cvalid, bool allow_cached);
 
 // ---- shaders / pipelines (shaders.c)
 VkShaderModule vk_compile_glsl(const char *src, int stage, const char *name);  // NULL on failure (logged)

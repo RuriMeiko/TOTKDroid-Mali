@@ -30,6 +30,7 @@ static void *vsync_thread(void *arg) {
         }
         __atomic_add_fetch(&g_vsync_count, 1, __ATOMIC_RELAXED);
 #ifdef __ANDROID__
+        plat_adpf_repin_check();
         extern void vk_tl(const char *what, uint64_t a, uint64_t b);  // (LARECOMP_FRAME_TIMELINE)
         vk_tl("vi: vsync event (count)", g_vsync_count, 0);
 #endif

@@ -35,6 +35,7 @@ typedef struct NvnTexture {
     unsigned refs;  // owners + descriptor slots + deferred releases (objects.c, g_live_lock)
     unsigned owners;  // guest objects initialized to this texture (objects.c); none left: finalized
     bool finalized;
+    uint64_t rt_bind_gen;
     struct NvnTexture *next, *prev, *hnext;  // (hnext: objects.c's description hash)
 } NvnTexture;
 
@@ -150,3 +151,8 @@ void backend_execute(uint64_t handle);            // run a recorded command list
 void backend_present(NvnTexture *tex);            // show a texture in the window
 void backend_texture_destroyed(NvnTexture *tex);
 void backend_pool_written(uint64_t addr, uint64_t size);
+
+// Active NVN memory pool flag/range queries (runtime/nvn/objects.c)
+uint32_t nvn_pool_flags_at(uint64_t addr, uint64_t size);
+uint32_t nvn_pool_flags_at_gen(uint64_t addr, uint64_t size, uint32_t *gen_out);
+uint32_t nvn_pool_table_generation(void);

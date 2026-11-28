@@ -10,3 +10,13 @@ void bc1_to_astc(const uint8_t *bc1, uint8_t *astc, uint64_t n);
 
 // (the bit-at-a-time encoder bc1_to_astc replaced: kept for the tests)
 void bc1_to_astc_ref(const uint8_t *bc1, uint8_t *astc, uint64_t n);
+
+// n BC3 blocks (16 bytes each) -> n ASTC 4x4 blocks (16 bytes each), RGBA
+void bc3_to_astc(const uint8_t *bc3, uint8_t *astc, uint64_t n);
+
+// n BC4 UNORM blocks (8 bytes each) -> n ASTC 4x4 blocks (16 bytes each); R holds the channel, G=B=0, A=255
+void bc4_to_astc(const uint8_t *bc4, uint8_t *astc, uint64_t n);
+
+// n BC5 UNORM blocks (16 bytes each) -> n ASTC 4x4 blocks (16 bytes each); R = bc5[0..7], A = bc5[8..15]
+// (sampled through a view swizzle mapping (R, A, 0, 1) -> (R, G, 0, 1) in textures.c)
+void bc5_to_astc(const uint8_t *bc5, uint8_t *astc, uint64_t n);

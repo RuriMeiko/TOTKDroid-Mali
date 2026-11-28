@@ -215,6 +215,7 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
         // (RADV on an Xclipse, BOTW #234 #345 #383) crashed in the first frames, before the game loaded, and the log just
         // stopped. (The handler is process-wide; the game's threads install it again for their own signal stacks.)
         plat_crash_handler_install();
+        plat_thread_unpin();  // keep process root & all inherited threads (Vulkan driver, workers, loaders) off prime core 7
         return true;
     }
     void *p = mmap((void *)(uintptr_t)lo, hi - lo, PROT_READ | PROT_WRITE,
@@ -1181,6 +1182,25 @@ static void apply_uclamp(int want, const char *role, atomic_int *logged) {
         LOG("[android] uclamp.min %d for %s: %s\n", want, role, r ? strerror(errno) : "ok");
 }
 
+static _Atomic bool g_uclamp_max_denied;
+static void apply_uclamp_max(pid_t tid, int umax, const char *role, atomic_int *logged) {
+    if (tid <= 0 || atomic_load_explicit(&g_uclamp_max_denied, memory_order_acquire)) return;
+    if (umax < 128) umax = 128;
+    if (umax > 1024) umax = 1024;
+    struct {
+        uint32_t size, policy;
+        uint64_t flags;
+        int32_t nice;
+        uint32_t priority;
+        uint64_t runtime, deadline, period;
+        uint32_t util_min, util_max;
+    } attr = {.size = 56, .flags = 0x08 | 0x10 | 0x40, .util_max = (uint32_t)umax};  // (KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MAX)
+    long r = syscall(__NR_sched_setattr, tid, &attr, 0);
+    if (r != 0) atomic_store_explicit(&g_uclamp_max_denied, true, memory_order_release);
+    if (!atomic_exchange(logged, 1))
+        LOG("[android] uclamp.max %d for %s: %s\n", umax, role, r ? strerror(errno) : "ok");
+}
+
 static void uclamp_min_thread(void) {
     static int want = -1;
     if (want < 0) {
@@ -1196,9 +1216,9 @@ static struct {
     int n;
     long max_khz[64];
     long best, low;
-    cpu_set_t all, big, x4, prime, eff;
-    int n_all, n_big, n_x4, n_prime, n_eff;
-    bool hetero;
+    cpu_set_t all, big, x4, prime, eff, no_prime;
+    int n_all, n_big, n_x4, n_prime, n_eff, n_no_prime;
+    bool hetero, has_mid_tier;
 } g_topo;
 static pthread_once_t g_topo_once = PTHREAD_ONCE_INIT;
 
@@ -1208,6 +1228,7 @@ static void topo_init(void) {
     CPU_ZERO(&g_topo.x4);
     CPU_ZERO(&g_topo.prime);
     CPU_ZERO(&g_topo.eff);
+    CPU_ZERO(&g_topo.no_prime);
     for (int c = 0; c < CPU_SETSIZE && c < 64; c++) {
         char path[96];
         snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
@@ -1231,6 +1252,7 @@ static void topo_init(void) {
         long v = g_topo.max_khz[c];
         if (v <= 0) continue;
         if (v == g_topo.best) { CPU_SET(c, &g_topo.prime); g_topo.n_prime++; }
+        else { CPU_SET(c, &g_topo.no_prime); g_topo.n_no_prime++; }
         if (v >= big_cut) {
             CPU_SET(c, &g_topo.big);
             g_topo.n_big++;
@@ -1240,7 +1262,9 @@ static void topo_init(void) {
             g_topo.n_eff++;
         }
     }
+    g_topo.has_mid_tier = g_topo.n_x4 >= 2 && g_topo.n_prime > 0;
     if (!g_topo.n_x4) { g_topo.x4 = g_topo.big; g_topo.n_x4 = g_topo.n_big; }
+    if (!g_topo.n_no_prime) { g_topo.no_prime = g_topo.all; g_topo.n_no_prime = g_topo.n_all; }
     g_topo.hetero = g_topo.n_big > 0 && g_topo.n_eff > 0;
     LOG("[android] cpu topo: %d cores (%ld..%ld MHz), big=%d x4=%d prime=%d eff=%d\n", g_topo.n_all, g_topo.low / 1000,
         g_topo.best / 1000, g_topo.n_big, g_topo.n_x4, g_topo.n_prime, g_topo.n_eff);
@@ -1260,6 +1284,16 @@ static int render_affinity_mode(void) {
         else mode = 0;
     }
     return mode;
+}
+
+static bool avoid_prime_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        pthread_once(&g_topo_once, topo_init);
+        const char *e = getenv("LARECOMP_ALLOW_PRIME");
+        on = g_topo.hetero && g_topo.has_mid_tier && !(e && atoi(e) != 0);
+    }
+    return on != 0;
 }
 
 typedef struct {
@@ -1373,8 +1407,10 @@ static void prune_save_backups_once(void) {
 static pthread_mutex_t g_render_aff_lock = PTHREAD_MUTEX_INITIALIZER;
 static cpu_set_t g_render_target_set;
 static bool g_have_render_target;
+static _Atomic bool s_repin_disabled;
 
 static int render_repin_on(void) {
+    if (atomic_load_explicit(&s_repin_disabled, memory_order_acquire)) return 0;
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("LARECOMP_RENDER_REPIN");
@@ -1392,7 +1428,7 @@ static void render_target_publish(const cpu_set_t *s) {
 
 static void render_repin_tid(pid_t tid, const char *why) {
     if (!render_repin_on() || tid < 0) return;
-    cpu_set_t want, cur;
+    cpu_set_t want, cur, verify;
     bool have;
     pthread_mutex_lock(&g_render_aff_lock);
     want = g_render_target_set;
@@ -1402,6 +1438,14 @@ static void render_repin_tid(pid_t tid, const char *why) {
     CPU_ZERO(&cur);
     if (sched_getaffinity(tid, sizeof cur, &cur) != 0 || CPU_EQUAL(&cur, &want)) return;
     int r = sched_setaffinity(tid, sizeof want, &want);
+    if (r == 0) {
+        CPU_ZERO(&verify);
+        if (sched_getaffinity(tid, sizeof verify, &verify) == 0 && CPU_EQUAL(&verify, &cur) && !CPU_EQUAL(&verify, &want)) {
+            if (!atomic_exchange_explicit(&s_repin_disabled, true, memory_order_acq_rel))
+                LOG("[android] kernel ignores sched_setaffinity; disabling repin\n");
+            return;
+        }
+    }
     static atomic_int dlog;
     if (atomic_fetch_add(&dlog, 1) < 12)
         LOG("[android] render thread affinity drifted (%s: %d->%d cores): %s\n", why,
@@ -1438,7 +1482,9 @@ void plat_render_thread_pin(void) {
 }
 
 void plat_thread_unpin(void) {
-    if (g_pinned) sched_setaffinity(0, sizeof g_all_cores, &g_all_cores);
+    pthread_once(&g_topo_once, topo_init);
+    if (avoid_prime_on()) sched_setaffinity(0, sizeof g_topo.no_prime, &g_topo.no_prime);
+    else if (g_pinned) sched_setaffinity(0, sizeof g_all_cores, &g_all_cores);
     uclamp_min_thread();
 }
 
@@ -1598,9 +1644,10 @@ void plat_render_follow_clock(void) {
         have_last = true;
         sched_setaffinity(0, sizeof(cpu_set_t), target_set);
         render_target_publish(target_set);
+        plat_adpf_repin_check();
     } else {
-        // ColorOS ADPF (setThreads / hints) can reset cpus_allowed back to 0..7 and demote render_main onto A720.
-        render_repin_tid(0, "present");
+        // ColorOS ADPF (setThreads / hints) can reset cpus_allowed back to 0..7 ~2ms after report2.
+        plat_adpf_repin_check();
     }
 }
 
@@ -1640,6 +1687,8 @@ static int loaded;  // 0 untried, 1 on, -1 off, -2 disabled
 static int s_split = -1;
 static int s_errors, s_last_error, s_recreated;
 static int32_t s_presenting_tid, s_render_tid;
+static _Atomic int32_t s_presenting_tid_a, s_render_tid_a;
+static _Atomic uint64_t g_pres_repin_cnt;
 static int s_session_threads;
 static float s_target_ms, s_work_ms, s_game_ms, s_render_ms;
 static int s_game_cpu = -1, s_render_cpu = -1;
@@ -1647,8 +1696,8 @@ static int s_game_cpu = -1, s_render_cpu = -1;
 static pthread_mutex_t adpf_lock = PTHREAD_MUTEX_INITIALIZER;
 // The game's busiest threads (kernel_hot_tids), in the single session beside the presenting and render threads:
 // the frame waits on its job workers. s_extra_dirty: set_threads again at the next report.
-static int32_t s_extra[16];
-static int s_nextra;
+static int32_t s_extra[16], s_active_extra[16];
+static int s_nextra, s_nactive_extra;
 static bool s_extra_dirty;
 void plat_adpf_extra_threads(const int32_t *tids, int n) {
     pthread_mutex_lock(&adpf_lock);
@@ -1659,6 +1708,53 @@ void plat_adpf_extra_threads(const int32_t *tids, int n) {
         s_extra_dirty = true;
     }
     pthread_mutex_unlock(&adpf_lock);
+}
+
+static void repin_tid_to(pid_t tid, const cpu_set_t *want) {
+    if (!render_repin_on() || tid <= 0) return;
+    cpu_set_t cur, verify;
+    CPU_ZERO(&cur);
+    if (sched_getaffinity(tid, sizeof cur, &cur) == 0 && !CPU_EQUAL(&cur, want)) {
+        int r = sched_setaffinity(tid, sizeof *want, want);
+        if (r == 0) {
+            CPU_ZERO(&verify);
+            if (sched_getaffinity(tid, sizeof verify, &verify) == 0 && CPU_EQUAL(&verify, &cur) && !CPU_EQUAL(&verify, want)) {
+                if (!atomic_exchange_explicit(&s_repin_disabled, true, memory_order_acq_rel))
+                    LOG("[android] kernel ignores sched_setaffinity; disabling repin\n");
+                return;
+            }
+        }
+        if (tid == atomic_load_explicit(&s_presenting_tid_a, memory_order_relaxed)) {
+            uint64_t c = atomic_fetch_add(&g_pres_repin_cnt, 1);
+            if (c < 6)
+                LOG("[android] presenting thread affinity drifted (%d->%d cores): %s\n",
+                    CPU_COUNT(&cur), CPU_COUNT(want), r ? strerror(errno) : "repinned");
+        }
+    }
+}
+
+static void adpf_repin_session_locked(const char *why) {
+    if (s_render_tid > 0) render_repin_tid(s_render_tid, why);
+    if (!avoid_prime_on()) return;
+    pthread_once(&g_guest_cfg_once, guest_cfg_init);
+    const cpu_set_t *want = (g_guest_mode && g_guest_x4) ? &g_topo.x4 : &g_topo.no_prime;
+    if (s_presenting_tid > 0) repin_tid_to(s_presenting_tid, want);
+    for (int i = 0; i < s_nactive_extra; i++)
+        if (s_active_extra[i] > 0) repin_tid_to(s_active_extra[i], want);
+}
+
+void plat_adpf_repin_check(void) {
+    if (!render_repin_on()) return;
+    pthread_once(&g_topo_once, topo_init);
+    int32_t rtid = atomic_load_explicit(&s_render_tid_a, memory_order_acquire);
+    if (rtid > 0) render_repin_tid(rtid, "check");
+    if (!avoid_prime_on()) return;
+    int32_t ptid = atomic_load_explicit(&s_presenting_tid_a, memory_order_acquire);
+    if (ptid > 0) {
+        pthread_once(&g_guest_cfg_once, guest_cfg_init);
+        const cpu_set_t *want = (g_guest_mode && g_guest_x4) ? &g_topo.x4 : &g_topo.no_prime;
+        repin_tid_to(ptid, want);
+    }
 }
 
 // Caller holds adpf_lock, including initialization and session replacement.
@@ -1711,16 +1807,19 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
     // target_ns to 27.5/30/33.3 ms at normal cool play (thermal status 0, bat 36-40C, headroom 0.34-0.58), which
     // previously downclocked Dimensity 9400 into 36/33/30 fps plateaus while the SoC was completely cool.
     static int target_override_us = -1, margin_pct = -1, max_extra = -1, max_extra_env = 0, split_extra = -1, adpf_therm = -1;
+    static int adpf_skip_render = -1;
     static int batt_warm_dc = -1, batt_hot_dc = -1, batt_crit_dc = -1;
     if (target_override_us < 0) {
         pthread_once(&g_topo_once, topo_init);
+        const char *ir = getenv("LARECOMP_ADPF_INCLUDE_RENDER");
+        adpf_skip_render = (ir && *ir) ? (atoi(ir) == 0) : 0;
         const char *to = getenv("LARECOMP_ADPF_TARGET_US");
         target_override_us = to ? atoi(to) : 0;
         const char *mp = getenv("LARECOMP_ADPF_MARGIN");
         margin_pct = mp && *mp ? atoi(mp) : (g_topo.hetero ? 0 : 20);
         const char *me = getenv("LARECOMP_ADPF_MAX_EXTRA");
         max_extra_env = (me && *me) ? 1 : 0;
-        max_extra = max_extra_env ? atoi(me) : 6;
+        max_extra = max_extra_env ? atoi(me) : 4;
         if (max_extra < 0) max_extra = 0;
         if (max_extra > 16) max_extra = 16;
         split_extra = getenv("LARECOMP_ADPF_SPLIT_EXTRA") && atoi(getenv("LARECOMP_ADPF_SPLIT_EXTRA")) != 0;
@@ -1729,9 +1828,9 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         const char *bw = getenv("LARECOMP_ADPF_BATT_WARM_DC");
         const char *bh = getenv("LARECOMP_ADPF_BATT_HOT_DC");
         const char *bc = getenv("LARECOMP_ADPF_BATT_CRIT_DC");
-        batt_warm_dc = bw && *bw ? atoi(bw) : 392;
-        batt_hot_dc  = bh && *bh ? atoi(bh) : 400;
-        batt_crit_dc = bc && *bc ? atoi(bc) : 410;
+        batt_warm_dc = bw && *bw ? atoi(bw) : 388;
+        batt_hot_dc  = bh && *bh ? atoi(bh) : 402;
+        batt_crit_dc = bc && *bc ? atoi(bc) : 415;
     }
     if (!target_override_us) {
         int fm = __atomic_load_n(&g_settings.fps_mode, __ATOMIC_RELAXED);
@@ -1744,18 +1843,29 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             if (bfps >= 40) mode_ns = 22500000ull;  // ~9% headroom inside 24.64 ms (121.74 Hz / 3)
             else mode_ns = 1000000000ull / (uint64_t)(bfps > 0 ? bfps : 30);
         }
+#ifndef LARECOMP_NO_FFMPEG
+        // The 30 fps opener has ~32.9 ms per frame even when gameplay targets
+        // 40 fps. Give its decoder/render work 30 ms, leaving presentation slack.
+        extern bool movie_showing_opening(void);
+        if (fm == 4 && mode_ns == 22500000ull && movie_showing_opening() && !getenv("LARECOMP_MOVIE_FPS"))
+            mode_ns = 30000000ull;
+#endif
         if (target_ns < mode_ns) target_ns = mode_ns;
     }
     extern int framepace_thermal_level(void);
     int cur_tl = framepace_thermal_level();
+    int cur_bt = adpf_therm >= 2 ? read_batt_deci_c() : 0;
     int eff_margin = margin_pct;
     if (adpf_therm) {
         int tl = cur_tl;
         int hm = adpf_therm >= 2 ? atomic_load_explicit(&g_headroom_milli, memory_order_relaxed) : 0;
-        int bt = adpf_therm >= 2 ? read_batt_deci_c() : 0;
+        int bt = cur_bt;
         // Gate headroom inflation on cur_tl >= 1 so noisy headroom=0.85-0.91 at status 0 (cold room, 35.9C batt)
         // never downclocks 40.58 fps into 30/35 fps plateaus.
-        if (tl >= 2 || (adpf_therm >= 2 && ((tl >= 1 && hm >= 900) || (bt > 0 && bt >= batt_crit_dc)))) {
+        if (tl >= 3) {
+            eff_margin = 0;
+            if (target_ns < 33333333ull) target_ns = 33333333ull;  // 30 fps cruise floor for long-session thermal relief
+        } else if (tl >= 2 || (adpf_therm >= 2 && ((tl >= 1 && hm >= 900) || (bt > 0 && bt >= batt_crit_dc)))) {
             eff_margin = 0;
             if (target_ns < 33333333ull) target_ns = 33333333ull;
         } else if (adpf_therm >= 2 && ((tl >= 1 && hm >= 850) || (bt > 0 && bt >= batt_hot_dc))) {
@@ -1763,13 +1873,13 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             if (target_ns < 28500000ull) target_ns = 28500000ull;
         } else if (tl == 1 || (adpf_therm >= 2 && (bt > 0 && bt >= batt_warm_dc))) {
             eff_margin = 0;
-            uint64_t warm_ns = adpf_therm >= 2 ? 23500000ull : 20000000ull;
+            uint64_t warm_ns = adpf_therm >= 2 ? 22800000ull : 20000000ull;
             if (target_ns < warm_ns) target_ns = warm_ns;
         }
     }
     int eff_max_extra = max_extra;
     if (!max_extra_env && adpf_therm) {
-        int tl_cap = cur_tl >= 2 ? 2 : (cur_tl == 1 ? 4 : 6);
+        int tl_cap = (cur_tl >= 1 || g_topo.has_mid_tier) ? 0 : 2;
         if (eff_max_extra > tl_cap) eff_max_extra = tl_cap;
     }
     static int last_eff_max = -1;
@@ -1782,6 +1892,7 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
 
     if (slot == 0) {  // Presenting thread (game's main loop)
         s_presenting_tid = (int32_t)gettid();
+        atomic_store_explicit(&s_presenting_tid_a, s_presenting_tid, memory_order_release);
         s_game_cpu = sched_getcpu();
         float gms = (float)(game_ns ? game_ns : work_ns) / 1e6f;
         s_game_ms = s_game_ms > 0 ? s_game_ms * 0.9f + gms * 0.1f : gms;
@@ -1789,6 +1900,7 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         s_target_ms = (float)target_ns / 1e6f;
     } else {          // Render thread (Vulkan command translation)
         s_render_tid = (int32_t)gettid();
+        atomic_store_explicit(&s_render_tid_a, s_render_tid, memory_order_release);
         s_render_cpu = sched_getcpu();
         float rms = (float)work_ns / 1e6f;
         s_render_ms = s_render_ms > 0 ? s_render_ms * 0.9f + rms * 0.1f : rms;
@@ -1807,45 +1919,54 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             int32_t tids[2];
             int ntids = 0;
             if (s_presenting_tid > 0) tids[ntids++] = s_presenting_tid;
-            if (s_render_tid > 0) tids[ntids++] = s_render_tid;
+            if (!adpf_skip_render && s_render_tid > 0) tids[ntids++] = s_render_tid;
             if (ntids > 0) {
                 session[0] = create(m, tids, (size_t)ntids, (int64_t)target_ns);
                 if (session[0]) {
                     s_session_threads = ntids;
+                    s_nactive_extra = 0;
                     target[0] = target_ns;
                     state[0] = 1;
-                    if (s_render_tid > 0) render_repin_tid(s_render_tid, "adpf_create");
-                    LOG("[android] performance hint single session (%d thread%s): on\n", ntids, ntids > 1 ? "s" : "");
+                    adpf_repin_session_locked("adpf_create");
+                    LOG("[android] performance hint single session (%d thread%s%s): on\n", ntids, ntids > 1 ? "s" : "",
+                        adpf_skip_render ? ", render pinned on X4 outside ADPF" : "");
                 } else {
                     s_errors++;
                     s_last_error = errno;
                 }
             }
-        } else if (s_extra_dirty && set_threads && s_presenting_tid > 0 && s_render_tid > 0) {
+        } else if (s_extra_dirty && set_threads && s_presenting_tid > 0 && (adpf_skip_render || s_render_tid > 0)) {
             int32_t tids[18];
             int nt = 0;
             tids[nt++] = s_presenting_tid;
-            tids[nt++] = s_render_tid;
+            if (!adpf_skip_render && s_render_tid > 0) tids[nt++] = s_render_tid;
+            int base_nt = nt;
             int lim = s_nextra < eff_max_extra ? s_nextra : eff_max_extra;
             for (int i = 0; i < lim; i++)
                 if (s_extra[i] != s_presenting_tid && s_extra[i] != s_render_tid) tids[nt++] = s_extra[i];
-            if (nt == 2 && s_session_threads == 2) {
+            if (nt == base_nt && s_session_threads == base_nt) {
                 s_extra_dirty = false;
             } else {
                 int r = set_threads(session[0], tids, (size_t)nt);
-                if (r == 0) { s_session_threads = nt; render_repin_tid(s_render_tid, "adpf_set_threads"); }
+                if (r == 0) {
+                    s_session_threads = nt;
+                    s_nactive_extra = nt > base_nt ? nt - base_nt : 0;
+                    if (s_nactive_extra > 16) s_nactive_extra = 16;
+                    for (int i = 0; i < s_nactive_extra; i++) s_active_extra[i] = tids[base_nt + i];
+                    adpf_repin_session_locked("adpf_set_threads");
+                }
                 else { s_errors++; s_last_error = r; }
                 static int nlog;
                 if (nlog++ < 8) LOG("[android] performance hint session: %d threads (tl=%d): %s\n", nt, cur_tl, r ? "error" : "ok");
                 s_extra_dirty = false;
             }
-        } else if (s_session_threads < 2 && s_presenting_tid > 0 && s_render_tid > 0) {
+        } else if (!adpf_skip_render && s_session_threads < 2 && s_presenting_tid > 0 && s_render_tid > 0) {
             // Add the second thread to the active session
             int32_t tids[2] = {s_presenting_tid, s_render_tid};
             int ok = 0;
             if (set_threads) {
                 int r = set_threads(session[0], tids, 2);
-                if (r == 0) { ok = 1; s_session_threads = 2; render_repin_tid(s_render_tid, "adpf_add_render"); }
+                if (r == 0) { ok = 1; s_session_threads = 2; s_nactive_extra = 0; adpf_repin_session_locked("adpf_add_render"); }
                 else { s_errors++; s_last_error = r; }
             }
             if (!ok) {
@@ -1853,8 +1974,9 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
                 session[0] = create(m, tids, 2, (int64_t)target_ns);
                 if (session[0]) {
                     s_session_threads = 2;
+                    s_nactive_extra = 0;
                     s_recreated++;
-                    render_repin_tid(s_render_tid, "adpf_recreate");
+                    adpf_repin_session_locked("adpf_recreate");
                     LOG("[android] performance hint session recreated with 2 threads: on\n");
                 } else {
                     s_errors++;
@@ -1869,11 +1991,22 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             if (r != 0) { s_errors++; s_last_error = r; }
             target[0] = target_ns;
         }
+        if (slot == 0 && (!getenv("LARECOMP_THERMAL_UCLAMP_MAX") || atoi(getenv("LARECOMP_THERMAL_UCLAMP_MAX")) != 0)) {
+            static int last_umax = 1024;
+            int want_umax = cur_tl >= 3 ? 600 : (cur_tl == 2 ? 720 : 1024);
+            if (want_umax != last_umax && !atomic_load_explicit(&g_uclamp_max_denied, memory_order_acquire)) {
+                last_umax = want_umax;
+                static atomic_int up_log, ur_log;
+                if (s_presenting_tid > 0) apply_uclamp_max(s_presenting_tid, want_umax, "presenting", &up_log);
+                if (s_render_tid > 0) apply_uclamp_max(s_render_tid, want_umax, "render", &ur_log);
+            }
+        }
+        uint64_t cap_pct = cur_tl >= 3 ? 110ull : (cur_tl == 2 ? 112ull : (cur_tl == 1 ? 115ull : 125ull));
         if (gpu_ns && wd) {
             int64_t now = (int64_t)plat_now_ns(), cpu = (int64_t)(work_ns ? work_ns : 1), gpu = (int64_t)gpu_ns;
-            if (cur_tl >= 2 && target_ns > 0) {
-                // Anti-death-spiral guard while hot: cap hitch spikes so ADPF PID doesn't slam voltage to 100C.
-                int64_t cap = (int64_t)(target_ns * 105ull / 100ull);
+            if (target_ns > 0) {
+                // Anti-death-spiral guard: cap reported durations per thermal tier so ADPF PID stops overvolting.
+                int64_t cap = (int64_t)(target_ns * cap_pct / 100ull);
                 if (cpu > cap) cpu = cap;
                 if (gpu > cap) gpu = cap;
             }
@@ -1881,8 +2014,9 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             wd_total(wd, cpu > gpu ? cpu : gpu);
             wd_cpu(wd, cpu);
             wd_gpu(wd, gpu);
+            adpf_repin_session_locked("adpf_pre");
             int r = report2(session[0], wd);
-            if (s_render_tid > 0) render_repin_tid(s_render_tid, "adpf_report2");
+            adpf_repin_session_locked("adpf_report2");
             if (r != 0) {
                 s_errors++;
                 s_last_error = r;
@@ -1894,12 +2028,13 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         }
         if (work_ns) {
             uint64_t rep_ns = work_ns;
-            if (cur_tl >= 2 && target_ns > 0) {
-                uint64_t cap = target_ns * 105ull / 100ull;
+            if (target_ns > 0) {
+                uint64_t cap = target_ns * cap_pct / 100ull;
                 if (rep_ns > cap) rep_ns = cap;
             }
+            adpf_repin_session_locked("adpf_pre");
             int r = report(session[0], (int64_t)rep_ns);
-            if (s_render_tid > 0) render_repin_tid(s_render_tid, "adpf_report");
+            adpf_repin_session_locked("adpf_report");
             if (r != 0) {
                 s_errors++;
                 s_last_error = r;
@@ -2012,7 +2147,7 @@ void plat_frame_work(uint64_t work_ns, uint64_t target_ns) { adpf_work(0, work_n
 void plat_frame_work_gpu(uint64_t cpu_ns, uint64_t gpu_ns, uint64_t target_ns, uint64_t game_ns) {
     adpf_work(0, cpu_ns, target_ns, gpu_ns, game_ns);
 }
-void plat_render_work(uint64_t work_ns, uint64_t target_ns) { adpf_work(1, work_ns, target_ns, 0, 0); }
+void plat_render_work(uint64_t work_ns, uint64_t target_ns) { plat_adpf_repin_check(); adpf_work(1, work_ns, target_ns, 0, 0); }
 
 void plat_adpf_stats(PlatAdpfStats *out) {
     if (!out) return;
@@ -2133,4 +2268,84 @@ bool plat_power_save_poll(void) {
         LOG("[android] power save mode: %s\n", ps ? "on (60 Hz -> 30 fps fallback)" : "off");
     }
     return ps != 0;
+}
+
+// Query Android WindowInsets -> DisplayCutout safe insets (pixels: L, T, R, B) via JNI.
+// Cached atomically and refreshed at most once per second so UI/touch layout reads stay lock-free.
+void plat_safe_insets(int *left, int *top, int *right, int *bottom) {
+    static int env_init;
+    static int env_vals[4];
+    if (!__atomic_load_n(&env_init, __ATOMIC_ACQUIRE)) {
+        const char *e = getenv("LARECOMP_SAFE_INSETS");
+        if (e && sscanf(e, "%d%*[,:x]%d%*[,:x]%d%*[,:x]%d", &env_vals[0], &env_vals[1], &env_vals[2], &env_vals[3]) == 4) {
+            for (int i = 0; i < 4; i++) if (env_vals[i] < 0) env_vals[i] = 0;
+            __atomic_store_n(&env_init, 1, __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(&env_init, -1, __ATOMIC_RELEASE);
+        }
+    }
+    if (__atomic_load_n(&env_init, __ATOMIC_ACQUIRE) > 0) {
+        if (left) *left = env_vals[0];
+        if (top) *top = env_vals[1];
+        if (right) *right = env_vals[2];
+        if (bottom) *bottom = env_vals[3];
+        return;
+    }
+
+    static int cached[4];
+    static int last_logged[4];
+    static uint64_t next_ns;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    uint64_t now = plat_now_ns();
+    if (now >= __atomic_load_n(&next_ns, __ATOMIC_RELAXED) && pthread_mutex_trylock(&mu) == 0) {
+        if (now >= next_ns) {
+            __atomic_store_n(&next_ns, now + 1000000000ull, __ATOMIC_RELAXED);
+            JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+            jobject act = (jobject)SDL_GetAndroidActivity();
+            if (env && act && (*env)->PushLocalFrame(env, 32) == 0) {
+                int v[4] = {0, 0, 0, 0};
+                jclass ac = (*env)->GetObjectClass(env, act);
+                jmethodID m_win = ac ? (*env)->GetMethodID(env, ac, "getWindow", "()Landroid/view/Window;") : NULL;
+                jobject win = m_win ? (*env)->CallObjectMethod(env, act, m_win) : NULL;
+                if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); win = NULL; }
+                jclass wc = win ? (*env)->GetObjectClass(env, win) : NULL;
+                jmethodID m_dv = wc ? (*env)->GetMethodID(env, wc, "getDecorView", "()Landroid/view/View;") : NULL;
+                jobject dv = m_dv ? (*env)->CallObjectMethod(env, win, m_dv) : NULL;
+                if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); dv = NULL; }
+                jclass vc = dv ? (*env)->GetObjectClass(env, dv) : NULL;
+                jmethodID m_in = vc ? (*env)->GetMethodID(env, vc, "getRootWindowInsets", "()Landroid/view/WindowInsets;") : NULL;
+                jobject ins = m_in ? (*env)->CallObjectMethod(env, dv, m_in) : NULL;
+                if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); ins = NULL; }
+                jclass ic = ins ? (*env)->GetObjectClass(env, ins) : NULL;
+                jmethodID m_dc = ic ? (*env)->GetMethodID(env, ic, "getDisplayCutout", "()Landroid/view/DisplayCutout;") : NULL;
+                jobject dc = m_dc ? (*env)->CallObjectMethod(env, ins, m_dc) : NULL;
+                if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); dc = NULL; }
+                if (dc) {
+                    jclass dcc = (*env)->GetObjectClass(env, dc);
+                    static const char *const fn[4] = {"getSafeInsetLeft", "getSafeInsetTop", "getSafeInsetRight", "getSafeInsetBottom"};
+                    for (int i = 0; i < 4; i++) {
+                        jmethodID m = dcc ? (*env)->GetMethodID(env, dcc, fn[i], "()I") : NULL;
+                        if (m) {
+                            jint iv = (*env)->CallIntMethod(env, dc, m);
+                            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+                            else v[i] = iv > 0 ? (int)iv : 0;
+                        }
+                    }
+                    for (int i = 0; i < 4; i++) __atomic_store_n(&cached[i], v[i], __ATOMIC_RELAXED);
+                    if ((v[0] || v[1] || v[2] || v[3]) && memcmp(v, last_logged, sizeof v) != 0) {
+                        memcpy(last_logged, v, sizeof v);
+                        LOG("[android] display cutout safe insets: L=%d T=%d R=%d B=%d\n", v[0], v[1], v[2], v[3]);
+                    }
+                }
+                (*env)->PopLocalFrame(env, NULL);
+            }
+            if (act && env) (*env)->DeleteLocalRef(env, act);
+        }
+        pthread_mutex_unlock(&mu);
+    }
+
+    if (left) *left = __atomic_load_n(&cached[0], __ATOMIC_RELAXED);
+    if (top) *top = __atomic_load_n(&cached[1], __ATOMIC_RELAXED);
+    if (right) *right = __atomic_load_n(&cached[2], __ATOMIC_RELAXED);
+    if (bottom) *bottom = __atomic_load_n(&cached[3], __ATOMIC_RELAXED);
 }

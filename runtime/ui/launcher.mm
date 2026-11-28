@@ -1408,8 +1408,11 @@ static bool g_tip_test;  // (LARECOMP_LAUNCHER_SHOT=<frame>:tip)
 static bool aspect_prompt(float s) {
     bool done = false;
     ImVec2 ds = ImGui::GetIO().DisplaySize;
+    int inL = 0, inT = 0, inR = 0, inB = 0;
+    plat_safe_insets(&inL, &inT, &inR, &inB);
+    float max_w = fmaxf(320 * s, ds.x - 2.0f * fmaxf((float)inL, (float)inR) - 48 * s);
     ImGui::SetNextWindowPos(ImVec2(ds.x * 0.5f, ds.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(fminf(ds.x * 0.8f, 760 * s), 0));
+    ImGui::SetNextWindowSize(ImVec2(fminf(max_w, fminf(ds.x * 0.8f, 760 * s)), 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(36 * s, 28 * s));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 16 * s);
     ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.03f, 0.04f, 0.05f, 0.94f));
@@ -1447,8 +1450,11 @@ static bool aspect_prompt(float s) {
 static bool menu_tip(float s) {
     bool go = false;
     ImVec2 ds = ImGui::GetIO().DisplaySize;
+    int inL = 0, inT = 0, inR = 0, inB = 0;
+    plat_safe_insets(&inL, &inT, &inR, &inB);
+    float max_w = fmaxf(320 * s, ds.x - 2.0f * fmaxf((float)inL, (float)inR) - 48 * s);
     ImGui::SetNextWindowPos(ImVec2(ds.x * 0.5f, ds.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(fminf(ds.x * 0.8f, 760 * s), 0));
+    ImGui::SetNextWindowSize(ImVec2(fminf(max_w, fminf(ds.x * 0.8f, 760 * s)), 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(36 * s, 28 * s));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 16 * s);
     ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.03f, 0.04f, 0.05f, 0.94f));
@@ -2239,6 +2245,11 @@ extern "C" void launcher_run(const char *root) {
 
             ImVec2 ds = io.DisplaySize;
             float s = ds.y / 720.0f;  // layout scale (fonts are built for ~2x)
+            int inL = 0, inT = 0, inR = 0, inB = 0;
+            plat_safe_insets(&inL, &inT, &inR, &inB);
+            float x0 = fmaxf(90 * s, (float)inL + 44 * s);
+            float padR = fmaxf(60 * s, (float)inR + 36 * s);
+            float padB = fmaxf(0.0f, (float)inB);
             ImGui::GetIO().FontGlobalScale = s * 0.5f;
             ImDrawList *bg = ImGui::GetBackgroundDrawList();
             if (g_bg) {  // cover the window, keep the aspect
@@ -2252,12 +2263,15 @@ extern "C" void launcher_run(const char *root) {
                                             IM_COL32(12, 20, 24, 255), IM_COL32(8, 12, 16, 255));
             }
             {  // a shadow banner fading in from the left behind the menu, and one from the right behind the version
-                const float stops[][2] = {{0.0f, 225}, {0.3f, 215}, {0.44f, 165}, {0.55f, 95}, {0.64f, 35}, {0.74f, 0}};
+                float scrim_shift = fmaxf(0.0f, (x0 - 90 * s) / fmaxf(ds.x, 1.0f));
+                const float stops[][2] = {{0.0f, 225}, {fminf(0.85f, 0.3f + scrim_shift), 215}, {fminf(0.85f, 0.44f + scrim_shift), 165},
+                                          {fminf(0.85f, 0.55f + scrim_shift), 95}, {fminf(0.85f, 0.64f + scrim_shift), 35},
+                                          {fminf(0.85f, 0.74f + scrim_shift), 0}};
                 for (int i = 0; i + 1 < (int)(sizeof stops / sizeof stops[0]); i++) {
                     ImU32 a = IM_COL32(6, 10, 34, (int)stops[i][1]), b = IM_COL32(6, 10, 34, (int)stops[i + 1][1]);
                     bg->AddRectFilledMultiColor(ImVec2(ds.x * stops[i][0], 0), ImVec2(ds.x * stops[i + 1][0], ds.y), a, b, b, a);
                 }
-                float y0 = ds.y - 190 * s, y1 = ds.y - 135 * s, y2 = ds.y - 40 * s, y3 = ds.y, x0r = ds.x * 0.5f;
+                float y0 = ds.y - 190 * s - padB, y1 = ds.y - 135 * s - padB, y2 = ds.y - 40 * s - padB, y3 = ds.y, x0r = ds.x * 0.5f;
                 ImU32 c0 = IM_COL32(6, 10, 34, 0), c1 = IM_COL32(6, 10, 34, 235);
                 bg->AddRectFilledMultiColor(ImVec2(x0r, y0), ImVec2(ds.x, y1), c0, c0, c1, c0);  // (feathered top)
                 bg->AddRectFilledMultiColor(ImVec2(x0r, y1), ImVec2(ds.x, y2), c0, c1, c1, c0);
@@ -2271,12 +2285,11 @@ extern "C" void launcher_run(const char *root) {
                                                  ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
             ImGui::SetScrollX(0);  // (the start screen never scrolls; a stray nav move mustn't shift it)
             ImGui::SetScrollY(0);
-            float x0 = 90 * s;
             ImGui::SetCursorPos(ImVec2(x0, 120 * s));
             ImGui::PushFont(g_font_title);
             if (page == MAIN && g_logo && g_logo_w > 0) {  // the logo, from near the top down to just above the menu
-                float h = 250 * s, w = h * g_logo_w / g_logo_h;
-                ImVec2 p(x0 - 20 * s, 28 * s);
+                float h = 245 * s, w = h * g_logo_w / g_logo_h;
+                ImVec2 p(x0, 32 * s);
                 ImGui::GetWindowDrawList()->AddImage(LOGO_TEXID, p, ImVec2(p.x + w, p.y + h));
             } else if (page == MAIN) {  // gold to orange, shadowed (not behind the Settings / Game Files windows)
                 const char *t = "TOTKDroid";
@@ -2364,13 +2377,20 @@ extern "C" void launcher_run(const char *root) {
                 // the in-game menu's tabs (runtime/ui/menu.mm), in a window like the in-game one; tabs that need a
                 // loaded game say so
                 float sc = ds.y / 1080.0f, w = fminf(ds.x * 0.9f, 1500 * sc), h = ds.y - 2 * 18 * sc;  // (all the height: a slim margin)
+                float pos_x = (ds.x - w) * 0.5f, pos_y = (ds.y - h) * 0.5f;
 #ifdef __ANDROID__
-                w = ds.x * 0.94f;  // (touch: the category rail and full-width rows, menu.mm)
+                float safeH = fmaxf(ds.x * 0.03f, fmaxf((float)inL, (float)inR) + 18 * sc);
+                float safeT = fmaxf(20 * sc, (float)inT + 12 * sc);
+                float safeB = fmaxf(24 * sc, (float)inB + 14 * sc);
+                w = fmaxf(320 * sc, ds.x - 2.0f * safeH);
+                h = fmaxf(240 * sc, ds.y - safeT - safeB);
+                pos_x = (ds.x - w) * 0.5f;
+                pos_y = safeT + (ds.y - safeT - safeB - h) * 0.5f;
 #endif
                 ImGui::GetWindowDrawList()->AddRectFilled(ImGui::GetWindowPos(), ImVec2(ImGui::GetWindowPos().x + ds.x,
                                                           ImGui::GetWindowPos().y + ds.y), IM_COL32(0, 0, 0, 110));
                 ImVec2 wp = ImGui::GetWindowPos();
-                ImGui::SetCursorScreenPos(ImVec2(wp.x + (ds.x - w) * 0.5f, wp.y + (ds.y - h) * 0.5f));
+                ImGui::SetCursorScreenPos(ImVec2(wp.x + pos_x, wp.y + pos_y));
 #ifdef __ANDROID__  // (the Zonai look, menu.mm tabs_body: its own frame, title and BACK)
                 ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.035f, 0.075f, 0.055f, 0.94f));
                 ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6 * sc);
@@ -2426,10 +2446,20 @@ extern "C" void launcher_run(const char *root) {
                 // SETUP: the game files, in a window like Settings (option rows: runtime/ui/option_rows.h) - choose the
                 // folder with the game files, set up; once set up, delete. Each row's explanation on the right.
                 float sc = ds.y / 1080.0f, w = fminf(ds.x * 0.9f, 1500 * sc), h = ds.y - 2 * 18 * sc;
+                float pos_x = (ds.x - w) * 0.5f, pos_y = (ds.y - h) * 0.5f;
+#ifdef __ANDROID__
+                float safeH = fmaxf(ds.x * 0.03f, fmaxf((float)inL, (float)inR) + 18 * sc);
+                float safeT = fmaxf(20 * sc, (float)inT + 12 * sc);
+                float safeB = fmaxf(24 * sc, (float)inB + 14 * sc);
+                w = fmaxf(320 * sc, ds.x - 2.0f * safeH);
+                h = fmaxf(240 * sc, ds.y - safeT - safeB);
+                pos_x = (ds.x - w) * 0.5f;
+                pos_y = safeT + (ds.y - safeT - safeB - h) * 0.5f;
+#endif
                 ImGui::GetWindowDrawList()->AddRectFilled(ImGui::GetWindowPos(), ImVec2(ImGui::GetWindowPos().x + ds.x,
                                                           ImGui::GetWindowPos().y + ds.y), IM_COL32(0, 0, 0, 110));
                 ImVec2 wp = ImGui::GetWindowPos();
-                ImGui::SetCursorScreenPos(ImVec2(wp.x + (ds.x - w) * 0.5f, wp.y + (ds.y - h) * 0.5f));
+                ImGui::SetCursorScreenPos(ImVec2(wp.x + pos_x, wp.y + pos_y));
                 ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.06f, 0.09f, 0.08f, 0.96f));
                 ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 14 * sc);
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28 * sc, 24 * sc));
@@ -2644,7 +2674,7 @@ extern "C" void launcher_run(const char *root) {
             // status (lower left) and version (lower right) - not under the Settings / Game Files windows
             if (page == MAIN) {
             ImGui::PushFont(g_font_small);
-            ImGui::SetCursorPos(ImVec2(x0, ds.y - 118 * s));
+            ImGui::SetCursorPos(ImVec2(x0, ds.y - 114 * s - padB));
             if (status.empty()) {
                 {  // a drawn check mark (the Switch font has no ✓)
                     ImVec2 p = ImGui::GetCursorScreenPos();
@@ -2671,7 +2701,7 @@ extern "C" void launcher_run(const char *root) {
                // always the title movie's still: bright clouds here, under a shadow banner from the right
                 ImDrawList *dl = ImGui::GetWindowDrawList();
                 ImFont *font = ImGui::GetFont();
-                float fs = ImGui::GetFontSize(), right = ImGui::GetWindowPos().x + ds.x - 60 * s;
+                float fs = ImGui::GetFontSize(), right = ImGui::GetWindowPos().x + ds.x - padR;
                 auto text = [&](ImVec2 p, float size, ImU32 col, const char *t, bool bold) {
                     for (float d : {2.5f, 1.5f, 0.8f}) dl->AddText(font, size, ImVec2(p.x + d * s, p.y + d * s), IM_COL32(4, 8, 30, 150), t);
                     dl->AddText(font, size, p, col, t);
@@ -2683,7 +2713,7 @@ extern "C" void launcher_run(const char *root) {
 #else
                 std::string ver = tag_label(LARECOMP_VERSION, true);
 #endif
-                float vs = fs * 1.4f, y = ImGui::GetWindowPos().y + ds.y - 134 * s;
+                float vs = fs * 1.4f, y = ImGui::GetWindowPos().y + ds.y - 134 * s - padB;
                 if (g_banner) {  // the banner (banner/README.md) above the version: up to a third of the width, in the
                                  // right half (clear of the menu), below the top margin, its corner on the version's
                     float bw = fminf(ds.x / 3, ds.x * 0.5f - 60 * s), bh = bw * g_banner_h / g_banner_w;

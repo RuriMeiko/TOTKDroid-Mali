@@ -115,10 +115,19 @@ void plat_adpf_stats(PlatAdpfStats *out);
 // pinned to the fastest cores (platform/android.c)
 void plat_thread_unpin(void);
 void plat_render_follow_clock(void);  // (Android: the render thread on the cores clocked higher now)
+void plat_adpf_repin_check(void);     // (Android: lock-free check against async ADPF affinity reset on render+presenting)
 bool plat_power_save(void);           // cached Android PowerManager.isPowerSaveMode() (lock-free)
 bool plat_power_save_poll(void);      // 1 Hz JNI poll on render thread
 int plat_batt_deci_c(void);           // cached Android BatteryManager temp in 0.1 deg C (0 if unavailable)
+void plat_safe_insets(int *left, int *top, int *right, int *bottom);
 #endif
+#else
+static inline void plat_safe_insets(int *left, int *top, int *right, int *bottom) {
+    if (left) *left = 0;
+    if (top) *top = 0;
+    if (right) *right = 0;
+    if (bottom) *bottom = 0;
+}
 #endif
 
 #ifdef __cplusplus

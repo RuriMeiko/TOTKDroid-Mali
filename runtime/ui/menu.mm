@@ -35,6 +35,7 @@ void input_reset(void);
 void controls_bindings_draw(float scale);  // controls_ui.mm
 #include "../input_bind.h"
 #include "../paths.h"
+#include "../platform.h"
 }
 
 // ------------------------------------------------------------------ state shared with the main thread
@@ -1529,10 +1530,18 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
         // dim the game behind the menu
         ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(0, 0, 0, 110));
         float w = fminf(io.DisplaySize.x * 0.9f, 1500 * scale), h = io.DisplaySize.y - 2 * 18 * scale;
+        float pos_y = io.DisplaySize.y * 0.5f;
 #ifdef __ANDROID__
-        w = io.DisplaySize.x * 0.94f;
+        int inL = 0, inT = 0, inR = 0, inB = 0;
+        plat_safe_insets(&inL, &inT, &inR, &inB);
+        float safeH = fmaxf(io.DisplaySize.x * 0.03f, fmaxf((float)inL, (float)inR) + 18 * scale);
+        float safeT = fmaxf(20 * scale, (float)inT + 12 * scale);
+        float safeB = fmaxf(24 * scale, (float)inB + 14 * scale);
+        w = fmaxf(320 * scale, io.DisplaySize.x - 2.0f * safeH);
+        h = fmaxf(240 * scale, io.DisplaySize.y - safeT - safeB);
+        pos_y = safeT + (io.DisplaySize.y - safeT - safeB) * 0.5f;
 #endif  // (all the height: a slim margin)
-        ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, pos_y), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
         ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
 #ifdef __ANDROID__
         ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.035f, 0.075f, 0.055f, 0.9f));  // (the Zonai look: tabs_body)

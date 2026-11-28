@@ -41,4 +41,14 @@ static inline VkObjectEntry *vk_object_slot(VkObjectCache *cache, uint64_t key) 
     }
     return &cache->entries[slot];
 }
+
+static inline void *vk_object_find(const VkObjectCache *cache, uint64_t key) {
+    if (!cache->capacity || !key) return NULL;
+    size_t slot = vk_object_bucket(key, cache->capacity);
+    while (cache->entries[slot].key) {
+        if (cache->entries[slot].key == key) return cache->entries[slot].object;
+        slot = (slot + 1) & (cache->capacity - 1);
+    }
+    return NULL;
+}
 #endif

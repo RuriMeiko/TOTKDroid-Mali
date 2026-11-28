@@ -32,11 +32,11 @@ Settings g_settings = {
     .autoplay = true,
     .motion = true,
     .rumble = 100,
-    .game_fxaa = 1,
     .shadows = true,
     .lsfg_mult = 2,
     .lsfg_flow = 75,
 #ifdef __ANDROID__
+    .game_fxaa = 0,
     .show_fps = true,  // (the performance overlay, ui/perf_overlay.mm: on until turned off in the menu)
     .touch_controls = true,
     .overlay_pos = {-1, -1},
@@ -63,6 +63,7 @@ Settings g_settings = {
     .res_mode = 1,  // (1x: the Switch's 900p scene, the HUD at the screen's resolution - Match display drew the scene at
                     // 2560x1440 on the POCO F7 Ultra: 22 fps)
 #else
+    .game_fxaa = 1,
     .show_fps = false,
 #endif
     .pad_menu_combo = true,
@@ -511,6 +512,12 @@ void settings_load(void) {
                 LOG("[settings] Find X8: output resolution set to the screen once (%s)\n", SETTINGS_FILE);
             }
         }
+    }
+    const char *ffps = getenv("LARECOMP_FORCE_FPS_MODE");
+    if (!ffps || !*ffps) ffps = getenv("LARECOMP_FPS_MODE");
+    if (ffps && *ffps) {
+        int m = atoi(ffps);
+        if (m >= 0 && m <= 5) g_settings.fps_mode = m;
     }
 #endif
 }

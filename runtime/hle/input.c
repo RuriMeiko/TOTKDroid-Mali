@@ -413,14 +413,17 @@ static void host_test_frame(uint64_t frame) {
 static int32_t clamp_axis(int32_t v) { return v > 32767 ? 32767 : v < -32767 ? -32767 : v; }
 
 typedef struct {
-    uint64_t ms, b;
+    uint64_t ms, game_ms, b;
     int32_t lx, ly, rx, ry;
 } InputTraceEv;
 
 static FILE *g_rec_f;
-static uint64_t g_rec_t0_ns, g_rep_t0_ns;
-static int g_rec_count;
-static bool g_rec_started, g_rep_started;
+static uint64_t g_rec_t0_ns, g_rep_t0_ns, g_rep_start_frame, g_rep_last_ns, g_rep_game_ns;
+static int g_rec_count, g_world_anchor_streak;
+static bool g_rec_started, g_rep_started, g_rep_done_logged;
+static _Atomic bool g_rec_latched;
+static _Atomic uint64_t g_rec_b;
+static _Atomic int32_t g_rec_lx, g_rec_ly, g_rec_rx, g_rec_ry;
 static InputTraceEv *g_rep_evs;
 static size_t g_rep_n, g_rep_cap, g_rep_idx;
 
@@ -469,7 +472,14 @@ static void trace_init_once(void) {
                 g_rep_evs = p;
                 g_rep_cap = ncap;
             }
-            g_rep_evs[g_rep_n++] = (InputTraceEv){(uint64_t)ms, (uint64_t)b, lx, ly, rx, ry};
+            uint64_t gms = 0;
+            if (g_rep_n > 0) {
+                uint64_t prev_ms = g_rep_evs[g_rep_n - 1].ms;
+                uint64_t dt = ms > prev_ms ? (uint64_t)ms - prev_ms : 0;
+                if (dt > 50) dt = 50;
+                gms = g_rep_evs[g_rep_n - 1].game_ms + dt;
+            }
+            g_rep_evs[g_rep_n++] = (InputTraceEv){(uint64_t)ms, gms, (uint64_t)b, lx, ly, rx, ry};
         }
         fclose(f);
         LOG("[input] replay <- %s (%zu samples, start frame %llu)\n", rep, g_rep_n,
@@ -487,6 +497,12 @@ RT_ON_RESET(input_reboot_reset) {
     g_rec_started = false;
     g_rep_started = false;
     g_rep_idx = 0;
+    g_rep_start_frame = 0;
+    g_rep_last_ns = 0;
+    g_rep_game_ns = 0;
+    g_world_anchor_streak = 0;
+    g_rep_done_logged = false;
+    atomic_store_explicit(&g_rec_latched, false, memory_order_relaxed);
     atomic_store_explicit(&g_replay_active, false, memory_order_relaxed);
 }  // (reboot: the controller object was guest memory)
 
@@ -514,14 +530,89 @@ static void trace_step_frame(uint64_t frame) {
     if (!g_rec_f && !g_rep_n) return;
     uint64_t sf = trace_start_frame();
     if (frame < sf) return;
+    static int frame_sync = -1, game_sync = -1, anchor_world = -1;
+    if (frame_sync < 0) {
+        const char *e = getenv("LARECOMP_INPUT_FRAME_SYNC");
+        frame_sync = e && atoi(e) != 0;
+    }
+    if (game_sync < 0) {
+        const char *e = getenv("LARECOMP_INPUT_GAME_SYNC");
+        game_sync = e && atoi(e) != 0;
+    }
+    if (anchor_world < 0) {
+        const char *e = getenv("LARECOMP_INPUT_ANCHOR_WORLD");
+        anchor_world = e && atoi(e) != 0;
+    }
+    if (anchor_world && !g_rep_started && !g_rec_started) {
+        extern uint64_t vk_world_frame(void);
+        uint64_t wf = vk_world_frame();
+        if (wf > 0 && (frame >= wf ? frame - wf : wf - frame) <= 3) g_world_anchor_streak++;
+        else g_world_anchor_streak = 0;
+        if (g_world_anchor_streak < 30) return;
+    }
     uint64_t now = plat_now_ns();
     if (g_rep_n) {
         atomic_store_explicit(&g_replay_active, true, memory_order_relaxed);
         if (!g_rep_started) {
             g_rep_started = true;
             g_rep_t0_ns = now;
+            g_rep_last_ns = now;
+            g_rep_game_ns = 0;
             g_rep_idx = 0;
-            LOG("[input] replay started at frame %llu (%zu samples)\n", (unsigned long long)frame, g_rep_n);
+            g_rep_start_frame = frame;
+            g_rep_done_logged = false;
+            LOG("[input] replay started at frame %llu (%zu samples%s%s)\n", (unsigned long long)frame, g_rep_n,
+                game_sync ? ", game-sync" : frame_sync ? ", frame-sync" : "",
+                anchor_world ? ", world-anchored" : "");
+        }
+        if (game_sync) {
+            uint64_t rdt_ns = now > g_rep_last_ns ? (now - g_rep_last_ns) : 0;
+            if (rdt_ns > 50000000ull) rdt_ns = 50000000ull;
+            g_rep_last_ns = now;
+            g_rep_game_ns += rdt_ns;
+            uint64_t g_ms = g_rep_game_ns / 1000000ull;
+            uint64_t orb = 0;
+            while (g_rep_idx + 1 < g_rep_n && g_rep_evs[g_rep_idx + 1].game_ms <= g_ms) {
+                orb |= g_rep_evs[g_rep_idx].b;
+                g_rep_idx++;
+            }
+            if (g_ms > g_rep_evs[g_rep_n - 1].game_ms + 500) {
+                script_buttons = 0;
+                script_lx = script_ly = script_rx = script_ry = 0;
+                if (!g_rep_done_logged) {
+                    g_rep_done_logged = true;
+                    LOG("[input] replay finished at frame %llu (%zu samples, game_ms=%llu)\n",
+                        (unsigned long long)frame, g_rep_n, (unsigned long long)g_ms);
+                }
+            } else {
+                const InputTraceEv *ev = &g_rep_evs[g_rep_idx];
+                script_buttons = ev->b | orb;
+                script_lx = ev->lx;
+                script_ly = ev->ly;
+                script_rx = ev->rx;
+                script_ry = ev->ry;
+            }
+            return;
+        }
+        if (frame_sync) {
+            size_t idx = (size_t)(frame - g_rep_start_frame);
+            if (idx < g_rep_n) {
+                g_rep_idx = idx;
+                const InputTraceEv *ev = &g_rep_evs[idx];
+                script_buttons = ev->b;
+                script_lx = ev->lx;
+                script_ly = ev->ly;
+                script_rx = ev->rx;
+                script_ry = ev->ry;
+            } else {
+                script_buttons = 0;
+                script_lx = script_ly = script_rx = script_ry = 0;
+                if (!g_rep_done_logged) {
+                    g_rep_done_logged = true;
+                    LOG("[input] replay finished at frame %llu (%zu samples)\n", (unsigned long long)frame, g_rep_n);
+                }
+            }
+            return;
         }
         uint64_t elapsed_ms = (now - g_rep_t0_ns) / 1000000ull;
         while (g_rep_idx + 1 < g_rep_n && g_rep_evs[g_rep_idx + 1].ms <= elapsed_ms) g_rep_idx++;
@@ -542,7 +633,8 @@ static void trace_step_frame(uint64_t frame) {
         if (!g_rec_started) {
             g_rec_started = true;
             g_rec_t0_ns = now;
-            LOG("[input] recording started at frame %llu\n", (unsigned long long)frame);
+            LOG("[input] recording started at frame %llu%s\n", (unsigned long long)frame,
+                anchor_world ? " (world-anchored, latched)" : " (latched)");
         }
         uint64_t elapsed_ms = (now - g_rec_t0_ns) / 1000000ull;
         bool menu = menu_input_captured();
@@ -551,6 +643,12 @@ static void trace_step_frame(uint64_t frame) {
         int32_t ly = menu ? 0 : clamp_axis(key_ly + pad_ly + TOUCH_LY);
         int32_t rx = menu ? 0 : clamp_axis(key_rx + pad_rx + TOUCH_RX);
         int32_t ry = menu ? 0 : clamp_axis(key_ry + pad_ry + TOUCH_RY);
+        atomic_store_explicit(&g_rec_b, b, memory_order_relaxed);
+        atomic_store_explicit(&g_rec_lx, lx, memory_order_relaxed);
+        atomic_store_explicit(&g_rec_ly, ly, memory_order_relaxed);
+        atomic_store_explicit(&g_rec_rx, rx, memory_order_relaxed);
+        atomic_store_explicit(&g_rec_ry, ry, memory_order_relaxed);
+        atomic_store_explicit(&g_rec_latched, true, memory_order_release);
         fprintf(g_rec_f, "%llu %#llx %d %d %d %d\n", (unsigned long long)elapsed_ms, (unsigned long long)b, lx, ly, rx, ry);
         if (++g_rec_count == 1 || (g_rec_count % 60) == 0) fflush(g_rec_f);
     }
@@ -655,17 +753,29 @@ static void fill_state(Cpu *c) {
     }
     bool menu = menu_input_captured() || atomic_load_explicit(&g_replay_active, memory_order_relaxed);  // overlay menu or replay blocks live controls
     bool latch = input_latch_on();
-    uint64_t b = menu ? script_buttons : (latch ? latch_b : key_buttons | pad_buttons | TOUCH_BUTTONS) | script_buttons;
+    bool rec_latch = !atomic_load_explicit(&g_replay_active, memory_order_relaxed) &&
+                     atomic_load_explicit(&g_rec_latched, memory_order_acquire);
+    uint64_t raw_b = rec_latch ? atomic_load_explicit(&g_rec_b, memory_order_relaxed)
+                               : (latch ? latch_b : key_buttons | pad_buttons | TOUCH_BUTTONS);
+    int32_t raw_lx = rec_latch ? atomic_load_explicit(&g_rec_lx, memory_order_relaxed)
+                               : (latch ? latch_lx : key_lx + pad_lx + TOUCH_LX);
+    int32_t raw_ly = rec_latch ? atomic_load_explicit(&g_rec_ly, memory_order_relaxed)
+                               : (latch ? latch_ly : key_ly + pad_ly + TOUCH_LY);
+    int32_t raw_rx = rec_latch ? atomic_load_explicit(&g_rec_rx, memory_order_relaxed)
+                               : (latch ? latch_rx : key_rx + pad_rx + TOUCH_RX);
+    int32_t raw_ry = rec_latch ? atomic_load_explicit(&g_rec_ry, memory_order_relaxed)
+                               : (latch ? latch_ry : key_ry + pad_ry + TOUCH_RY);
+    uint64_t b = (menu ? 0 : raw_b) | script_buttons;
     {   // injected Plus: held for ~10 presented frames (the game polls several times per frame)
         extern uint64_t renderer_present_count(void);
         static uint64_t until;
         if (g_inject_plus > 0) { until = renderer_present_count() + 10; g_inject_plus = 0; }
         if (renderer_present_count() < until) b |= 1ull << BTN_PLUS;
     }
-    int32_t lx = clamp_axis((menu ? 0 : latch ? latch_lx : key_lx + pad_lx + TOUCH_LX) + script_lx);
-    int32_t ly = clamp_axis((menu ? 0 : latch ? latch_ly : key_ly + pad_ly + TOUCH_LY) + script_ly);
-    int32_t rx = clamp_axis((menu ? 0 : latch ? latch_rx : key_rx + pad_rx + TOUCH_RX) + script_rx);
-    int32_t ry = clamp_axis((menu ? 0 : latch ? latch_ry : key_ry + pad_ry + TOUCH_RY) + script_ry);
+    int32_t lx = clamp_axis((menu ? 0 : raw_lx) + script_lx);
+    int32_t ly = clamp_axis((menu ? 0 : raw_ly) + script_ly);
+    int32_t rx = clamp_axis((menu ? 0 : raw_rx) + script_rx);
+    int32_t ry = clamp_axis((menu ? 0 : raw_ry) + script_ry);
     // stick directions also appear as buttons (bits 16-23)
     if (lx < -16000) b |= 1ull << 16;
     if (ly > 16000) b |= 1ull << 17;

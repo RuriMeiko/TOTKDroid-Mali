@@ -9,6 +9,7 @@
 #include "../framepace.h"
 #include "../platform.h"
 #include "nvn.h"
+#include "nvn_pool_table.h"
 #include "vulkan/watchdog.h"
 #include "vulkan/writeback_policy.h"
 
@@ -327,7 +328,7 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     // LARECOMP_AB=<frames>:synclag alternates.
     static int env_lag = -2;
     if (env_lag == -2) env_lag = getenv("LARECOMP_SYNC_LAG") ? atoi(getenv("LARECOMP_SYNC_LAG")) : -1;
-    int lag = env_lag >= 0 ? env_lag : g_settings.sync_lag ? 1 : 0;
+    int lag = env_lag >= 0 ? env_lag : (g_settings.sync_lag ? 1 : 0);
     // Only once the world has been on screen for a while (LAG_SETTLE frames, the pause menu and map counting): with the
     // lag on from the start, some ponds stayed white for the whole session, and turned on later in play they were right
     // (2026-10-28, POCO F7 Ultra; issue #43 on an Adreno 740) - the water's colour taken once, while loading, from a GPU
@@ -529,6 +530,19 @@ NVN(nvnEventGetMemoryOffset) { RET(G(uint64_t, A(0), 16)); }
 
 // ================================================================== memory pools
 // Builder: device@0 flags@8 storage@0x10 size@0x18
+static NvnPoolTable g_nvn_pool_table = NVN_POOL_TABLE_INIT;
+
+uint32_t nvn_pool_flags_at_gen(uint64_t addr, uint64_t size, uint32_t *gen_out) {
+    return nvn_pool_table_flags_at(&g_nvn_pool_table, addr, size, gen_out);
+}
+uint32_t nvn_pool_flags_at(uint64_t addr, uint64_t size) {
+    return nvn_pool_table_flags_at(&g_nvn_pool_table, addr, size, NULL);
+}
+uint32_t nvn_pool_table_generation(void) {
+    return atomic_load_explicit(&g_nvn_pool_table.gen, memory_order_acquire);
+}
+RT_ON_RESET(nvn_pool_table_reset) { nvn_pool_table_clear(&g_nvn_pool_table); }
+
 NVN(nvnMemoryPoolBuilderSetDevice) { G(uint64_t, A(0), 0) = A(1); }
 NVN(nvnMemoryPoolBuilderSetDefaults) { memset(AP(0), 0, 0x20); G(uint32_t, A(0), 8) = 0x9; }
 NVN(nvnMemoryPoolBuilderSetFlags) { G(uint32_t, A(0), 8) = (uint32_t)A(1); }
@@ -545,10 +559,18 @@ NVN(nvnMemoryPoolInitialize) {
     p->flags = G(uint32_t, A(1), 8);
     if (ENV("LARECOMP_LOG_POOLS"))
         LOG("[nvn] pool %llx storage=%llx size=%llx flags=%x\n", A(0), p->storage, p->size, p->flags);
+    nvn_pool_table_upsert(&g_nvn_pool_table, p, p->storage, p->size, p->flags);
     SET_HOST(A(0), p);
     RET(1);
 }
-NVN(nvnMemoryPoolFinalize) { free(HOST(NvnPool, A(0))); SET_HOST(A(0), 0); }
+NVN(nvnMemoryPoolFinalize) {
+    NvnPool *p = HOST(NvnPool, A(0));
+    if (p) {
+        nvn_pool_table_remove(&g_nvn_pool_table, p);
+        free(p);
+    }
+    SET_HOST(A(0), 0);
+}
 NVN(nvnMemoryPoolSetDebugLabel) { (void)c; }
 NVN(nvnMemoryPoolMap) { RET(HOST(NvnPool, A(0))->storage); }
 NVN(nvnMemoryPoolGetBufferAddress) { RET(HOST(NvnPool, A(0))->storage); }  // GPU address == CPU address
@@ -556,7 +578,8 @@ NVN(nvnMemoryPoolGetSize) { RET(HOST(NvnPool, A(0))->size); }
 NVN(nvnMemoryPoolGetFlags) { RET(HOST(NvnPool, A(0))->flags); }
 NVN(nvnMemoryPoolFlushMappedRange) {
     NvnPool *p = HOST(NvnPool, A(0));
-    backend_pool_written(p->storage + A(1), A(2));
+    if (p && p->storage && A(2) && A(1) <= UINT64_MAX - p->storage)
+        backend_pool_written(p->storage + A(1), A(2));
 }
 NVN(nvnMemoryPoolInvalidateMappedRange) { (void)c; }
 NVN(nvnMemoryPoolMapVirtual) {
@@ -587,6 +610,7 @@ NVN(nvnMemoryPoolMapVirtual) {
         return;
     }
     dst->storage = base;
+    nvn_pool_table_upsert(&g_nvn_pool_table, dst, dst->storage, dst->size, dst->flags);
     if (ENV("LARECOMP_LOG_POOLS"))
         LOG("[nvn] MapVirtual %llx: %llx bytes aliased at %llx\n", A(0), covered, base);
     RET(1);
@@ -620,7 +644,11 @@ NVN(nvnBufferGetMemoryPool) { RET(G(uint64_t, A(0), 8)); }
 NVN(nvnBufferGetMemoryOffset) { RET(G(uint64_t, A(0), 0x10)); }
 NVN(nvnBufferGetSize) { RET(G(uint64_t, A(0), 0x18)); }
 NVN(nvnBufferGetDebugID) { RET(G(uint64_t, A(0), 0x20)); }
-NVN(nvnBufferFlushMappedRange) { backend_pool_written(G(uint64_t, A(0), 0) + A(1), A(2)); }
+NVN(nvnBufferFlushMappedRange) {
+    uint64_t base = G(uint64_t, A(0), 0);
+    if (base && A(2) && A(1) <= UINT64_MAX - base)
+        backend_pool_written(base + A(1), A(2));
+}
 NVN(nvnBufferInvalidateMappedRange) { (void)c; }
 
 // ================================================================== textures
