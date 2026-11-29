@@ -1407,10 +1407,12 @@ static void prune_save_backups_once(void) {
 static pthread_mutex_t g_render_aff_lock = PTHREAD_MUTEX_INITIALIZER;
 static cpu_set_t g_render_target_set;
 static bool g_have_render_target;
-static _Atomic bool s_repin_disabled;
+static _Atomic uint64_t s_repin_backoff_until_ns;
+static atomic_int s_repin_backoff_logged;
 
 static int render_repin_on(void) {
-    if (atomic_load_explicit(&s_repin_disabled, memory_order_acquire)) return 0;
+    uint64_t until = atomic_load_explicit(&s_repin_backoff_until_ns, memory_order_acquire);
+    if (until && plat_now_ns() < until) return 0;
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("LARECOMP_RENDER_REPIN");
@@ -1441,8 +1443,9 @@ static void render_repin_tid(pid_t tid, const char *why) {
     if (r == 0) {
         CPU_ZERO(&verify);
         if (sched_getaffinity(tid, sizeof verify, &verify) == 0 && CPU_EQUAL(&verify, &cur) && !CPU_EQUAL(&verify, &want)) {
-            if (!atomic_exchange_explicit(&s_repin_disabled, true, memory_order_acq_rel))
-                LOG("[android] kernel ignores sched_setaffinity; disabling repin\n");
+            atomic_store_explicit(&s_repin_backoff_until_ns, plat_now_ns() + 2000000000ull, memory_order_release);
+            if (!atomic_exchange(&s_repin_backoff_logged, 1))
+                LOG("[android] kernel/ADPF overrode sched_setaffinity; backing off repin (2s)\n");
             return;
         }
     }
@@ -1647,6 +1650,7 @@ void plat_render_follow_clock(void) {
         plat_adpf_repin_check();
     } else {
         // ColorOS ADPF (setThreads / hints) can reset cpus_allowed back to 0..7 ~2ms after report2.
+        render_repin_tid(0, "present");
         plat_adpf_repin_check();
     }
 }
@@ -1711,7 +1715,7 @@ void plat_adpf_extra_threads(const int32_t *tids, int n) {
 }
 
 static void repin_tid_to(pid_t tid, const cpu_set_t *want) {
-    if (!render_repin_on() || tid <= 0) return;
+    if (!render_repin_on() || tid < 0) return;
     cpu_set_t cur, verify;
     CPU_ZERO(&cur);
     if (sched_getaffinity(tid, sizeof cur, &cur) == 0 && !CPU_EQUAL(&cur, want)) {
@@ -1719,12 +1723,13 @@ static void repin_tid_to(pid_t tid, const cpu_set_t *want) {
         if (r == 0) {
             CPU_ZERO(&verify);
             if (sched_getaffinity(tid, sizeof verify, &verify) == 0 && CPU_EQUAL(&verify, &cur) && !CPU_EQUAL(&verify, want)) {
-                if (!atomic_exchange_explicit(&s_repin_disabled, true, memory_order_acq_rel))
-                    LOG("[android] kernel ignores sched_setaffinity; disabling repin\n");
+                atomic_store_explicit(&s_repin_backoff_until_ns, plat_now_ns() + 2000000000ull, memory_order_release);
+                if (!atomic_exchange(&s_repin_backoff_logged, 1))
+                    LOG("[android] kernel/ADPF overrode sched_setaffinity; backing off repin (2s)\n");
                 return;
             }
         }
-        if (tid == atomic_load_explicit(&s_presenting_tid_a, memory_order_relaxed)) {
+        if (tid == 0 || tid == atomic_load_explicit(&s_presenting_tid_a, memory_order_relaxed)) {
             uint64_t c = atomic_fetch_add(&g_pres_repin_cnt, 1);
             if (c < 6)
                 LOG("[android] presenting thread affinity drifted (%d->%d cores): %s\n",
@@ -1738,7 +1743,7 @@ static void adpf_repin_session_locked(const char *why) {
     if (!avoid_prime_on()) return;
     pthread_once(&g_guest_cfg_once, guest_cfg_init);
     const cpu_set_t *want = (g_guest_mode && g_guest_x4) ? &g_topo.x4 : &g_topo.no_prime;
-    if (s_presenting_tid > 0) repin_tid_to(s_presenting_tid, want);
+    if (s_presenting_tid > 0) repin_tid_to(0, want);
     for (int i = 0; i < s_nactive_extra; i++)
         if (s_active_extra[i] > 0) repin_tid_to(s_active_extra[i], want);
 }
@@ -1828,19 +1833,23 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         const char *bw = getenv("LARECOMP_ADPF_BATT_WARM_DC");
         const char *bh = getenv("LARECOMP_ADPF_BATT_HOT_DC");
         const char *bc = getenv("LARECOMP_ADPF_BATT_CRIT_DC");
-        batt_warm_dc = bw && *bw ? atoi(bw) : 388;
-        batt_hot_dc  = bh && *bh ? atoi(bh) : 402;
-        batt_crit_dc = bc && *bc ? atoi(bc) : 415;
+        batt_warm_dc = bw && *bw ? atoi(bw) : 376;
+        batt_hot_dc  = bh && *bh ? atoi(bh) : 385;
+        batt_crit_dc = bc && *bc ? atoi(bc) : 398;
     }
+    int fm = __atomic_load_n(&g_settings.fps_mode, __ATOMIC_RELAXED);
+    extern bool rt_in_cutscene(void);
+    extern int g_present_interval;
+    bool game_30 = rt_in_cutscene() || __atomic_load_n(&g_present_interval, __ATOMIC_RELAXED) >= 2;
     if (!target_override_us) {
-        int fm = __atomic_load_n(&g_settings.fps_mode, __ATOMIC_RELAXED);
         extern int vk_between_fps(void);
         uint64_t mode_ns = 0;
-        if (fm == 1) mode_ns = 33333333ull;
+        if (fm == 1) mode_ns = 29000000ull;  // ~13% headroom at cool tl==0 to avoid P4/P7 DVFS underclocking (tl>=2 relaxes to 33.3 ms)
         else if (fm == 3) mode_ns = 50000000ull;
         else if (fm == 4) {
             int bfps = vk_between_fps();
-            if (bfps >= 40) mode_ns = 22500000ull;  // ~9% headroom inside 24.64 ms (121.74 Hz / 3)
+            if (game_30) mode_ns = 31000000ull;  // game itself is locked to 30 fps (cutscene / Game Over / menu)
+            else if (bfps >= 40) mode_ns = 22500000ull;  // ~9% headroom inside 24.64 ms (121.74 Hz / 3)
             else mode_ns = 1000000000ull / (uint64_t)(bfps > 0 ? bfps : 30);
         }
 #ifndef LARECOMP_NO_FFMPEG
@@ -1879,7 +1888,7 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
     }
     int eff_max_extra = max_extra;
     if (!max_extra_env && adpf_therm) {
-        int tl_cap = (cur_tl >= 1 || g_topo.has_mid_tier) ? 0 : 2;
+        int tl_cap = (cur_tl >= 2 || game_30 || (fm == 1 && cur_tl >= 1)) ? 1 : (cur_tl == 1 ? 2 : 4);
         if (eff_max_extra > tl_cap) eff_max_extra = tl_cap;
     }
     static int last_eff_max = -1;
@@ -1956,8 +1965,12 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
                     adpf_repin_session_locked("adpf_set_threads");
                 }
                 else { s_errors++; s_last_error = r; }
-                static int nlog;
-                if (nlog++ < 8) LOG("[android] performance hint session: %d threads (tl=%d): %s\n", nt, cur_tl, r ? "error" : "ok");
+                static int nlog, last_logged_tl = -1, last_logged_nt = -1;
+                if ((cur_tl != last_logged_tl || nt != last_logged_nt) && nlog++ < 24) {
+                    last_logged_tl = cur_tl;
+                    last_logged_nt = nt;
+                    LOG("[android] performance hint session: %d threads (tl=%d): %s\n", nt, cur_tl, r ? "error" : "ok");
+                }
                 s_extra_dirty = false;
             }
         } else if (!adpf_skip_render && s_session_threads < 2 && s_presenting_tid > 0 && s_render_tid > 0) {
@@ -2001,7 +2014,7 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
                 if (s_render_tid > 0) apply_uclamp_max(s_render_tid, want_umax, "render", &ur_log);
             }
         }
-        uint64_t cap_pct = cur_tl >= 3 ? 110ull : (cur_tl == 2 ? 112ull : (cur_tl == 1 ? 115ull : 125ull));
+        uint64_t cap_pct = cur_tl >= 3 ? 106ull : (cur_tl == 2 ? 108ull : (cur_tl == 1 ? 112ull : 120ull));
         if (gpu_ns && wd) {
             int64_t now = (int64_t)plat_now_ns(), cpu = (int64_t)(work_ns ? work_ns : 1), gpu = (int64_t)gpu_ns;
             if (target_ns > 0) {
@@ -2147,7 +2160,7 @@ void plat_frame_work(uint64_t work_ns, uint64_t target_ns) { adpf_work(0, work_n
 void plat_frame_work_gpu(uint64_t cpu_ns, uint64_t gpu_ns, uint64_t target_ns, uint64_t game_ns) {
     adpf_work(0, cpu_ns, target_ns, gpu_ns, game_ns);
 }
-void plat_render_work(uint64_t work_ns, uint64_t target_ns) { plat_adpf_repin_check(); adpf_work(1, work_ns, target_ns, 0, 0); }
+void plat_render_work(uint64_t work_ns, uint64_t target_ns) { render_repin_tid(0, "render_work"); plat_adpf_repin_check(); adpf_work(1, work_ns, target_ns, 0, 0); }
 
 void plat_adpf_stats(PlatAdpfStats *out) {
     if (!out) return;

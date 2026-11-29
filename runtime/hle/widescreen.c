@@ -179,7 +179,7 @@ void widescreen_scope_seen(void) {
 }
 bool widescreen_in_scope(void) {
     extern uint64_t renderer_present_count(void);
-    return scope_seen_frame && renderer_present_count() - scope_seen_frame <= 3 && in_world();
+    return scope_seen_frame && renderer_present_count() - scope_seen_frame <= 1 && in_world();
 }
 
 // The minimap group up at the top right while the on-screen controls are up (ui/touch_controls.mm touch_hud_top: their

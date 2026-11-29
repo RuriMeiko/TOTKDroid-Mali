@@ -15,6 +15,7 @@
 #if defined(__aarch64__) && defined(__ANDROID__)
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -483,16 +484,177 @@ static int fix_cooldown(Cpu *c) { if (!rt_realtime()) return 0; c->v[1] = 0; ret
 //  - the game's own FXAA: its effective flag's store (main+0x586944, strb w9, [x0, #0x18c]) stores 0;
 //  - the render camera's far plane: main+0x628c30 (ldr s0, [x19, #0x138]) loads min(far, cap) and keeps it there.
 // rt_render_opts (nvn/objects.c: the settings, LARECOMP_SHADOW_RES / LARECOMP_GAME_FXAA / LARECOMP_FAR_CLAMP) says which.
+// Stable, crisp native shadow cascades (TOTK 1.4.3):
+//  - main+0x6835a4: bypasses dynamic camera-height shadow map shrink and enforces a crisp resolution floor
+//    (LARECOMP_SHADOW_QUALITY, default 896; 0 restores TOTK dynamic 842..down; clamped to [512..1536] unless
+//    LARECOMP_SHADOW_QUALITY_UNCLAMPED=1). Explicit low-res LARECOMP_SHADOW_RES=288/256 takes precedence.
+//  - main+0x6836a8 / main+0x683724: TOTK natively uses Ortho (mode 1) for c0 and LiSPSM (mode 0) for c1..c3.
+//    Forcing c1..c3 to Ortho makes c1 uniform at 49.8m (0.056m/texel vs c0 0.008m/texel = 7x cliff!), creating a
+//    moving sharp/blurry line sweeping with Link. Keeping c1..c3 native LiSPSM preserves high near-edge resolution
+//    so c0->c1 blends seamlessly (opt-in LARECOMP_SHADOW_FORCE_ORTHO=1 to force c1..c3 Ortho).
+//  - main+0x0c40f0 (DepthShadow::calcCascade): stabilizes c0's world-space ortho square width D with 8%
+//    hysteresis and snaps ortho bounds to integer world-space shadow texels (D / W), stopping edge shimmer.
+// Switches: LARECOMP_SHADOW_STABLE=1 (0: off), LARECOMP_SHADOW_FORCE_ORTHO=0, LARECOMP_SHADOW_QUALITY=896.
 void rt_render_opts(int *shadow, int *fxaa, float *far_cap);
+static int shadow_stable_on(void) {
+    static int on = -1;
+    if (on < 0) on = !getenv("LARECOMP_SHADOW_STABLE") || atoi(getenv("LARECOMP_SHADOW_STABLE")) != 0;
+    return on;
+}
+static int shadow_force_ortho_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("LARECOMP_SHADOW_FORCE_ORTHO") && atoi(getenv("LARECOMP_SHADOW_FORCE_ORTHO")) != 0;
+    return on;
+}
+static int shadow_quality_target(void) {
+    static int q = -1;
+    if (q < 0) {
+        const char *e = getenv("LARECOMP_SHADOW_QUALITY");
+        int v = e && *e ? atoi(e) : 896;
+        if (v <= 0) {
+            q = 0;
+        } else {
+            int unclamped = getenv("LARECOMP_SHADOW_QUALITY_UNCLAMPED") && atoi(getenv("LARECOMP_SHADOW_QUALITY_UNCLAMPED")) != 0;
+            if (v < 512) v = 512;
+            if (!unclamped && v > 1536) v = 1536;
+            q = (v + 7) & ~7;
+        }
+    }
+    return q;
+}
+extern bool rt_in_cutscene(void);
+// PSSM cascade split rebalancing (main+0x683458: stp s17, s22, [x29, #-0x40]).
+// TOTK natively places c0's far split at ~6.8m from camera (~2.5m ahead of Link) with 0.8cm/texel,
+// forcing c1 to stretch 6.8->46m (6.8x depth ratio) and creating a 3.1x sharpness seam right in front of Link.
+// Expanding c0's far split to ~16.5m moves the entire near combat/walking zone inside snapped c0 Ortho
+// (~1.85cm/texel) and halves c1's depth ratio (3.3x), dropping the c0/c1 resolution jump to ~1.15x (~12.5m out).
+// Cutscenes keep native close-up 0.8cm shadows. Toggle: LARECOMP_SHADOW_C0_FAR=16.5 (0: game native).
+static int fix_shadow_splits(Cpu *c) {
+    static float target = -1.0f;
+    if (target < 0.0f) {
+        const char *e = getenv("LARECOMP_SHADOW_C0_FAR");
+        target = e && *e ? (float)atof(e) : 16.5f;
+        if (target < 0.0f) target = 0.0f;
+    }
+    if (target <= 0.0f || (uint32_t)c->x[15] != 4u || rt_in_cutscene()) return 0;
+    float c0_far = vget(c, 22);
+    float c2_cand = vget(c, 16);
+    if (!isfinite(c0_far) || !isfinite(c2_cand) || c0_far <= 1.0f || c0_far >= target || c2_cand <= target * 2.5f)
+        return 0;
+    float next = fminf(target, fminf(c0_far * 2.6f, c2_cand * 0.35f));
+    if (next > c0_far + 0.25f) {
+        vset(c, 22, next);
+        static int nlog;
+        if (nlog < 4) {
+            nlog++;
+            LOG("[totk] shadow PSSM c0 split %.1f -> %.1f m (c2_cand %.0f m)\n", c0_far, next, c2_cand);
+        }
+    }
+    return 0;
+}
 static int fix_shadow_size(Cpu *c) {  // fcvtzs w11, s18
     int shadow, fxaa;
     float far_cap;
     rt_render_opts(&shadow, &fxaa, &far_cap);
-    if (!shadow) return 0;
-    static int n;
-    if (n < 4) n++, LOG("[totk] shadow map %d instead of the game's %d\n", shadow, (int)vget(c, 18));
-    c->x[11] = (uint32_t)shadow;
-    return 1;  // (on at +0x683604)
+    if (shadow) {
+        static int n;
+        if (n < 4) n++, LOG("[totk] shadow map %d instead of the game's %d\n", shadow, (int)vget(c, 18));
+        c->x[11] = (uint32_t)shadow;
+        return 1;  // (on at +0x683604)
+    }
+    int target = shadow_quality_target();
+    if (target > 0) {
+        static int n;
+        if (n < 4) n++, LOG("[totk] shadow map %d (crisp fixed, game wanted %d)\n", target, (int)vget(c, 18));
+        c->x[11] = (uint32_t)target;
+        return 1;  // (on at +0x683604)
+    }
+    return 0;
+}
+static int fix_shadow_mode_c0(Cpu *c) {  // str w17, [x18, #0x68]
+    if (!shadow_stable_on()) return 0;
+    static int logged;
+    if (!logged) {
+        logged = 1;
+        LOG("[totk] shadow cascade 0 mode %u -> 1 (uniform Ortho)\n", (uint32_t)c->x[17]);
+    }
+    c->x[17] = 1;
+    return 0;
+}
+static int fix_shadow_mode_cn(Cpu *c) {  // str w24, [x7, #0x68]
+    if (!shadow_force_ortho_on()) return 0;
+    static int logged;
+    if (!logged) {
+        logged = 1;
+        LOG("[totk] shadow cascades 1..3 mode %u -> 1 (forced uniform Ortho)\n", (uint32_t)c->x[24]);
+    }
+    c->x[24] = 1;
+    return 0;
+}
+static int fix_shadow_snap(Cpu *c) {  // cmp w25, #2 (main+0x0c40f0)
+    if (!shadow_stable_on() || (uint32_t)c->x[25] != 1u) return 0;
+    float min_x = vget(c, 6), max_x = vget(c, 5), min_y = vget(c, 4), max_y = vget(c, 2);
+    uint32_t W = (uint32_t)c->x[21];
+    float w = max_x - min_x, h = max_y - min_y;
+    if (!(w > 0.01f && h > 0.01f && w < 100000.0f && h < 100000.0f &&
+          isfinite(w) && isfinite(h) && isfinite(min_x) && isfinite(min_y) &&
+          W >= 64u && W <= 4096u))
+        return 0;
+
+    typedef struct { uint64_t ptr; float locked_d; int shrink_cnt; } SnapSlot;
+    static SnapSlot slots[16];
+    static int next_evict, nlog;
+    static pthread_mutex_t snap_lock = PTHREAD_MUTEX_INITIALIZER;
+
+    uint64_t ptr = c->x[19];
+    float need = fmaxf(w, h);
+    float D = 0.0f;
+
+    pthread_mutex_lock(&snap_lock);
+    SnapSlot *s = NULL;
+    for (int i = 0; i < 16; i++) {
+        if (slots[i].ptr == ptr) { s = &slots[i]; break; }
+        if (!slots[i].ptr && !s) s = &slots[i];
+    }
+    if (!s) {
+        s = &slots[next_evict];
+        next_evict = (next_evict + 1) & 15;
+        s->locked_d = 0.0f;
+        s->shrink_cnt = 0;
+    }
+    s->ptr = ptr;
+    if (s->locked_d <= 0.0f || need > s->locked_d) {
+        s->locked_d = need * 1.04f;
+        s->shrink_cnt = 0;
+    } else if (need < s->locked_d * 0.72f) {
+        if (++s->shrink_cnt >= 45) {
+            s->locked_d = need * 1.04f;
+            s->shrink_cnt = 0;
+        }
+    } else {
+        s->shrink_cnt = 0;
+    }
+    D = s->locked_d;
+    bool should_log = (nlog < 6);
+    if (should_log) nlog++;
+    pthread_mutex_unlock(&snap_lock);
+
+    float texel = D / (float)W;
+    float cx = floorf((0.5f * (min_x + max_x)) / texel + 0.5f) * texel;
+    float cy = floorf((0.5f * (min_y + max_y)) / texel + 0.5f) * texel;
+    float half_d = 0.5f * D;
+    vset(c, 6, cx - half_d);
+    vset(c, 5, cx + half_d);
+    vset(c, 4, cy - half_d);
+    vset(c, 2, cy + half_d);
+    vset(c, 17, D);
+    vset(c, 16, D);
+
+    if (should_log) {
+        LOG("[totk] shadow snap: cascade %llx W=%u raw=%.1fx%.1f -> D=%.1f m (texel=%.3f m)\n",
+            (unsigned long long)ptr, W, w, h, D, texel);
+    }
+    return 0;
 }
 static int fix_game_fxaa(Cpu *c) {  // strb w9, [x0, #0x18c]
     int shadow, fxaa;
@@ -502,43 +664,108 @@ static int fix_game_fxaa(Cpu *c) {  // strb w9, [x0, #0x18c]
     *(uint8_t *)(uintptr_t)(c->x[0] + 0x18c) = 0;
     return 3;
 }
-// The game's near plane also applies when collision pushes the camera against Link
-// or a wall. Keeping the world default at 0.45 m boosts D32_SFLOAT depth precision 4.5x
-// to reduce distant terrain Z-fighting while staying safely inside camera wall/head clearance (~0.50 m).
-// LARECOMP_NEAR_MIN overrides this (0 = guest 0.10 m); LARECOMP_NEAR_ZOOM sets narrow-FOV target.
+// Distance-aware near plane: keep Switch 0.10 m when the camera is close to Link or pushed against a wall
+// (cam_dist <= dist_lo) so close geometry never clips; on 20:9 (aspect ~2.20, fovy 50 deg) the frustum corner
+// sits at ~1.51x near from cam_pos, so keep default 3rd-person near_far=0.22 m (corner 0.33 m < TOTK ~0.35 m
+// camera collision sphere), near_zoom=0.40 m for narrow-FOV aim, and raise to near_scope=1.20 m in 1st-person
+// Purah Pad Scope (telephoto corner ~1.09x near, Link hidden) for 12x D32_SFLOAT depth precision.
+// Switches: LARECOMP_NEAR_MIN=<m> (0: off, default 0.22), LARECOMP_NEAR_ZOOM=<m> (default 0.40),
+//           LARECOMP_NEAR_SCOPE=<m> (default 1.20), LARECOMP_NEAR_SKY=<m> (default 0.90),
+//           LARECOMP_NEAR_DIST_LO=<m> (default 2.40), LARECOMP_NEAR_DIST_HI=<m> (default 3.80),
+//           LARECOMP_NEAR_SKY_LO=<m> (default 5.00), LARECOMP_NEAR_SKY_HI=<m> (default 7.50).
 bool rt_in_cutscene(void);   // nvn/objects.c
 bool widescreen_talk(void);  // hle/widescreen.c
+bool widescreen_in_scope(void);
 static int fix_near_plane(Cpu *c) {  // ldr s0, [x19, #0x134]
-    static float near_min = -1.0f, near_zoom = -1.0f;
-    if (near_min < 0.0f) {
+    static float near_far = -1.0f, near_zoom = -1.0f, near_scope = -1.0f, near_sky = -1.0f;
+    static float dist_lo = -1.0f, dist_hi = -1.0f, sky_lo = -1.0f, sky_hi = -1.0f;
+    if (near_far < 0.0f) {
         const char *e = getenv("LARECOMP_NEAR_MIN");
-        near_min = e ? (float)atof(e) : 0.45f;
+        near_far = e ? (float)atof(e) : 0.22f;
         const char *ez = getenv("LARECOMP_NEAR_ZOOM");
-        near_zoom = ez ? (float)atof(ez) : 0.65f;
-        if (near_zoom < near_min) near_zoom = near_min;
+        near_zoom = ez ? (float)atof(ez) : 0.40f;
+        if (near_zoom < near_far) near_zoom = near_far;
+        const char *es = getenv("LARECOMP_NEAR_SCOPE");
+        near_scope = es ? (float)atof(es) : 1.20f;
+        if (near_scope < near_far) near_scope = near_far;
+        const char *ek = getenv("LARECOMP_NEAR_SKY");
+        near_sky = ek ? (float)atof(ek) : 0.90f;
+        if (near_sky < near_far) near_sky = near_far;
+        const char *elo = getenv("LARECOMP_NEAR_DIST_LO");
+        dist_lo = elo ? (float)atof(elo) : 2.40f;
+        const char *ehi = getenv("LARECOMP_NEAR_DIST_HI");
+        dist_hi = ehi ? (float)atof(ehi) : 3.80f;
+        if (dist_hi < dist_lo) dist_hi = dist_lo;
+        const char *klo = getenv("LARECOMP_NEAR_SKY_LO");
+        sky_lo = klo ? (float)atof(klo) : 5.00f;
+        const char *khi = getenv("LARECOMP_NEAR_SKY_HI");
+        sky_hi = khi ? (float)atof(khi) : 7.50f;
+        if (sky_hi < sky_lo) sky_hi = sky_lo;
     }
-    if (near_min <= 0.0f) return 0;
+    if (near_far <= 0.0f) return 0;
     float near_v, far_v, fovy;
     memcpy(&near_v, (const void *)(uintptr_t)(c->x[19] + 0x134), 4);
     memcpy(&far_v, (const void *)(uintptr_t)(c->x[19] + 0x138), 4);
     memcpy(&fovy, (const void *)(uintptr_t)(c->x[19] + 0x13c), 4);
+    float near_cap = fmaxf(fmaxf(near_scope, near_zoom), near_sky);
     // Guard: only touch 3D world cameras (far >= 1000 m, standard near ~0.1 m, valid perspective fovy)
-    if (!(far_v >= 1000.0f && near_v >= 0.04f && near_v < near_zoom && fovy > 0.05f && fovy < 2.5f)) return 0;
-    if (widescreen_talk() || rt_in_cutscene() || fovy < 0.42f) return 0;  // keep Switch 0.10 m near plane in dialogue, cutscenes & telephoto shots (prevents DOF CoC glitches)
-    float target = near_min;
-    if (fovy < 0.55f && near_zoom > near_min) {
-        float t = (0.55f - fovy) / 0.13f;
-        if (t > 1.0f) t = 1.0f;
-        t = t * t * (3.0f - 2.0f * t);
-        target = near_min + (near_zoom - near_min) * t;
+    if (!(far_v >= 1000.0f && near_v >= 0.04f && near_v < near_cap && fovy > 0.05f && fovy < 2.5f)) return 0;
+    if (widescreen_talk()) return 0;  // keep Switch 0.10 m near plane in dialogue
+    bool in_cut = rt_in_cutscene();
+    bool in_scope = widescreen_in_scope();
+    float target = 0.0f;
+    float cam_dist = 0.0f;
+    if (in_scope) {
+        if (in_cut) return 0;
+        target = near_scope;
+    } else {
+        if (fovy < 0.42f) return 0;
+        uint64_t wrap = 0, cam = 0;
+        if (!rt_in_guest(c->x[19] + 0x18, 8)) return 0;
+        memcpy(&wrap, (const void *)(uintptr_t)(c->x[19] + 0x18), 8);
+        if (!wrap || !rt_in_guest(wrap + 8, 8)) return 0;
+        memcpy(&cam, (const void *)(uintptr_t)(wrap + 8), 8);
+        if (!cam || !rt_in_guest(cam + 0x38, 24)) return 0;
+        float pos[3], at[3];
+        memcpy(pos, (const void *)(uintptr_t)(cam + 0x38), 12);
+        memcpy(at,  (const void *)(uintptr_t)(cam + 0x44), 12);
+        float dx = pos[0] - at[0], dy = pos[1] - at[1], dz = pos[2] - at[2];
+        cam_dist = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (!isfinite(cam_dist) || cam_dist <= 0.05f || cam_dist > 500.0f) return 0;
+        if (in_cut) {
+            // Wide aerial/dive cutscenes (e.g. Opening Sky Dive): suppress distant island Z-fighting safely
+            if (cam_dist < 5.50f || far_v < 10000.0f || near_sky <= near_far) return 0;
+            float tk = (cam_dist >= 8.50f) ? 1.0f : (cam_dist - 5.50f) / 3.0f;
+            tk = tk * tk * (3.0f - 2.0f * tk);
+            target = near_v + (near_sky - near_v) * tk;
+        } else {
+            if (cam_dist <= dist_lo) return 0;
+            float td = (cam_dist >= dist_hi || dist_hi <= dist_lo) ? 1.0f : (cam_dist - dist_lo) / (dist_hi - dist_lo);
+            td = td * td * (3.0f - 2.0f * td);
+            target = near_v + (near_far - near_v) * td;
+            if (fovy < 0.55f && near_zoom > near_far && cam_dist >= 3.50f) {
+                float tz = (0.55f - fovy) / 0.13f;
+                if (tz > 1.0f) tz = 1.0f;
+                tz = tz * tz * (3.0f - 2.0f * tz);
+                float ztarget = near_far + (near_zoom - near_far) * tz;
+                target = near_v + (ztarget - near_v) * td;
+            }
+            if (cam_dist > sky_lo && near_sky > target) {
+                float ts = (cam_dist >= sky_hi || sky_hi <= sky_lo) ? 1.0f : (cam_dist - sky_lo) / (sky_hi - sky_lo);
+                ts = ts * ts * (3.0f - 2.0f * ts);
+                float starget = target + (near_sky - target) * ts;
+                if (starget > target) target = starget;
+            }
+        }
     }
-    if (near_v >= target) return 0;
+    if (near_v >= target - 0.005f) return 0;
     static int nlog;
     static float last_logged = -1.0f;
-    if (nlog < 8 && (last_logged < 0.0f || target - last_logged > 0.25f || last_logged - target > 0.25f)) {
+    if (nlog < 20 && (last_logged < 0.0f || target - last_logged > 0.15f || last_logged - target > 0.15f)) {
         nlog++;
         last_logged = target;
-        LOG("[totk] near plane %.2f -> %.2f m (far %.0f m, fovy %.1f deg)\n", near_v, target, far_v, fovy * 57.29578f);
+        LOG("[totk] near plane %.2f -> %.2f m (%s%.2f m, far %.0f m, fovy %.1f deg)\n",
+            near_v, target, in_scope ? "scope, dist " : (in_cut ? "cut_sky, dist " : "cam_dist "), cam_dist, far_v, fovy * 57.29578f);
     }
     vset(c, 0, target);
     return 3;
@@ -639,14 +866,119 @@ static int fix_point_shadows(Cpu *c) {  // ldr w1, [x0]
     c->x[1] = (uint32_t)n;
     return 3;
 }
-// Far-cascade shadow caster culling (main+0x683700: str s7, [x6, x7, lsl #2] for cascades 1..N-1).
-// Cascade 0 ([x8, #0xd50]) stays untouched so near-field shadows remain sharp; cascades >= 1 enforce
-// world-meter min-caster floors (~3 calls/f) so tiny/distant casters drop early without hurting visuals.
+extern uint64_t renderer_present_count(void);
+extern bool rt_in_cutscene(void);
+// Native dynamic shadow cascade c2/c3 temporal stagger (c0/c1 stay every frame, full shadows preserved).
+// Keeps matrix update (main+0xb3794), CPU cull/prep (main+0xc6608), and GPU slice clear+draw (main+0xf5bb8)
+// synchronized per DepthShadow object so stale slices keep exact world-locked shadow projections without flicker.
+static struct {
+    int inited, on, div_c2, div_c3;
+    uint64_t last_pf, warmup_left;
+    struct { uint64_t obj; uint32_t frame; uint8_t mask; } slots[8];
+} g_shadow_stagger;
+static void shadow_stagger_init(void) {
+    if (g_shadow_stagger.inited) return;
+    g_shadow_stagger.inited = 1;
+    const char *e = getenv("LARECOMP_SHADOW_STAGGER");
+    g_shadow_stagger.on = (e && *e) ? (atoi(e) != 0) : 0;  // opt-in only: causes 1-frame shadow flashes on stagger frames
+    const char *e2 = getenv("LARECOMP_SHADOW_STAGGER_C2");
+    const char *e3 = getenv("LARECOMP_SHADOW_STAGGER_C3");
+    int d2 = (e2 && *e2) ? atoi(e2) : 2;
+    int d3 = (e3 && *e3) ? atoi(e3) : 4;
+    if (d2 < 1) d2 = 1; else if (d2 > 8) d2 = 8;
+    if (d3 < 1) d3 = 1; else if (d3 > 8) d3 = 8;
+    g_shadow_stagger.div_c2 = d2;
+    g_shadow_stagger.div_c3 = d3;
+    g_shadow_stagger.warmup_left = 120;
+}
+static int shadow_stagger_slot(uint64_t obj, bool create) {
+    if (!obj) return -1;
+    int empty = -1;
+    for (int i = 0; i < 8; i++) {
+        uint64_t cur = __atomic_load_n(&g_shadow_stagger.slots[i].obj, __ATOMIC_RELAXED);
+        if (cur == obj) return i;
+        if (!cur && empty < 0) empty = i;
+    }
+    if (!create) return -1;
+    int idx = empty >= 0 ? empty : 0;
+    __atomic_store_n(&g_shadow_stagger.slots[idx].mask, 0x0Fu, __ATOMIC_RELEASE);
+    g_shadow_stagger.slots[idx].frame = 0;
+    __atomic_store_n(&g_shadow_stagger.slots[idx].obj, obj, __ATOMIC_RELEASE);
+    return idx;
+}
+static int fix_shadow_stagger_calc(Cpu *c) {  // main+0xb3794: ldr s0, [x19, #0x2c8] (loop x22 = 1..x20-1)
+    shadow_stagger_init();
+    if (!g_shadow_stagger.on || c->x[20] != 4) return 0;
+    // Check saved LR in frame (add x29, sp, #8 -> saved LR at x29+8) since 0xb3780 bl #0xc31a0 clobbered x30.
+    if (!c->x[29] || !rt_in_guest(c->x[29] + 8, 8)) return 0;
+    uint64_t caller_lr = 0;
+    memcpy(&caller_lr, (const void *)(uintptr_t)(c->x[29] + 8), 8);
+    if (caller_lr != MAIN_BASE + 0x0b3028ull) return 0;  // dynamic sun cascade pass only
+    uint64_t ci = c->x[22];
+    if (ci < 1 || ci > 3) return 0;
+    int idx = shadow_stagger_slot(c->x[19], ci == 1);
+    if (idx < 0) return 0;
+    if (ci == 1) {
+        uint64_t pf = renderer_present_count();
+        if (g_shadow_stagger.last_pf && pf > g_shadow_stagger.last_pf + 10)
+            g_shadow_stagger.warmup_left = 24;
+        g_shadow_stagger.last_pf = pf;
+        uint8_t mask = 0x0Fu;
+        if (rt_in_cutscene()) {
+            g_shadow_stagger.warmup_left = 12;
+        } else if (g_shadow_stagger.warmup_left > 0) {
+            g_shadow_stagger.warmup_left--;
+        } else {
+            uint32_t f = ++g_shadow_stagger.slots[idx].frame;
+            mask = 0x03u;
+            if ((f % (uint32_t)g_shadow_stagger.div_c2) == 0u) mask |= 0x04u;
+            if (((f + 1u) % (uint32_t)g_shadow_stagger.div_c3) == 0u) mask |= 0x08u;
+        }
+        __atomic_store_n(&g_shadow_stagger.slots[idx].mask, mask, __ATOMIC_RELEASE);
+        return 0;
+    }
+    uint8_t mask = __atomic_load_n(&g_shadow_stagger.slots[idx].mask, __ATOMIC_ACQUIRE);
+    if (mask & (1u << ci)) return 0;
+    static bool logged;
+    if (!logged) {
+        logged = true;
+        LOG("[totk] shadow cascade stagger active (c0/c1=1/1, c2=1/%d, c3=1/%d; full shadows preserved)\n",
+            g_shadow_stagger.div_c2, g_shadow_stagger.div_c3);
+    }
+    return 1;  // jump to main+0xb37d0 (skip 0xc31a0 matrix calc, freeze cascade VP)
+}
+static int fix_shadow_stagger_cull(Cpu *c) {  // main+0xc6608: mov x0, x20 (loop x21 = 1..4)
+    if (!g_shadow_stagger.on) return 0;
+    uint64_t pass_idx = c->x[21];
+    if (pass_idx != 3 && pass_idx != 4) return 0;
+    uint64_t obj = c->x[23];
+    if (!obj || !rt_in_guest(obj + 0x228, 4)) return 0;
+    int32_t nc = 0;
+    memcpy(&nc, (const void *)(uintptr_t)(obj + 0x228), 4);
+    if (nc != 4) return 0;
+    int idx = shadow_stagger_slot(obj, false);
+    if (idx < 0) return 0;
+    uint64_t ci = pass_idx - 1;
+    uint8_t mask = __atomic_load_n(&g_shadow_stagger.slots[idx].mask, __ATOMIC_ACQUIRE);
+    return (mask & (1u << ci)) ? 0 : 1;  // skip bl #0xc6cb0 -> main+0xc6618
+}
+static int fix_shadow_stagger_draw(Cpu *c) {  // main+0xf5bb8: ldr w8, [x20, #0x360] (loop x21 = 0..3)
+    if (!g_shadow_stagger.on || c->x[26] != 4) return 0;
+    uint64_t ci = c->x[21];
+    if (ci != 2 && ci != 3) return 0;
+    int idx = shadow_stagger_slot(c->x[20], false);
+    if (idx < 0) return 0;
+    uint8_t mask = __atomic_load_n(&g_shadow_stagger.slots[idx].mask, __ATOMIC_ACQUIRE);
+    return (mask & (1u << ci)) ? 0 : 1;  // skip clear+draw -> main+0xf5cd4
+}
+// Far-cascade shadow caster culling (opt-in via LARECOMP_SHADOW_CULL_SCALE=<f>, default 0 = off).
+// [x8+0xd50+ci*4] is a normalized cascade cull ratio (0.0100 originally), so pushing it to 0.35..4.00
+// culls medium/distant tree shadows in cascades 1..3 and leaves a visible shadow bubble around Link.
 static int fix_shadow_cull_far(Cpu *c) {
     static float scale = -1.0f, floor_c[3];
     if (scale < 0.0f) {
         const char *e = getenv("LARECOMP_SHADOW_CULL_SCALE");
-        scale = e && *e ? (float)atof(e) : 1.0f;
+        scale = e && *e ? (float)atof(e) : 0.0f;
         const char *e1 = getenv("LARECOMP_SHADOW_CULL_C1");
         const char *e2 = getenv("LARECOMP_SHADOW_CULL_C2");
         const char *e3 = getenv("LARECOMP_SHADOW_CULL_C3");
@@ -668,7 +1000,6 @@ static int fix_shadow_cull_far(Cpu *c) {
     }
     return 3;  // skip original str s7 (do not mutate s7 across loop iterations)
 }
-extern uint64_t renderer_present_count(void);
 // Cubemap/LightProbe scheduler throttle (main+0x0bf360: ldrb w8, [x8, #0x530] before CubeMapMgr::calc).
 // Keeps full rate on boot/scene transitions, then steps every N frames (default 4) and clears CubeMapMgr
 // active bit 2 so both 64x64 face draws and the 145-pass filter mip chain skip together without backlog.
@@ -676,8 +1007,8 @@ static int fix_cubemap_throttle(Cpu *c) {
     static int div = -1;
     if (div < 0) {
         const char *e = getenv("LARECOMP_CUBEMAP_DIV");
-        div = e && *e ? atoi(e) : 4;
-        if (div > 16) div = 16;
+        div = e && *e ? atoi(e) : 12;
+        if (div > 24) div = 24;
     }
     if (div <= 1) return 0;
     uint8_t en = *(const uint8_t *)(uintptr_t)(c->x[8] + 0x530);
@@ -702,6 +1033,42 @@ static int fix_cubemap_throttle(Cpu *c) {
     if (!logged) {
         logged = true;
         LOG("[totk] cubemap/IBL scheduler throttled 1/%d (steady-state; boot warmup 180, gap warmup 48)\n", div);
+    }
+    return 3;
+}
+// Atmosphere scattering / Sky LUT scheduler throttle (main+0x760cc0: ldr w8, [x0, #0xa90] before
+// 0x760ec4 Bruneton precompute + 0x766090 sky/aerial LUT update). Both targets are persistent VRAM LUTs
+// already skipped by the game whenever dirty bits are clear; throttling steady-state ticks to 1/6
+// (~5-7 Hz, <0.04 deg sun movement per step) cuts Atmosphere LUT passes without quality loss.
+// Keeps 1/1 on boot (180f), load/scene gap (48f), cutscenes, and forced-rebuild bit 18 (0x40000).
+// Switch: LARECOMP_ATMO_DIV=<N> (default 6, <=1 to disable).
+static int fix_atmo_throttle(Cpu *c) {
+    static int div = -1;
+    if (div < 0) {
+        const char *e = getenv("LARECOMP_ATMO_DIV");
+        div = e && *e ? atoi(e) : 6;
+        if (div > 24) div = 24;
+    }
+    if (div <= 1 || !c->x[0] || (uint32_t)c->x[25] != 0) return 0;
+    uint32_t flags = *(const uint32_t *)(uintptr_t)(c->x[0] + 0xa90);
+    if (!(flags & 4u) || (flags & 0x40000u)) return 0;
+    static uint64_t last_mgr, last_pf, calls, warmup_left = 180;
+    uint64_t pf = renderer_present_count();
+    if (c->x[0] != last_mgr || (last_pf && pf > last_pf + 10)) warmup_left = 48;
+    last_mgr = c->x[0];
+    last_pf = pf;
+    if (warmup_left > 0) {
+        warmup_left--;
+        return 0;
+    }
+    if (rt_in_cutscene()) return 0;
+    calls++;
+    if ((calls % (uint64_t)div) == 0) return 0;
+    c->x[8] = 0;  // register-only: ccmp/b.eq at 0x760cc8/0x760ccc skips 0x760ec4 & 0x766090 cleanly
+    static bool logged;
+    if (!logged) {
+        logged = true;
+        LOG("[totk] atmosphere/sky LUT throttled 1/%d (steady-state; boot warmup 180, gap warmup 48)\n", div);
     }
     return 3;
 }
@@ -844,7 +1211,11 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {143, 0x7001ff04f4, 0, 0x1e211800, fix_aspect_view, "camera aspect (viewport)"},
     {143, 0x700253fbb0, 0, 0x1e211800, fix_aspect_view, "camera aspect (viewport)"},
     {143, 0x70002b036c, 0, 0x0f016681, fix_cooldown, "equipment-switch cooldown"},
+    {143, 0x7000683458, 0, 0x2d385bb1, fix_shadow_splits, "shadow cascade PSSM c0 split"},
     {143, 0x70006835a4, 0x7000683604, 0x1e38024b, fix_shadow_size, "shadow map size"},
+    {143, 0x70006836a8, 0, 0xb9006a51, fix_shadow_mode_c0, "shadow cascade 0 ortho mode"},
+    {143, 0x7000683724, 0, 0xb90068f8, fix_shadow_mode_cn, "shadow cascade 1-3 ortho mode"},
+    {143, 0x70000c40f0, 0, 0x71000b3f, fix_shadow_snap, "shadow cascade texel snap"},
     {143, 0x7000586944, 0, 0x39063009, fix_game_fxaa, "the game's FXAA"},
     {143, 0x7000628c20, 0, 0xbd413660, fix_near_plane, "render near plane"},
     {143, 0x7000628c30, 0, 0xbd413a60, fix_far_clamp, "render far plane"},
@@ -855,8 +1226,12 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {143, 0x7000b866b4, 0, 0xb9400001, fix_point_shadows, "point light shadow budget"},
     {143, 0x7000683700, 0, 0xbc2778c7, fix_shadow_cull_far, "far-cascade shadow caster cull threshold"},
     {143, 0x70000bf360, 0, 0x3954c108, fix_cubemap_throttle, "cubemap/IBL scheduler throttle"},
+    {143, 0x7000760cc0, 0, 0xb94a9008, fix_atmo_throttle, "atmosphere/sky LUT throttle"},
     {143, 0x70028fbc04, 0, 0x1e291800, fix_capture_pane_wide, "CapturePane 20:9 UV"},
     {143, 0x70001c030c, 0, 0x1e261946, fix_capture_pane_uv_wide, "CapturePane 20:9 UV (nn::ui2d)"},
+    {143, 0x70000b3794, 0x70000b37d0, 0xbd42ca60, fix_shadow_stagger_calc, "shadow cascade stagger (calc)"},
+    {143, 0x70000c6608, 0x70000c6618, 0xaa1403e0, fix_shadow_stagger_cull, "shadow cascade stagger (cull)"},
+    {143, 0x70000f5bb8, 0x70000f5cd4, 0xb9436288, fix_shadow_stagger_draw, "shadow cascade stagger (draw)"},
 };
 // The words around the shadow cap hooks, only checked (a different build stops the start, as a changed fix word does):
 // the cascade update's loads and stores of w15 / w16, and the point shadow pool's call.
@@ -875,6 +1250,16 @@ static const Guard guards[] = {
     {0x70028fbc28, 0x1e221922}, {0x70028fbc38, 0x1e201929},
     {0x70001c02ec, 0x2d454106}, {0x70001c0300, 0x1e2418c4}, {0x70001c0318, 0x1e301922},
     {0x70001c0324, 0x2d070be6}, {0x70001c0328, 0x1e2a1821},
+    {0x70006287bc, 0x2d074a91}, {0x70006287c8, 0x2d084a91}, {0x70006287d4, 0x2d094a91},
+    {0x7000628c14, 0xf9400e68}, {0x7000628c24, 0xf9400914}, {0x7000628ca4, 0xf9400e69}, {0x7000628ca8, 0xf9400529},
+    {0x70000b378c, 0x52800036}, {0x70000b3798, 0xeb1602bf}, {0x70000b37cc, 0x94003e75}, {0x70000b37d0, 0x910006d6}, {0x70000b37d4, 0xeb16029f},
+    {0x70000c65f4, 0xb9422ae8}, {0x70000c6604, 0x910006b5}, {0x70000c6614, 0x940001a7}, {0x70000c6618, 0xb9822ae8}, {0x70000c661c, 0xeb0802bf},
+    {0x70000f5bcc, 0x2a1503e2}, {0x70000f5be8, 0x94000072}, {0x70000f5c78, 0x97ffee9e}, {0x70000f5cd4, 0x396c1a88}, {0x70000f5ce4, 0x910006b5},
+    {0x70006836a0, 0xf941b492}, {0x70006836a4, 0x0a711dd1},
+    {0x7000683714, 0x0a7819d8}, {0x7000683720, 0x9b1668e7},
+    {0x70000c40e4, 0x1e2638b1}, {0x70000c40e8, 0x1e243850}, {0x70000c40fc, 0x7a400904}, {0x70000c417c, 0x36001bc8},
+    {0x7000683448, 0x1f101656}, {0x7000683454, 0x1e3528d5}, {0x7000683478, 0x1e363a58}, {0x700068347c, 0x1f175b17}, {0x7000683480, 0x2d394bb7},
+    {0x7000760cb8, 0xf9459680}, {0x7000760cbc, 0x7100033f}, {0x7000760cc4, 0x121e0108}, {0x7000760cc8, 0x7a400904}, {0x7000760ccc, 0x54000100},
 };
 int native_patch_c(Cpu *c, uint32_t i) { return fixes[i].fn(c); }
 

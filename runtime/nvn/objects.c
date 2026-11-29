@@ -2004,7 +2004,10 @@ void rt_render_opts(int *shadow, int *fxaa, float *far_cap) {
         e = getenv("LARECOMP_FAR_CLAMP");
         efc = e ? (float)atof(e) : -1;
     }
-    int s = es >= 0 ? es : g_settings.shadow_res, f = ef >= 0 ? ef : g_settings.game_fxaa;
+    int s = es >= 0 ? es : g_settings.shadow_res;
+    // With SGSR1 edge-directed upscaling, TOTK's internal full-screen FXAA softens fine edges and costs ~1.2 ms GPU;
+    // disable it by default when SGSR1 is active unless explicitly overridden via LARECOMP_GAME_FXAA=0/1.
+    int f = ef >= 0 ? ef : (g_settings.upscaler == UPSCALE_SGSR1 ? 0 : g_settings.game_fxaa);
     float fc = efc >= 0 ? efc : (float)g_settings.far_clip;
     if (s != 288 && s != 256) s = 0;
     static int ls = -1, lf = -1;

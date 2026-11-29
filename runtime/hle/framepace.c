@@ -256,7 +256,7 @@ static void thermal_res_sample(int thermal, float headroom) {
     static float hr_down = 0.82f, hr_up = 0.60f;
     static uint64_t last_change;
     if (on < 0) {
-        on = env_flag("LARECOMP_THERMAL_RES", true);
+        on = env_flag("LARECOMP_THERMAL_RES", false);  // opt-in: keep crisp scene res by default
         const char *e = getenv("LARECOMP_THERMAL_RES_HR");
         if (e) sscanf(e, "%f%*[,:]%f", &hr_down, &hr_up);
     }
@@ -362,16 +362,16 @@ void framepace_thermal_sample(int thermal, float headroom) {
 
     // Proactive multi-step governor (LARECOMP_THERMAL_STEP=1):
     //   level 0 (cool): full performance (user fps_mode, full ADPF/X925)
-    //   level 1 (warm): headroom >= 0.75 (or status >= warm_at / batt >= 38.2 C) -> 40/45 (mode 4) + ADPF backoff
-    //   level 2 (hot):  thermal >= 2 or batt >= 40.2 C or sustained Mode 4 <35 fps saturation while warm -> step down 40.6 -> 30.4 fps
-    //   level 3 (survival): sustained heat >= 41.8 C or ColorOS <22 fps clamp -> 30 fps cruise
+    //   level 1 (warm): headroom >= 0.75 (or status >= warm_at / batt >= 38.3 C) -> 40/45 (mode 4) + ADPF backoff
+    //   level 2 (hot):  thermal >= 2 or batt >= 39.0 C or sustained Mode 4 <35 fps saturation while warm -> step down 40.6 -> 30.4 fps
+    //   level 3 (survival): sustained heat >= 41.6 C or ColorOS <22 fps clamp -> 30 fps cruise
     static int hot_streak, hot3_streak, hot_need = -1, batt_warm_at = -1, batt_hot_at = -1, batt_cool_at = -1;
     if (hot_need < 0) {
         hot_need = getenv("LARECOMP_THERMAL_HOT_N") ? atoi(getenv("LARECOMP_THERMAL_HOT_N")) : 3;
         if (hot_need < 1) hot_need = 1;
-        batt_warm_at = getenv("LARECOMP_THERMAL_BATT_WARM_DC") ? atoi(getenv("LARECOMP_THERMAL_BATT_WARM_DC")) : 385;
-        batt_hot_at = getenv("LARECOMP_THERMAL_BATT_HOT_DC") ? atoi(getenv("LARECOMP_THERMAL_BATT_HOT_DC")) : 400;
-        batt_cool_at = getenv("LARECOMP_THERMAL_BATT_COOL_DC") ? atoi(getenv("LARECOMP_THERMAL_BATT_COOL_DC")) : 382;
+        batt_warm_at = getenv("LARECOMP_THERMAL_BATT_WARM_DC") ? atoi(getenv("LARECOMP_THERMAL_BATT_WARM_DC")) : 376;
+        batt_hot_at = getenv("LARECOMP_THERMAL_BATT_HOT_DC") ? atoi(getenv("LARECOMP_THERMAL_BATT_HOT_DC")) : 385;
+        batt_cool_at = getenv("LARECOMP_THERMAL_BATT_COOL_DC") ? atoi(getenv("LARECOMP_THERMAL_BATT_COOL_DC")) : 370;
     }
 #ifdef __ANDROID__
     int batt_dc = plat_batt_deci_c();
@@ -400,7 +400,8 @@ void framepace_thermal_sample(int thermal, float headroom) {
         cool = 0;
         if (lvl < 3) {
             __atomic_store_n(&g_thermal_level, 3, __ATOMIC_RELAXED);
-            if (!no30 && (g_settings.fps_mode == 0 || g_settings.fps_mode == 2 || g_settings.fps_mode == 4)) {
+            if (!no30 && (g_settings.fps_mode == 0 || g_settings.fps_mode == 2 || g_settings.fps_mode == 4 ||
+                          g_settings.fps_mode == 5)) {
                 if (!g_thermal_hot) g_thermal_saved = g_settings.fps_mode;
                 g_settings.fps_mode = 1;
                 g_thermal_applied = 1;
@@ -422,7 +423,8 @@ void framepace_thermal_sample(int thermal, float headroom) {
         cool = 0;
         if (lvl < 2) {
             __atomic_store_n(&g_thermal_level, 2, __ATOMIC_RELAXED);
-            if (!no30 && (g_settings.fps_mode == 0 || g_settings.fps_mode == 2 || g_settings.fps_mode == 4)) {
+            if (!no30 && (g_settings.fps_mode == 0 || g_settings.fps_mode == 2 || g_settings.fps_mode == 4 ||
+                          g_settings.fps_mode == 5)) {
                 if (!g_thermal_hot) g_thermal_saved = g_settings.fps_mode;
                 g_settings.fps_mode = 1;
                 g_thermal_applied = 1;
@@ -457,7 +459,7 @@ void framepace_thermal_sample(int thermal, float headroom) {
         } else if (lvl == 0) {
             cool = 0;
             __atomic_store_n(&g_thermal_level, 1, __ATOMIC_RELAXED);
-            if (!g_thermal_hot && (g_settings.fps_mode == 0 || g_settings.fps_mode == 2)) {
+            if (!g_thermal_hot && (g_settings.fps_mode == 0 || g_settings.fps_mode == 2 || g_settings.fps_mode == 5)) {
                 g_thermal_saved = g_settings.fps_mode;
                 g_settings.fps_mode = 4;
                 g_thermal_applied = 4;
@@ -491,8 +493,12 @@ void framepace_thermal_sample(int thermal, float headroom) {
 // cleanly step down to 30.43 FPS before ADPF slams X925 clocks; if already at lvl == 2 and FPS falls below 22,
 // escalate to lvl 3 survival mode (30 fps cruise + 1.0x res). LARECOMP_GPU_SAT_STEP=0: off.
 void framepace_gpu_sat_sample(double gpu_ms_per_frame, double fps) {
-    static int on = -1, streak, low_streak;
-    if (on < 0) on = !getenv("LARECOMP_GPU_SAT_STEP") || atoi(getenv("LARECOMP_GPU_SAT_STEP")) != 0;
+    static int on = -1, sat_batt_dc = -1, streak, low_streak;
+    if (on < 0) {
+        on = !getenv("LARECOMP_GPU_SAT_STEP") || atoi(getenv("LARECOMP_GPU_SAT_STEP")) != 0;
+        const char *be = getenv("LARECOMP_GPU_SAT_BATT_DC");
+        sat_batt_dc = be && *be ? atoi(be) : 365;
+    }
     if (!on) return;
     int fm = __atomic_load_n(&g_settings.fps_mode, __ATOMIC_RELAXED);
     int lvl = __atomic_load_n(&g_thermal_level, __ATOMIC_RELAXED);
@@ -509,7 +515,13 @@ void framepace_gpu_sat_sample(double gpu_ms_per_frame, double fps) {
     } else {
         low_streak = 0;
     }
-    if (fm != 4 || lvl >= 2 || (batt_dc > 0 ? batt_dc < 395 : lvl < 1)) {
+    extern bool rt_in_cutscene(void);
+    extern int g_present_interval;
+    if (rt_in_cutscene() || __atomic_load_n(&g_present_interval, __ATOMIC_RELAXED) >= 2) {
+        streak = 0;
+        return;
+    }
+    if (fm != 4 || lvl >= 2 || (batt_dc > 0 ? batt_dc < sat_batt_dc : lvl < 1)) {
         streak = 0;
         return;
     }

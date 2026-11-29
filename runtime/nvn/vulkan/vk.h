@@ -37,6 +37,22 @@ bool vk_prealloc_mali_heap(uint64_t *base_out, uint64_t *size_out);
 uint64_t vk_display_refresh_ns(void);
 void vk_aot_start(void);
 void vk_aot_save(void);
+typedef struct {
+    int phase;      // 0=idle, 1=aot_pipelines, 2=scanning_romfs, 3=compiling_romfs, 4=done
+    int done, total;
+    int built, skipped, failed;
+    bool finished;
+    char detail[128];
+} VkPrecompProgress;
+void vk_aot_progress(int *done, int *total, bool *finished);
+void vk_precomp_start(const char *root);
+void vk_precomp_cancel(void);
+void vk_precomp_progress(VkPrecompProgress *out);
+bool vk_precomp_done(void);
+bool vk_precomp_env_info(uint32_t *env_flags, uint64_t *trans_hash, uint64_t *mw_id_hash, bool *bda_on);
+int vk_precomp_translate_gfx(const uint8_t *vs_code, size_t vs_cmax, size_t vs_cbytes,
+                             const uint8_t *fs_code, size_t fs_cmax, size_t fs_cbytes, bool fs_early_z);
+int vk_precomp_translate_cs(const uint8_t *cs_code, size_t cs_cmax, size_t cs_skip);
 #endif
 const char *vk_fatal_hint(VkResult r);  // exec.c: what to change, after an out-of-memory error ("" none)
 #define VK_CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { if (r_ == VK_ERROR_DEVICE_LOST) vk_device_fault_report(); \
@@ -210,6 +226,7 @@ uint64_t vk_frame_counter(void);
 int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
 int vk_pages_changed_cached(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now,
                             uint32_t *cgen, uint32_t *cflags, bool *cvalid, bool allow_cached);
+uint32_t vk_pool_flush_seq(void);
 
 // ---- shaders / pipelines (shaders.c)
 VkShaderModule vk_compile_glsl(const char *src, int stage, const char *name);  // NULL on failure (logged)
