@@ -10,6 +10,44 @@
 
 **English** | [Português](README.pt-BR.md)
 
+## Measurements (Find X8, 29/11/2026)
+
+All on an OPPO Find X8 (Mali-G925-Immortalis MC12, driver `v1.r49p1-03bet0`, Vulkan 1.3.278, Android 17). The driver
+reports **no** `VK_EXT_external_memory_host` (`host import no`), so upstream's Mali host import (PR #100) doesn't apply
+here. Each run: 120 s from a save (`LARECOMP_SAVE_DIR`, a scratch copy per run), `LARECOMP_VK_PROF=1`, the first 40 s
+left out, cooled down between runs (battery < 36 °C, skin < 38 °C), screen recorded. The `[vk] t=...` lines give fps,
+GPU and CPU time per 2 s. Script: `android/out/pr5test/matrix.sh` (variant x save x repetition, alternating order).
+
+**Mali BDA unified heap** (upstream `main` 7be5131 + the heap; one binary, `LARECOMP_MALI_BDA_HEAP=0` = upstream):
+
+| Save | heap off (upstream) | heap on | CPU exec (ms/s) off → on |
+|---|---|---|---|
+| op_test_save (indoors) | 25.1 / 25.6 fps | 29.9 / 39.7 fps | 956 → 258-349 |
+| wall_A | 25.0 fps | 28.7 fps | 927 → 380 |
+| distance_A (run 3) | 27.6 fps | 29.8 / 29.8 fps | 938 → 466-577 |
+| grass (run 3) | 23.4 fps | 28.7 / 39.2 fps | 934 → 902-905 |
+| distance_A / grass (run 1) | 25.8 / 21.6 fps | 22.2 / 20.1 fps | GPU-bound: slower that run |
+
+GPU memory drops 200-480 MB with the heap on. The spread between sessions is large (distance_A heap off: 25.8, 17.5 and
+27.6 fps in three sessions), so these are directions, not final numbers; the heap is opt-in for that reason.
+
+**Crashes seen during these runs** (3 of 36 runs, heap on and off alike, ~20 s in): inside `libGLES_mali.so` at
+submission (`abort` from the driver under `vk_submit_extra`; a null read deeper in the driver), one `vkWaitSemaphores:
+device lost`, and once `FORTIFY: pthread_mutex_destroy called on a destroyed mutex`. That's with dynamic rendering
+(before upstream's classic render passes on Mali), the same family as upstream's `begin_pass` crash (#90, #88).
+
+**Host tests** (x86-64 PC and the Find X8):
+
+- `tools/test_tegra_copy.c` (PR #107): the 4-sector GOB copy against the previous loop, 12,960 cases (bpb 1-16, block
+  height 1-32 GOBs, depth 1-4, widths not multiple of 64, both directions): 0 mismatches. 2048x2048 RGBA8 on the PC:
+  block → linear 1.89 vs 3.19 ms, linear → block 2.11 vs 2.77 ms.
+- `tests/test_bc1_astc_fast.c` (BC1 → ASTC 4x4): bit-identical to the previous encoder on 4M random blocks, 168.6 vs
+  1913.1 ms on the PC (11.3x).
+- `tools/test_bcn_astc.c` (PR #112, 200k random blocks a format; max error out of 255): BC1 2; BC4 2 (9 with 0/255
+  endpoints); BC5 2 (smooth), 9 (one channel constant), **21** (random); BC3 RGB 5, alpha **45** (both varying). Random
+  blocks are a worst case; real TOTK textures haven't been measured yet, which is why BC3/BC5 aren't sent upstream.
+
+
 A native port of *The Legend of Zelda: Tears of the Kingdom* (Nintendo Switch, version **1.4.3**) for Android, in
 beta. This is **not emulation**: the game's own ARM64 code runs directly on your phone's CPU, the Switch's system
 is replaced by the runtime, and its graphics (NVN) are translated to Vulkan.
