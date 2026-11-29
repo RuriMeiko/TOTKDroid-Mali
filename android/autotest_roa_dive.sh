@@ -85,15 +85,16 @@ if [ ! -f "$SAVE_TAR" ]; then
     exit 2
 fi
 
-# Auto-detect local USB ADB vs SSH wireless ADB for OPPO Find X8 (<serial>)
-if adb -s <serial> get-state >/dev/null 2>&1; then
+# Auto-detect local USB ADB vs SSH wireless ADB for the Find X8 (FINDX8_SERIAL: its adb serial)
+FINDX8_SERIAL=${FINDX8_SERIAL:?set FINDX8_SERIAL to the phone's adb serial}
+if adb -s "$FINDX8_SERIAL" get-state >/dev/null 2>&1; then
     MODE=local
-    SERIAL=<serial>
+    SERIAL=$FINDX8_SERIAL
 else
     MODE=ssh
-    SERIAL=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$SSH_HOST" "$REMOTE_ADB devices" | awk '/<serial>/ && $2=="device"{print $1; exit}' | tr -d '\r')
+    SERIAL=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$SSH_HOST" "$REMOTE_ADB devices" | awk -v s="$FINDX8_SERIAL" '$1==s && $2=="device"{print $1; exit}' | tr -d '\r')
     if [ -z "$SERIAL" ]; then
-        echo "ABORT: Find X8 (<serial>) not attached locally or via SSH ($SSH_HOST)"
+        echo "ABORT: Find X8 ($FINDX8_SERIAL) not attached locally or via SSH ($SSH_HOST)"
         exit 44
     fi
 fi

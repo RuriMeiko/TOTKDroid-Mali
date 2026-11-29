@@ -25,7 +25,7 @@ DEFAULT_HOTLIB=android/totkrecompandroid/app/build/intermediates/stripped_native
 DEFAULT_APK=android/out/totk-dev-hydrogen-w4.apk
 
 resolve_adb_mode() {
-    if [ -n "$ADB_CONNECT" ] && [ "$ADB_SERIAL" = "<serial>" ]; then
+    if [ -n "$ADB_CONNECT" ] && [ "$ADB_SERIAL" = "${FINDX8_SERIAL:-}" ]; then
         ADB_SERIAL="$ADB_CONNECT"
     fi
     if [ "$ADB_MODE" = "local" ] || [ "$ADB_MODE" = "ssh" ]; then
