@@ -1,4 +1,12 @@
-# TOTKDroid
+# TOTKDroid for Mali
+
+> [!NOTE]
+> **This is a Mali-focused fork** of [mamcjr/TOTKDroid](https://github.com/mamcjr/TOTKDroid), tuned on an OPPO Find X8
+> (Dimensity 9400, Mali-G925-Immortalis MC12, ARM driver r49p1). It carries the Mali work that isn't (yet) upstream:
+> the BDA unified heap, shader / pipeline precompile before the game starts, frame pacing at 40 fps on 120 Hz screens,
+> thermal (ADPF) handling for long sessions, and the text / menu / scenery flicker fixes. The pieces are being sent
+> upstream as separate pull requests; the original project, its credits and its releases are at
+> [mamcjr/TOTKDroid](https://github.com/mamcjr/TOTKDroid). Notes on this fork: [docs/FINDX8_WIKI.md](docs/FINDX8_WIKI.md).
 
 **English** | [Português](README.pt-BR.md)
 
