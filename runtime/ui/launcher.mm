@@ -66,7 +66,18 @@ void vk_imgui_backend_shutdown(void);
 uint64_t vk_imgui_texture_rgba(const void *rgba, int w, int h);
 #endif
 #ifdef __ANDROID__
+typedef struct {
+    int phase;
+    int done, total;
+    int built, skipped, failed;
+    bool finished;
+    char detail[128];
+} VkPrecompProgress;
 bool vk_prealloc_mali_heap(uint64_t *base_out, uint64_t *size_out);
+void vk_precomp_start(const char *root);
+void vk_precomp_cancel(void);
+void vk_precomp_progress(VkPrecompProgress *out);
+bool vk_precomp_done(void);
 #endif
 }
 #ifdef __APPLE__
@@ -1420,7 +1431,7 @@ static void load_background(GpuDevice dev) {
 
 // ------------------------------------------------------------------ screen
 static ImFont *g_font_title, *g_font_menu, *g_font_small;
-enum Page { MAIN, SETTINGS, SETUP };  // SETTINGS: the in-game menu's tabs (runtime/ui/menu.mm)
+enum Page { MAIN, SETTINGS, SETUP, PRECOMPILE };  // SETTINGS: the in-game menu's tabs (runtime/ui/menu.mm)
 static int g_refocus = MAIN;  // back on the main page: select the item of the page we came from (controllers)
 
 // A big menu line: gold + a marker when focused / hovered (keyboard, gamepad or mouse), grey when disabled
@@ -2562,6 +2573,16 @@ extern "C" void launcher_run(const char *root) {
     const char *ap = getenv("LARECOMP_LAUNCHER_AUTOPLAY");
     auto trigger_play = [&]() {
 #ifdef __ANDROID__
+        const char *pe = getenv("LARECOMP_PRECOMP_UI");
+        bool precomp_ui = !pe || atoi(pe) != 0;
+        if (!shot_at && precomp_ui) {
+            settings_save();
+            uint64_t hb = 0, hs = 0;
+            vk_prealloc_mali_heap(&hb, &hs);
+            vk_precomp_start(g_root.c_str());
+            page = PRECOMPILE;
+            return;
+        }
         uint64_t hb = 0, hs = 0;
         vk_prealloc_mali_heap(&hb, &hs);
 #endif
@@ -2873,6 +2894,68 @@ extern "C" void launcher_run(const char *root) {
                     settings_save();
                     page = MAIN, g_refocus = SETTINGS;
                 }
+            } else if (page == PRECOMPILE) {
+#ifdef __ANDROID__
+                VkPrecompProgress pr = {};
+                vk_precomp_progress(&pr);
+                float sc = ds.y / 1080.0f;
+                ImDrawList *fg = ImGui::GetForegroundDrawList();
+                ImVec2 o = ImGui::GetMainViewport()->Pos;
+                fg->AddRectFilled(o, ImVec2(o.x + ds.x, o.y + ds.y), IM_COL32(0, 0, 0, 155));
+
+                float cw = fminf(ds.x * 0.72f, 920.0f * sc);
+                float tfs = g_font_menu->FontSize * 0.68f, sfs = g_font_small->FontSize * 0.85f;
+                const char *head = pr.phase <= 1 ? "Loading Shader Pipelines..."
+                                 : pr.phase == 2 ? "Scanning Game Shaders..."
+                                 : pr.phase == 3 ? "Compiling Shaders (One-Time Setup)..."
+                                                 : "Starting Game...";
+                ImVec2 hsz = g_font_menu->CalcTextSizeA(tfs, FLT_MAX, 0, head);
+                float ch = 220.0f * sc;
+                ImVec2 a(o.x + (ds.x - cw) * 0.5f, o.y + ds.y - ch - 72.0f * sc);
+                ImVec2 b(a.x + cw, a.y + ch);
+                fg->AddRectFilled(a, b, IM_COL32(15, 23, 20, 245), 14.0f * sc);
+                fg->AddRect(a, b, IM_COL32(236, 194, 84, 150), 14.0f * sc, 0, 1.5f * sc);
+                fg->AddText(g_font_menu, tfs, ImVec2(a.x + 36.0f * sc, a.y + 26.0f * sc), IM_COL32(236, 194, 84, 255), head);
+
+                float frac = pr.total > 0 ? fminf(1.0f, fmaxf(0.0f, (float)pr.done / (float)pr.total)) : (pr.phase >= 4 ? 1.0f : 0.0f);
+                char pct[32];
+                snprintf(pct, sizeof pct, "%d%%", (int)(frac * 100.0f + 0.5f));
+                ImVec2 psz = g_font_small->CalcTextSizeA(sfs, FLT_MAX, 0, pct);
+                fg->AddText(g_font_small, sfs, ImVec2(b.x - 36.0f * sc - psz.x, a.y + 26.0f * sc + (hsz.y - psz.y) * 0.5f),
+                            IM_COL32(236, 194, 84, 255), pct);
+
+                float bar_y = a.y + 26.0f * sc + hsz.y + 22.0f * sc;
+                ImVec2 ba(a.x + 36.0f * sc, bar_y), bb(b.x - 36.0f * sc, bar_y + 22.0f * sc);
+                fg->AddRectFilled(ba, bb, IM_COL32(255, 255, 255, 25), 11.0f * sc);
+                if (frac > 0.0f) {
+                    ImVec2 bf(ba.x + fmaxf(22.0f * sc, (bb.x - ba.x) * frac), bb.y);
+                    fg->AddRectFilledMultiColor(ba, bf, IM_COL32(215, 168, 62, 255), IM_COL32(246, 214, 114, 255),
+                                                IM_COL32(246, 214, 114, 255), IM_COL32(215, 168, 62, 255));
+                }
+
+                char sub[256];
+                if (pr.phase <= 1) snprintf(sub, sizeof sub, "%d / %d pipelines ready", pr.done, pr.total);
+                else if (pr.phase == 3) snprintf(sub, sizeof sub, "%s  ·  %d compiled  ·  %d cached", pr.detail, pr.built, pr.skipped);
+                else snprintf(sub, sizeof sub, "%s", pr.detail);
+                fg->AddText(g_font_small, sfs, ImVec2(ba.x, bb.y + 20.0f * sc), IM_COL32(220, 216, 205, 235), sub);
+
+                // Skip button (touch or B / Esc)
+                float sw = 128.0f * sc, sh = 42.0f * sc;
+                ImVec2 sa(b.x - 36.0f * sc - sw, b.y - 22.0f * sc - sh), sb(b.x - 36.0f * sc, b.y - 22.0f * sc);
+                ImGui::SetCursorScreenPos(sa);
+                bool skip = ImGui::InvisibleButton("##precomp_skip", ImVec2(sw, sh));
+                bool shot = ImGui::IsItemHovered();
+                fg->AddRectFilled(sa, sb, shot ? IM_COL32(236, 194, 84, 55) : IM_COL32(255, 255, 255, 18), 8.0f * sc);
+                fg->AddRect(sa, sb, IM_COL32(236, 194, 84, 130), 8.0f * sc, 0, 1.2f * sc);
+                ImVec2 ssz = g_font_small->CalcTextSizeA(sfs, FLT_MAX, 0, "Skip");
+                fg->AddText(g_font_small, sfs, ImVec2(sa.x + (sw - ssz.x) * 0.5f, sa.y + (sh - ssz.y) * 0.5f),
+                            IM_COL32(236, 194, 84, 255), "Skip");
+                if (skip || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+                    vk_precomp_cancel();
+                if (vk_precomp_done()) play = true;
+#else
+                play = true;
+#endif
             } else {
                 // SETUP: the game files, full screen like Settings (option rows: runtime/ui/option_rows.h) - choose the
                 // folder with the game files, set up; once set up, delete. Each row's explanation under its name.
