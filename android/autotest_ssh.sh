@@ -9,10 +9,10 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-SSH_HOST=${SSH_HOST:-rurimeiko@100.117.57.37}
+SSH_HOST=${SSH_HOST:-<user>@<host>}
 ADB_BIN=${ADB_BIN:-'$HOME/.local/opt/scrcpy/adb'}
 LOCAL_ADB=${LOCAL_ADB:-adb}
-ADB_SERIAL=${ADB_SERIAL:-856D59B6DAEIKZV8}
+ADB_SERIAL=${ADB_SERIAL:-$(adb get-serialno)}
 ADB_CONNECT=${ADB_CONNECT:-}
 ADB_MODE=${ADB_MODE:-auto}
 PKG=${PKG:-com.totkrecompandroid.dev}
@@ -25,7 +25,7 @@ DEFAULT_HOTLIB=android/totkrecompandroid/app/build/intermediates/stripped_native
 DEFAULT_APK=android/out/totk-dev-hydrogen-w4.apk
 
 resolve_adb_mode() {
-    if [ -n "$ADB_CONNECT" ] && [ "$ADB_SERIAL" = "856D59B6DAEIKZV8" ]; then
+    if [ -n "$ADB_CONNECT" ] && [ "$ADB_SERIAL" = "<serial>" ]; then
         ADB_SERIAL="$ADB_CONNECT"
     fi
     if [ "$ADB_MODE" = "local" ] || [ "$ADB_MODE" = "ssh" ]; then

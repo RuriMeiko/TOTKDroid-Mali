@@ -9,7 +9,7 @@
 
 | Hạng mục | Thông số thực tế (OPPO Find X8 `CPH2651`) |
 |---|---|
-| **OS / ADB** | ColorOS Android 17 (API 37), ADB local USB `856D59B6DAEIKZV8` |
+| **OS / ADB** | ColorOS Android 17 (API 37), ADB local USB `<serial>` |
 | **SoC / CPU** | MediaTek Dimensity 9400 (`MT6991`): 1× Cortex-X925 (`3.63 GHz`), 3× Cortex-X4 (`3.3 GHz`), 4× Cortex-A720 (`2.4 GHz`) |
 | **GPU / Driver** | ARM **Mali-G925-Immortalis MC12**, Vulkan 1.3.278, driver `v1.r49p1-03bet0` |
 | **RAM / Heap** | 16 GB RAM, Mali BDA unified heap `2176 MB` (`type 1`, `HOST_CACHED` **non-coherent**, explicit flush+inv, atom 64B) |

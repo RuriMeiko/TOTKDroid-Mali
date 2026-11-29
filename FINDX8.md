@@ -8,7 +8,7 @@
 
 - OPPO Find X8 **CPH2651**, ColorOS Android 17, **Dimensity 9400 (MT6991)**.
 - GPU **Mali-G925-Immortalis MC12**, driver **r49p1**. 16 GB RAM, màn 120 Hz.
-- adb serial `856D59B6DAEIKZV8`.
+- adb serial `<serial>`.
 - **Nút thắt = GPU + băng thông bộ nhớ**, KHÔNG phải CPU (đợi GPU ít hơn không làm tăng fps).
 - Mali **không có host import / placed memory** → bộ nhớ global của shader phải đi qua copy CPU
   (gcopy) + arena 128 MB (gres) + danh sách write-back (gc_back). Đây là chi phí lớn.
@@ -130,7 +130,7 @@ Gemini **SAI** ở các điểm (đã kiểm chứng trên máy thật):
 
 ## 9. Lưu ý môi trường hiện tại
 
-- **Điện thoại đang rút dây (unplugged)**; khi cắm lại qua máy phụ `rurimeiko@100.117.57.37` (adb `~/.local/opt/scrcpy/adb`, serial `856D59B6DAEIKZV8`), dùng `android/autotest_ssh.sh` (`ADB_MODE=auto` tự chọn USB local / wireless `ip:port` / SSH).
+- **Điện thoại đang rút dây (unplugged)**; khi cắm lại qua máy phụ `<user>@<host>` (adb `~/.local/opt/scrcpy/adb`, serial `<serial>`), dùng `android/autotest_ssh.sh` (`ADB_MODE=auto` tự chọn USB local / wireless `ip:port` / SSH).
 - Save mới nhất người chơi: đã backup an toàn tại `android/out/user_postintro_save_SAFE/` và `android/out/totk_save_postintro_SAFE.zip` (`1,293,646` B); bản save trên máy đã được restore sạch từ `SAFE` trước khi rút cáp.
 - (Ngoài lề, không liên quan game) Đã dựng sync 19 profile Chrome từ máy phụ về máy này, timer
   `chrome-sync.timer` mỗi giờ — xem memory `totkdroid-findx8.md`.
@@ -163,7 +163,7 @@ Gemini **SAI** ở các điểm (đã kiểm chứng trên máy thật):
 ### 10.3 Zero-Touch Deployment & Offline Verification (Wave 4)
 
 - **Native Hot-Loader (`TOTKRecompAndroidActivity.java` `loadLibraries()`)**: Ở build debuggable (`FLAG_DEBUGGABLE`), nếu có `<code_cache>/hotlib/libmain.so` (không tắt bằng `--es no_hotlib 1` / `LARECOMP_NO_HOTLIB=1`), chuyển read-only (`setReadOnly()`, chuẩn Android 14+ DCL), nạp `SDL3`/`shaderc_shared` trước rồi `System.load()` trực tiếp `hotlib/libmain.so`, lỗi thì fallback sạch về `super.loadLibraries()`.
-- **Workflow `android/autotest_ssh.sh`** (chạy qua USB local, wireless `ADB_CONNECT=<ip>:<port>`, hoặc SSH `rurimeiko@100.117.57.37`, mặc định `RESTORE_SAFE=1`):
+- **Workflow `android/autotest_ssh.sh`** (chạy qua USB local, wireless `ADB_CONNECT=<ip>:<port>`, hoặc SSH `<user>@<host>`, mặc định `RESTORE_SAFE=1`):
   - Cài APK 1 lần + tự xóa `hotlib` cũ: `android/autotest_ssh.sh --install-apk android/out/totk-dev-hydrogen-w4.apk`
   - Đẩy `libmain.so` không cần cài lại APK (không hiện popup `InstallGuideActivity`): `android/autotest_ssh.sh --push-lib [path/to/libmain.so]` (và `--clear-lib` để quay về `.so` trong APK)
   - Đồng bộ save bench/SAFE, `totk_w3_crisp.ini`, `totk_trace_w2.txt`: `android/autotest_ssh.sh --sync-files`
@@ -261,7 +261,7 @@ Gemini **SAI** ở các điểm (đã kiểm chứng trên máy thật):
 
 ## 12. Đường Dẫn Quan Trọng & Lệnh Tái Hiện
 
-- **Thiết bị & kết nối:** OPPO Find X8 `CPH2651` (`856D59B6DAEIKZV8`), qua USB trực tiếp (`ADB_MODE=local`, `/usr/bin/adb` `37.0.1`) hoặc SSH `rurimeiko@100.117.57.37`.
+- **Thiết bị & kết nối:** OPPO Find X8 `CPH2651` (`<serial>`), qua USB trực tiếp (`ADB_MODE=local`, `/usr/bin/adb` `37.0.1`) hoặc SSH `<user>@<host>`.
 - **File an toàn (KHÔNG ghi đè):**
   - Save gốc post-intro: `/home/ruri-meiko/TOTKDroid/android/out/totk_save_postintro_SAFE.zip` (`1,293,646` B, sha256 `4ad8450927e13347236b22d8e4f00026b220a8e204c1802`), bản giải nén `/home/ruri-meiko/TOTKDroid/android/out/user_postintro_save_SAFE/`, trên máy `/sdcard/Download/totk_save_postintro_SAFE.zip`.
   - Input trace & Crisp INI: `/home/ruri-meiko/TOTKDroid/android/out/totk_trace_w2_SAFE.txt` (sha256 `5015cc1e89b45fdad52ffaafba81cac45692d914969c2a4a7e4cbd32d09979b3`), `/home/ruri-meiko/TOTKDroid/android/out/user_crisp.ini` (`sync_lag = 1`, `/sdcard/Download/totk_w3_crisp.ini`).

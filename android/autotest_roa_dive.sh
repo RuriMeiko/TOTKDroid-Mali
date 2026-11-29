@@ -23,7 +23,7 @@ TRACE_NAME="roa_dive_trace.txt"
 TRACE_DEV="$EXT/$TRACE_NAME"
 TRACE_HOST="$OUTDIR/$TRACE_NAME"
 SAVE_TAR="${SAVE_TAR:-$REPO_ROOT/android/out/findx8-wall-cloud-nr2u/user-save.tar}"
-SSH_HOST="${SSH_HOST:-rurimeiko@100.117.57.37}"
+SSH_HOST="${SSH_HOST:-<user>@<host>}"
 REMOTE_ADB='$HOME/.local/opt/scrcpy/adb'
 
 RUN_MODE="script"
@@ -85,15 +85,15 @@ if [ ! -f "$SAVE_TAR" ]; then
     exit 2
 fi
 
-# Auto-detect local USB ADB vs SSH wireless ADB for OPPO Find X8 (856D59B6DAEIKZV8)
-if adb -s 856D59B6DAEIKZV8 get-state >/dev/null 2>&1; then
+# Auto-detect local USB ADB vs SSH wireless ADB for OPPO Find X8 (<serial>)
+if adb -s <serial> get-state >/dev/null 2>&1; then
     MODE=local
-    SERIAL=856D59B6DAEIKZV8
+    SERIAL=<serial>
 else
     MODE=ssh
-    SERIAL=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$SSH_HOST" "$REMOTE_ADB devices" | awk '/856D59B6DAEIKZV8/ && $2=="device"{print $1; exit}' | tr -d '\r')
+    SERIAL=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$SSH_HOST" "$REMOTE_ADB devices" | awk '/<serial>/ && $2=="device"{print $1; exit}' | tr -d '\r')
     if [ -z "$SERIAL" ]; then
-        echo "ABORT: Find X8 (856D59B6DAEIKZV8) not attached locally or via SSH ($SSH_HOST)"
+        echo "ABORT: Find X8 (<serial>) not attached locally or via SSH ($SSH_HOST)"
         exit 44
     fi
 fi
