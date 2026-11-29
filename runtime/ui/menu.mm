@@ -16,6 +16,7 @@
 #include "i18n.h"
 #include "imgui.h"
 #include "option_rows.h"
+#include "ui_theme.h"
 #include "imgui_internal.h"  // (NavCursorVisible)
 #include "osk.h"
 #ifdef __APPLE__
@@ -72,6 +73,7 @@ extern "C" bool vk_fg_built(void);
 extern "C" void touch_controls_draw(ImVec2 display, ImFont *font);
 #endif
 static void set_open(bool open);
+extern "C" int nfp_reader_state(void);  // (services/nfp.c: the game looks for an amiibo)
 extern "C" void menu_test_open(void) {
     set_open(true);
     if (getenv("LARECOMP_MENU_TAB")) { extern int g_tab_request_ext; g_tab_request_ext = atoi(getenv("LARECOMP_MENU_TAB")); }
@@ -91,6 +93,8 @@ static void set_open(bool open) {
         static bool opened;  // the controller's cursor: the first tab (Controls) the first time this session, later the
         menu_tabs_focus(!opened);  // selected one
         opened = true;
+        extern int g_tab_request_ext;
+        if (nfp_reader_state() == 1) g_tab_request_ext = 8;  // (the game looks for an amiibo: Controls, amiibo on top)
     }
     else { settings_save(); osk_cancel(); g_text_busy = false; }
 }
@@ -288,6 +292,13 @@ void menu_apply_window_requests(void *win) {
         SDL_GetWindowSizeInPixels(w, &pw, &ph);
         g_screen_h_px = ph;
         g_screen_dp = SDL_GetDisplayContentScale(SDL_GetDisplayForWindow(w));
+        // the safe area (camera cutout, gesture bar) as fractions of the window: the menus keep their controls inside it
+        SDL_Rect safe;
+        int ww = 0, wh = 0;
+        SDL_GetWindowSize(w, &ww, &wh);
+        if (ww > 0 && wh > 0 && SDL_GetWindowSafeArea(w, &safe))
+            ui::set_insets((float)safe.x / ww, (float)safe.y / wh, (float)(ww - safe.x - safe.w) / ww,
+                           (float)(wh - safe.y - safe.h) / wh);
     }
     static bool text_input;
     bool want_text = capturing();
@@ -317,8 +328,9 @@ void menu_apply_window_requests(void *win) {
 }
 
 // ------------------------------------------------------------------ render thread
-static bool g_inited;
+static bool g_inited, g_init_failed;
 static bool g_drawn_frame;  // (menu_render drew the overlay last frame: menu_render_again)
+float g_menu_init_h;
 static ImGuiContext *g_ctx;  // ours: the start screen (back to it after a reboot) has its own context
 static ImFont *g_font, *g_font_big;
 ImFont *g_overlay_font;  // the performance overlay's (Android's Roboto, as Swap2-Native's): ui/perf_overlay.mm
@@ -397,6 +409,7 @@ static void init(id<MTLDevice> dev) {
 #else
 static void init(void) {
 #endif
+    extern float g_menu_init_h;  // (the target's height: the v2 fonts are baked for its density)
     IMGUI_CHECKVERSION();
     g_ctx = ImGui::CreateContext();
     ImGui::SetCurrentContext(g_ctx);
@@ -426,6 +439,7 @@ static void init(void) {
         i18n_merge_fonts(io.Fonts, 72);
     }
 #ifdef __ANDROID__
+    ui::add_fonts(io.Fonts, ui::px_per_dp(g_menu_init_h));  // (the menu's Karla faces: ui/ui_theme.mm)
     for (const char *p : {"/system/fonts/RobotoStatic-Regular.ttf", "/system/fonts/Roboto-Regular.ttf"}) {
         if (FILE *f = fopen(p, "rb")) fclose(f);
         else continue;
@@ -503,7 +517,13 @@ static bool choice(const char *label, int *value, const char *const *names, int 
     ImGui::SameLine(ImGui::GetContentRegionAvail().x * 0.45f);
     bool changed = false;
     ImGui::SetNextItemWidth(reserve > 0 ? -reserve : -1);
-    if (ImGui::BeginCombo("##c", tr(names[*value]))) {
+    // (the open list: taller, its scrollbar wide and its grab long enough for a finger, and it scrolls with a finger)
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, ImGui::GetFontSize() * 0.9f);
+    ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, ImGui::GetFontSize() * 2.0f);
+    bool open_list = ImGui::BeginCombo("##c", tr(names[*value]), ImGuiComboFlags_HeightLarge);
+    ImGui::PopStyleVar(2);
+    if (open_list) {
+        ui_touch_scroll();
         for (int i = 0; i < n; i++) {
             ImGui::PushID(i);  // (the shown names may repeat once translated)
             if (ImGui::Selectable(tr(names[i]), i == *value)) { *value = i; changed = true; }
@@ -540,6 +560,7 @@ extern "C" double output_scale_dynamic_factor(void);
 static void tab_display(void) {
     float scale = ImGui::GetFontSize() / 34;
     opt_begin("##video", scale);
+    opt_page("Video", "Adjust the picture and the performance on your device.");
     opt_section("Display");
     const char *aspects[] = {"Unlocked", "Original 16:9", "Stretched"};
     opt_choice("Aspect ratio", &g_settings.aspect, aspects, 3, ASPECT_UNLOCKED,
@@ -557,8 +578,16 @@ static void tab_display(void) {
     opt_toggle("Show FPS", &g_settings.show_fps, false,
                "Shows the performance overlay: the frame rate and how the phone is doing. Drag it with a finger to move it; "
                "double-tap it to switch compact / detailed.");
+    // (folded by default: nine rows under Show FPS crowded the page. The what-it-shows rows only for the detailed
+    // style - the compact line always shows the same five readings)
+    static bool overlay_open;
     if (g_settings.show_fps) {  // (ui/perf_overlay.mm; LASRecompAndroid's, with Swap2-Native's overlay's settings - BOTW's)
         opt_indent(1);
+        if (opt_action("Overlay settings", overlay_open ? "Hide" : "Show",
+                       "The overlay's style, size and opacity, and what the detailed style shows."))
+            overlay_open = !overlay_open;
+    }
+    if (g_settings.show_fps && overlay_open) {
         static const char *styles[] = {"Detailed", "Compact"};
         opt_choice("Overlay style", &g_settings.overlay_style, styles, 2, 0,
                    "Detailed: the GPU, frame rate and frame time with 48 s charts, CPU clock caps, temperatures, battery, "
@@ -579,13 +608,14 @@ static void tab_display(void) {
             {OVERLAY_BATTERY, "Battery and temperatures", "The SoC's and the battery's temperature, and the battery's level."},
             {OVERLAY_MEMORY, "Memory", "The game's memory (and its chart) and the phone's free memory."},
         };
-        for (const auto &it : items) {
-            bool on = (g_settings.overlay_items & it.bit) != 0;
-            if (opt_toggle(it.label, &on, true, it.desc))
-                g_settings.overlay_items = on ? g_settings.overlay_items | it.bit : g_settings.overlay_items & ~it.bit;
-        }
-        opt_indent(-1);
+        if (g_settings.overlay_style == 0)
+            for (const auto &it : items) {
+                bool on = (g_settings.overlay_items & it.bit) != 0;
+                if (opt_toggle(it.label, &on, true, it.desc))
+                    g_settings.overlay_items = on ? g_settings.overlay_items | it.bit : g_settings.overlay_items & ~it.bit;
+            }
     }
+    if (g_settings.show_fps) opt_indent(-1);
 #else
     opt_toggle("Show FPS", &g_settings.show_fps, false, "Shows the frame rate in the top right corner.");
 #endif
@@ -651,7 +681,7 @@ static void tab_display(void) {
                 snprintf(id, sizeof id, "%s%s%s", tr("Picks your Lossless.dll with Android's file picker and keeps a copy "
                          "in the app's own files, which the app can always read - for when it says it can't open the "
                          "file where you put it."), m.empty() ? "" : "\n\n", m.c_str());
-                if (opt_button("Import Lossless.dll", id)) launcher_pick_lsfg_dll();
+                if (opt_button("Import Lossless.dll", id, "Import")) launcher_pick_lsfg_dll();
             }
         }
     }
@@ -792,6 +822,14 @@ static void tab_display(void) {
                "The game starts its next frame while the GPU still finishes the last one: a few more fps. What the game reads "
                "back from the GPU then comes a frame late, and Link's legs can sink into the ground while he stands "
                "still. Turn it off if that bothers you. Applies at once.");
+    opt_toggle("Wait for shaders", &g_settings.shader_wait, false,
+               "On: a draw waits for its shader to be built - nothing flickers or pops in, but the game stops for a moment "
+               "when a new one is built. Off: it's skipped until its shader is ready - smoother, but scenery, grass or "
+               "shadows may be missing for a few frames. Applies the next time the game starts.");
+    opt_toggle("Pipeline prewarming", &g_settings.pipe_prewarm, false,
+               "Records the graphics pipelines used in the world and builds them on background workers while the game "
+               "loads, so fewer draws are skipped or wait when you enter the world. Off by default: in this game it helps little yet. Applies the next time "
+               "the game starts.");
     opt_toggle("32-bit shader math", &g_settings.shader_int32, false,
                "Translates the game's shaders with 32-bit address math, the path used for drivers without 64-bit "
                "integers (Adreno 6xx / 7xx and Mali stock drivers). Try it if lighting, grass or text are missing or wrong "
@@ -816,7 +854,10 @@ static void tab_display(void) {
         bool want = g_settings.low_ram < 0 ? autolow : g_settings.low_ram != 0;
         if (want != vk_low_ram() && !getenv("LARECOMP_LOW_RAM") &&
             opt_button("Restart to apply RAM saving", "Closes TOTKDroid and opens it again with the new setting. "
-                                                      "Progress since the game's last save is lost."))
+                                                      "Progress since the game's last save is lost.", "Restart"))
+            ImGui::OpenPopup("##ram_restart");
+        if (ui::confirm("##ram_restart", "Restart the app?", "TOTKDroid closes and opens again with the new setting. "
+                        "Progress since the game's last save is lost.", "Restart", true) == 1)
             launcher_restart_app();
     }
 #endif
@@ -825,6 +866,7 @@ static void tab_display(void) {
 
 static void tab_audio(void) {
     opt_begin("##audio", ImGui::GetFontSize() / 34);
+    opt_page("Audio", "The game's sound, its places and its cutscenes.");
     opt_section("Sound");
     float pct = roundf(g_settings.volume * 100);
     if (opt_slider("Volume", &pct, 0, 200, 5, 100, "%g%%",
@@ -841,46 +883,67 @@ static void tab_audio(void) {
 // since the last save is lost); B / Esc or Cancel backs out.
 extern "C" void rt_request_reboot(int kind);  // runtime/main.c (RT_REBOOT_TITLE = 2: the start screen)
 static void tab_quit(float scale, bool in_game) {
-    static int ask;  // 0: the two choices; 1: start screen?; 2: desktop?
-    if (ask && (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
-        ask = 0;
-    const char *lost = in_game ? tr("\n\nProgress since your last save is lost.") : "";
+    const char *lost = in_game ? tr(" Progress since your last save is lost.") : "";
     char d1[320], d2[320];
     snprintf(d1, sizeof d1, tr("Leaves the game and goes back to the TOTKDroid start screen.%s"), lost);
     snprintf(d2, sizeof d2, tr("Closes TOTKDroid.%s"), lost);
-#ifdef __ANDROID__
-    const char *quit_app = "Close app", *quit_app_yes = "Close app";
-    const char *quit_start = "Return to start", *quit_start_yes = "Return to start";
-#else
-    const char *quit_app = "Quit to Desktop", *quit_app_yes = "Yes, quit to Desktop";
-    const char *quit_start = "Quit to Start Screen", *quit_start_yes = "Yes, quit to Start Screen";
-#endif
     opt_begin("##quit", scale);
-    opt_section(ask ? "Confirm exit" : "Quit");
-    if (!ask) {
-        if (!in_game) opt_disable_next();  // (already on it)
-        if (opt_action(quit_start, "", in_game ? d1 : "You're on the start screen.")) ask = 1;
-        if (opt_action(quit_app, "", d2)) ask = 2;
-    } else {
-        if (opt_action(ask == 1 ? quit_start_yes : quit_app_yes, "", ask == 1 ? d1 : d2)) {
-            settings_save();
-            if (ask == 1) {
-                rt_request_reboot(2);
-                set_open(false);
-            } else {
-                SDL_Event q = {};
-                q.type = SDL_EVENT_QUIT;
-                SDL_PushEvent(&q);
-            }
-            ask = 0;
-        }
-        if (opt_action("Cancel", "", "Stays where you are.")) ask = 0;
-    }
+    opt_page("Quit", "Choose where to go.");
+    opt_section("Quit");
+    if (!in_game) opt_disable_next();  // (already on it)
+    if (opt_button("Return to start", in_game ? d1 : "You're on the start screen.", "Return", ui::Z_HOME))
+        ImGui::OpenPopup("##quit_start");
+    if (opt_button("Close app", d2, "Close", ui::Z_EXIT)) ImGui::OpenPopup("##quit_app");
     opt_end();
+    // (each asks first: progress since the last save is lost; Cancel, B or back keeps the game)
+    bool start = ui::confirm("##quit_start", "Return to the start screen?", d1, "Return to start", true) == 1;
+    bool app = ui::confirm("##quit_app", "Close TOTKDroid?", d2, "Close app", true) == 1;
+    if (start || app) {
+        settings_save();
+        if (start) {
+            rt_request_reboot(2);
+            set_open(false);
+        } else {
+            SDL_Event q = {};
+            q.type = SDL_EVENT_QUIT;
+            SDL_PushEvent(&q);
+        }
+    }
+}
+
+// amiibo (services/nfp.c, ported from BOTWRecomp): a figure picked here is "touched" on the game's virtual reader. At the
+// top of Controls while the game looks for one (the Purah Pad's amiibo ability: a second tap on the touch controls' power
+// opens the menu here), lower down otherwise.
+extern "C" int nfp_amiibo_count(void);
+extern "C" const char *nfp_amiibo_name(int i);
+extern "C" void nfp_touch(int i);
+extern "C" void nfp_lift(void);
+static void amiibo_section(int state) {
+    static int pick;
+    static std::vector<const char *> names;
+    if (names.empty())
+        for (int i = 0; i < nfp_amiibo_count(); i++) names.push_back(nfp_amiibo_name(i));
+    opt_section("amiibo");
+    if (!names.empty())
+        opt_choice("amiibo", &pick, names.data(), (int)names.size(), 0,
+                   state == 1 ? "The game is looking for an amiibo: pick one and touch it."
+                   : state == 2 ? "An amiibo is on the reader."
+                                : "Choose the amiibo ability on the Purah Pad (the ability wheel) and aim it, then open this "
+                                  "menu and touch an amiibo here. Each figure gives its items once a day, as on the Switch.");
+    if (state == 1 && opt_button("Touch the amiibo", "", "Touch")) {
+        nfp_touch(pick);
+        set_open(false);  // (back to the game, which reads it)
+    }
+    if (state == 2 && opt_button("Lift the amiibo", "", "Lift")) nfp_lift();
 }
 
 static void tab_about(void) {
-    header("System language");
+    float scale = ImGui::GetFontSize() / 34;
+    opt_begin("##controls", scale);
+    opt_page("Controls", "Touch, motion and the connected devices.");
+    int nfp_state = nfp_reader_state();
+    if (nfp_state) amiibo_section(nfp_state);
+    opt_section("System language");
     {
         // what the game is told the console's language is: its text follows this (runtime/settings.c)
         char autol[96];
@@ -888,42 +951,46 @@ static void tab_about(void) {
         const char *names[N_LANGUAGES];
         names[0] = autol;
         for (int i = 1; i < N_LANGUAGES; i++) names[i] = g_language_names[i];
-        if (choice("Language", &g_settings.language, names, N_LANGUAGES)) settings_save();
+        if (opt_choice("Language", &g_settings.language, names, N_LANGUAGES, 0,
+                       "The game's text language, as its own system setting, and the app's menus' too (Auto: the phone's). "
+                       "The game's text changes when the game restarts (Quit -> Title screen, then Play); the menus when "
+                       "the app starts again."))
+            settings_save();
     }
-    hint("The game's text language, as its own system setting, and the app's menus' too (Auto: the phone's). The game's "
-         "text changes when the game restarts (Quit -> Title screen, then Play); the menus when the app starts again.");
-    ImGui::Spacing();
-    header("Controls");
-    if (toggle("Motion controls", &g_settings.motion)) settings_save();  // (runtime/hle/motion.c)
-    hint("The phone's gyroscope - or a controller's that has one - aims the bow and the Purah Pad's camera and tilts "
-         "the shrines' motion puzzles, as the Switch's motion controls do. The game's own options can turn motion "
-         "aiming off.");
+    opt_section("Controls");
+    if (opt_toggle("Motion controls", &g_settings.motion, true,  // (runtime/hle/motion.c)
+                   "The phone's gyroscope - or a controller's that has one - aims the bow and the Purah Pad's camera and "
+                   "tilts the shrines' motion puzzles, as the Switch's motion controls do. The game's own options can turn "
+                   "motion aiming off."))
+        settings_save();
     {
         static const char *const sources[] = {"Auto", "Phone", "Controller"};
-        if (choice("Motion sensor", &g_settings.motion_source, sources, 3)) settings_save();  // (runtime/hle/motion.c)
+        if (opt_choice("Motion sensor", &g_settings.motion_source, sources, 3, 0,
+                       "Auto: a controller's gyroscope once it sends live readings, the phone's otherwise. Phone: always the "
+                       "phone's - for a controller that says it has a gyroscope but doesn't. Controller: only the controller's."))
+            settings_save();  // (runtime/hle/motion.c)
     }
-    hint("Auto: a controller's gyroscope once it sends live readings, the phone's otherwise. Phone: always the phone's - "
-         "for a controller that says it has a gyroscope but doesn't. Controller: only the controller's.");
-    if (toggle("Phone motion like the Switch's screen", &g_settings.motion_flat)) settings_save();  // (hle/motion.c, #211 #247)
-    hint("Off: the phone moves the aim as a controller would. On: as the Switch's own screen in handheld mode - try it if "
-         "tilting the phone turns the aim, and turning it tilts.");
+    if (opt_toggle("Phone motion like the Switch's screen", &g_settings.motion_flat, false,  // (hle/motion.c, #211 #247)
+                   "Off: the phone moves the aim as a controller would. On: as the Switch's own screen in handheld mode - "
+                   "try it if tilting the phone turns the aim, and turning it tilts."))
+        settings_save();
     if (g_settings.rumble < 0 || g_settings.rumble > 300) g_settings.rumble = 100;
     if (opt_int("Vibration", &g_settings.rumble, 0, 300, 25, 100, "%d%%",
                 "The game's rumble: on the controller's motors, or the phone's own vibrator without a controller. 0%: off."))
         settings_save();
-    ImGui::Spacing();
-    controls_bindings_draw(ImGui::GetFontSize() / 34);
-    ImGui::Spacing();
-    header("Menu");
+    if (!nfp_state) amiibo_section(0);
+    opt_group_end();
+    controls_bindings_draw(scale);
+    opt_section("Menu");
 #ifdef __ANDROID__
-    ImGui::TextUnformatted(tr("Open / close this menu:  the menu button on the screen, the back button, or the controller's "
-                              "Home / Xbox / PlayStation button, or Back + Start"));
-    ImGui::TextUnformatted(tr("Switch tabs:  L / R        Back:  B"));
+    opt_info("Open and close", "", "The menu button on the screen, the back button, or the controller's Home / Xbox / "
+                                   "PlayStation button, or Back + Start.");
+    opt_info("Controller", "", "L / R switch tabs; B goes back.");
 #else
-    ImGui::TextUnformatted("Open / close this menu:  F1, Esc, the controller's Home / Xbox / PlayStation button, or Back + Start");
-    ImGui::TextUnformatted("Switch tabs:  L / R  (Q / E)        Back:  B  (Esc)");
-    ImGui::TextUnformatted("Fullscreen:  F11 / Alt+Enter");
+    opt_info("Open and close", "", "F1, Esc, the controller's Home / Xbox / PlayStation button, or Back + Start.");
+    opt_info("Controller", "", "L / R (Q / E) switch tabs; B (Esc) goes back. Fullscreen: F11 / Alt+Enter.");
 #endif
+    opt_end();
 }
 
 // Reboot (runtime/main.c): the game is gone - menu and name dialog close; the ImGui context stays.
@@ -1054,91 +1121,6 @@ extern "C" int menu_keyboard_run(const char *prompt, const char *initial, int ma
 #ifdef __ANDROID__
 extern "C" void mods_tab_draw(float scale);  // ui/mods_tab.mm
 #endif
-#ifdef __ANDROID__
-// The Zonai menu's tab icons, drawn (r: half their size): files (a folder), video (a screen), audio (a speaker),
-// controls (two Joy-Con), mods (a box), quit (a door)
-static void settings_icon(ImDrawList *dl, int id, ImVec2 c, float r, ImU32 col, float scale) {
-    float t = fmaxf(1.5f, 2.2f * scale);
-    switch (id) {
-    case -1:
-        dl->AddRect(ImVec2(c.x - r, c.y - r * 0.55f), ImVec2(c.x + r, c.y + r * 0.75f), col, r * 0.12f, 0, t);
-        dl->AddLine(ImVec2(c.x - r, c.y - r * 0.55f), ImVec2(c.x - r * 0.75f, c.y - r * 0.85f), col, t);
-        dl->AddLine(ImVec2(c.x - r * 0.75f, c.y - r * 0.85f), ImVec2(c.x - r * 0.1f, c.y - r * 0.85f), col, t);
-        dl->AddLine(ImVec2(c.x - r * 0.1f, c.y - r * 0.85f), ImVec2(c.x + r * 0.1f, c.y - r * 0.55f), col, t);
-        break;
-    case 0:
-        dl->AddRect(ImVec2(c.x - r, c.y - r * 0.75f), ImVec2(c.x + r, c.y + r * 0.45f), col, r * 0.1f, 0, t);
-        dl->AddLine(ImVec2(c.x, c.y + r * 0.45f), ImVec2(c.x, c.y + r * 0.75f), col, t);
-        dl->AddLine(ImVec2(c.x - r * 0.45f, c.y + r * 0.8f), ImVec2(c.x + r * 0.45f, c.y + r * 0.8f), col, t);
-        break;
-    case 1: {
-        const ImVec2 sp[] = {{c.x - r, c.y - r * 0.3f}, {c.x - r * 0.55f, c.y - r * 0.3f}, {c.x - r * 0.05f, c.y - r * 0.75f},
-                             {c.x - r * 0.05f, c.y + r * 0.75f}, {c.x - r * 0.55f, c.y + r * 0.3f}, {c.x - r, c.y + r * 0.3f}};
-        dl->AddConvexPolyFilled(sp, 6, col);
-        dl->PathArcTo(ImVec2(c.x - r * 0.05f, c.y), r * 0.5f, -0.9f, 0.9f, 10);
-        dl->PathStroke(col, 0, t);
-        dl->PathArcTo(ImVec2(c.x - r * 0.05f, c.y), r * 0.9f, -0.9f, 0.9f, 12);
-        dl->PathStroke(col, 0, t);
-        break;
-    }
-    case 8:
-        for (int side = -1; side <= 1; side += 2) {
-            float x0 = side < 0 ? c.x - r : c.x + r * 0.12f, x1 = side < 0 ? c.x - r * 0.12f : c.x + r;
-            dl->AddRect(ImVec2(x0, c.y - r * 0.8f), ImVec2(x1, c.y + r * 0.8f), col, r * 0.4f, 0, t);
-            dl->AddCircleFilled(ImVec2((x0 + x1) * 0.5f, c.y + side * r * 0.3f), r * 0.17f, col, 10);
-        }
-        break;
-    case 10: {  // (a cube: its three visible faces' edges)
-        ImVec2 top(c.x, c.y - r), l(c.x - r * 0.87f, c.y - r * 0.5f), rr(c.x + r * 0.87f, c.y - r * 0.5f), mid(c.x, c.y);
-        ImVec2 lb(c.x - r * 0.87f, c.y + r * 0.5f), rb(c.x + r * 0.87f, c.y + r * 0.5f), bot(c.x, c.y + r);
-        const ImVec2 hex[] = {top, rr, rb, bot, lb, l};
-        dl->AddPolyline(hex, 6, col, ImDrawFlags_Closed, t);
-        dl->AddLine(l, mid, col, t), dl->AddLine(rr, mid, col, t), dl->AddLine(mid, bot, col, t);
-        break;
-    }
-    case 9:
-        dl->AddRect(ImVec2(c.x - r * 0.9f, c.y - r), ImVec2(c.x + r * 0.2f, c.y + r), col, 0, 0, t);
-        dl->AddLine(ImVec2(c.x - r * 0.2f, c.y), ImVec2(c.x + r, c.y), col, t);
-        dl->AddLine(ImVec2(c.x + r, c.y), ImVec2(c.x + r * 0.6f, c.y - r * 0.4f), col, t);
-        dl->AddLine(ImVec2(c.x + r, c.y), ImVec2(c.x + r * 0.6f, c.y + r * 0.4f), col, t);
-        break;
-    }
-}
-
-// A Zonai button: dark, a gold frame with cut corners (jade while pressed or under the cursor), an icon on the left
-// (0: back, a chevron; 1: restore, a circling arrow) and the label
-static bool zonai_button(const char *label, ImVec2 size, int icon, float scale) {
-    ImGui::PushID(label);
-    ImVec2 a = ImGui::GetCursorScreenPos();
-    ImGui::PushStyleColor(ImGuiCol_NavCursor, ImVec4(0, 0, 0, 0));
-    bool clicked = ImGui::InvisibleButton("##b", size, ImGuiButtonFlags_EnableNav);
-    ImGui::PopStyleColor();
-    bool hot = ImGui::IsItemActive() || (ImGui::IsItemFocused() && ImGui::GetCurrentContext()->NavCursorVisible);
-    ImDrawList *dl = ImGui::GetWindowDrawList();
-    ImVec2 b(a.x + size.x, a.y + size.y);
-    ui_zonai_frame_filled(dl, a, b, hot ? IM_COL32(22, 80, 51, 230) : IM_COL32(12, 25, 19, 225), 12 * scale);
-    ui_zonai_frame(dl, a, b, hot ? IM_COL32(91, 224, 166, 240) : IM_COL32(186, 157, 97, 220), 12 * scale, 2.2f * scale);
-    float fs = ImGui::GetFontSize(), cy = a.y + size.y * 0.5f, ix = a.x + 34 * scale, r = fs * 0.32f, t = 2.6f * scale;
-    ImU32 col = IM_COL32(240, 235, 218, 255);
-    if (icon == 0) {
-        dl->AddLine(ImVec2(ix + r * 0.4f, cy - r), ImVec2(ix - r * 0.4f, cy), col, t);
-        dl->AddLine(ImVec2(ix - r * 0.4f, cy), ImVec2(ix + r * 0.4f, cy + r), col, t);
-    } else {
-        dl->PathArcTo(ImVec2(ix, cy), r, 0.6f, 5.6f, 16);
-        dl->PathStroke(col, 0, t);
-        ImVec2 e(ix + r * cosf(0.6f), cy + r * sinf(0.6f));
-        dl->AddTriangleFilled(ImVec2(e.x + r * 0.45f, e.y - r * 0.05f), ImVec2(e.x - r * 0.35f, e.y - r * 0.35f),
-                              ImVec2(e.x - r * 0.05f, e.y + r * 0.45f), col);
-    }
-    const std::string shown = ui_upper(tr(label));  // (the label in capitals, in the menu's language)
-    float tx = ix + r + 22 * scale, tw = ImGui::CalcTextSize(shown.c_str()).x;
-    tx = fmaxf(tx, a.x + (size.x - tw) * 0.5f + r);
-    dl->AddText(ImVec2(tx, cy - fs * 0.5f), col, shown.c_str());
-    ImGui::PopID();
-    return clicked;
-}
-#endif
-
 static void settings_page(int id, float scale, bool in_game, void (*prelaunch)(float)) {
     switch (id) {
     case -1: prelaunch(scale); break;
@@ -1173,15 +1155,17 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
     for (int i : order)  // (Quit: in game only - the start screen has its own QUIT)
         if (i != 9 || !prelaunch) tabs[ntabs++] = {names[i], i, true};
 #ifdef __ANDROID__
-    // The Zonai look: the window's gold frame with cut corners, the spiral over the title,
-    // the pages as tabs along the top (an icon and the name, the open one underlined in jade), the page (option rows
-    // with their description on the right: option_rows.mm), and BACK / RESTORE DEFAULTS under it. The page ids stay
-    // (LARECOMP_MENU_TAB, the controller's L / R).
+    // The TOTKDroid Zonai Mobile UI frame (design/mobile-menu-v2, ui/ui_theme.h; BOTWRecomp's v2.1 layout): the Hyrule
+    // sky islands art under its gradient over the whole screen; in the safe area a header (the Zonai crest, the app's
+    // name, "Settings", the session), the tabs (sideways when they don't fit), the page (option rows: option_rows.mm) and
+    // a footer - Back, and Restore defaults on Video and Audio (asks first). The page ids stay (LARECOMP_MENU_TAB, the
+    // controller's L / R).
     if (g_tab_request_ext != -2) { g_tab_request = g_tab_request_ext; g_tab_request_ext = -2; }
     for (int i = 0; i < ntabs; i++) if (tabs[i].id == g_tab_request && tabs[i].on) g_tab = tabs[i].id;
     bool available = false;
     for (int i = 0; i < ntabs; i++) available |= tabs[i].id == g_tab && tabs[i].on;
     if (!available) g_tab = prelaunch ? -1 : 0;
+    static int shown_tab = -99;  // (the tab bar scrolls to a newly picked tab)
     bool popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
     if (!popup && !ui_text_busy()) {
         int step = ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) ? 1 : ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) ? -1 : 0;
@@ -1192,143 +1176,162 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
             g_tab = tabs[index].id;
         }
     }
-    const ImU32 gold = IM_COL32(186, 157, 97, 210), gold_dim = IM_COL32(186, 157, 97, 110), jade = IM_COL32(91, 224, 166, 240);
-    const ImU32 ivory = IM_COL32(240, 235, 218, 255);
+    using namespace ui;
+    ImGuiIO &io = ImGui::GetIO();
+    frame_begin(io.DisplaySize.y);
     ImDrawList *wdl = ImGui::GetWindowDrawList();
     ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
-    ui_zonai_frame(wdl, ImVec2(wp.x + 3 * scale, wp.y + 3 * scale), ImVec2(wp.x + ws.x - 3 * scale, wp.y + ws.y - 3 * scale), gold,
-                     22 * scale, 2.5f * scale);
-    ui_zonai_frame(wdl, ImVec2(wp.x + 11 * scale, wp.y + 11 * scale), ImVec2(wp.x + ws.x - 11 * scale, wp.y + ws.y - 11 * scale),
-                     IM_COL32(186, 157, 97, 60), 17 * scale, 1);
-    {   // the spiral, the title between two lines with diamonds
-        float cx = wp.x + ws.x * 0.5f, ey = wp.y + 26 * scale;
-        ui_zonai_spiral(wdl, ImVec2(cx, ey), 15 * scale, jade, 2 * scale);
-        const std::string title_s = ui_upper(tr("Settings"));
-        const char *title = title_s.c_str();
-        auto next_char = [](const char *c) {  // (a whole UTF-8 character: Ç, Õ)
-            const char *n = c + 1;
-            while (((unsigned char)*n & 0xc0) == 0x80) ++n;
-            return n;
-        };
-        ImFont *tf = g_font_big;
-        float tsz = 46 * scale, spacing = 4 * scale, tw = 0;
-        for (const char *c = title; *c; c = next_char(c)) tw += tf->CalcTextSizeA(tsz, FLT_MAX, 0, c, next_char(c)).x + spacing;
-        tw -= spacing;
-        float ty = ey + 24 * scale, x = cx - tw * 0.5f;
-        for (const char *c = title; *c; c = next_char(c)) {
-            wdl->AddText(tf, tsz, ImVec2(x, ty), ivory, c, next_char(c));
-            x += tf->CalcTextSizeA(tsz, FLT_MAX, 0, c, next_char(c)).x + spacing;
+    background(wdl, wp, ImVec2(wp.x + ws.x, wp.y + ws.y));
+    ImVec4 in = insets();
+    ImVec2 A(wp.x + in.x, wp.y + in.y), B(wp.x + ws.x - in.z, wp.y + ws.y - in.w);
+    float W = B.x - A.x, H = B.y - A.y;
+    bool nar = io.DisplaySize.x / k < 700, low = H / k < 600;  // (style.css @media 700; a low landscape screen: tighter)
+
+    // ---- header: the Zonai crest in its box, "TOTKDroid" over "Settings"; the session on the right
+    // (tighter than style.css's 24 32 20 on a phone: the user, 2026-11-28 - more of the screen for the page)
+    float hx = (nar ? 16 : 20) * k, ht = (low ? 8 : 14) * k, hb = (low ? 8 : 12) * k;
+    float crest = (low ? 36 : 44) * k;
+    float lab_h = size(F_APP), h1_h = size(F_HEADER), id_h = lab_h + 2 * k + h1_h, inner = fmaxf(crest, id_h);
+    float head_h = ht + inner + hb;
+    {
+        ImVec2 c0(A.x + hx, A.y + ht + (inner - crest) * 0.5f);
+        wdl->AddRectFilled(c0, ImVec2(c0.x + crest, c0.y + crest), col::crest_fill, 13 * k);
+        wdl->AddRect(c0, ImVec2(c0.x + crest, c0.y + crest), col::crest_border, 13 * k, 0, fmaxf(1, k));
+        zicon(wdl, Z_CREST, ImVec2(c0.x + crest * 0.5f, c0.y + crest * 0.5f), low ? 28 : 34);  // (Image Gen, its own colours)
+        float tx = c0.x + crest + 17 * k, ty = A.y + ht + (inner - id_h) * 0.5f;
+        text(wdl, F_APP, ImVec2(tx, ty), col::app_label, "TOTKDroid", 0, 0, 1.2f);
+        text(wdl, F_HEADER, ImVec2(tx, ty + lab_h + 2 * k), col::text_primary, tr("Settings"), 0, 0, -0.7f);
+        if (!nar) {
+            const char *sess = tr(in_game ? "Game in progress" : "Before playing");
+            float sw = text_size(F_SESSION, sess).x, sy = A.y + ht + inner * 0.5f;
+            text(wdl, F_SESSION, ImVec2(B.x - hx - sw, sy - size(F_SESSION) * 0.5f), col::session_text, sess);
+            wdl->AddCircleFilled(ImVec2(B.x - hx - sw - 8 * k - 3.5f * k, sy), 3.5f * k, col::status_online, 12);
         }
-        float ly = ty + tsz * 0.55f, l0 = tw * 0.5f + 26 * scale, l1 = l0 + 150 * scale;
-        for (int side = -1; side <= 1; side += 2) {
-            wdl->AddLine(ImVec2(cx + side * l0, ly), ImVec2(cx + side * l1, ly), gold_dim, 1.5f * scale);
-            ui_zonai_diamond(wdl, ImVec2(cx + side * l0, ly), 5 * scale, gold, false);
-        }
-        ImGui::Dummy(ImVec2(0, ty + tsz + 8 * scale - ImGui::GetCursorScreenPos().y));
+        wdl->AddLine(ImVec2(wp.x, A.y + head_h), ImVec2(wp.x + ws.x, A.y + head_h), col::header_border, fmaxf(1, k));
     }
-    {   // the tabs: centred when they fit, else scrolled sideways
-        float th = 64 * scale, fs = ImGui::GetFontSize(), tab_w[16], total = 0;
-        char ups[16][48];
-        for (int i = 0; i < ntabs && i < 16; i++) {
-            const char *nm = tabs[i].id == -1 ? "Files" : tabs[i].name;
-            snprintf(ups[i], sizeof ups[i], "%s", ui_upper(tr(nm)).c_str());
-            tab_w[i] = fmaxf(190 * scale, ImGui::CalcTextSize(ups[i]).x + fs * 1.6f + 56 * scale);
-            total += tab_w[i];
+
+    // ---- tabs: 17 / 600, padding 14 20 17, min 54 tall; the open one in light gold, underlined, a faint glow
+    float tab_h = fmaxf(48 * k, (12 + 14) * k + size(F_TAB)), tabs_top = A.y + head_h, tabs_pad = 4 * k;
+    float tabs_x = (nar ? 8 : 12) * k;
+    {
+        ImGui::SetCursorScreenPos(ImVec2(A.x, tabs_top));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(tabs_x, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6 * k, 0));
+        ImGui::BeginChild("##tabs", ImVec2(W, tabs_pad + tab_h), ImGuiChildFlags_AlwaysUseWindowPadding,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NavFlattened);
+        ImGui::PopStyleVar(2);
+        {   // (a finger dragged sideways scrolls the tabs; a drag never picks one)
+            static float x0, s0;
+            static bool hdrag;
+            if (io.MouseSource == ImGuiMouseSource_TouchScreen) {
+                if (ImGui::IsMouseClicked(0) && ImGui::IsWindowHovered()) x0 = io.MousePos.x, s0 = ImGui::GetScrollX(), hdrag = false;
+                if (io.MouseDown[0] && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+                    fabsf(io.MousePos.x - x0) > 8 * k && ImGui::GetScrollMaxX() > 0)
+                    hdrag = true;
+                if (hdrag && io.MouseDown[0]) ImGui::ClearActiveID(), ImGui::SetScrollX(s0 - (io.MousePos.x - x0));
+                if (!io.MouseDown[0]) hdrag = false;
+            }
         }
-        float avail = ImGui::GetContentRegionAvail().x;
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
-        ImGui::BeginChild("##tabs", ImVec2(0, th + 14 * scale), ImGuiChildFlags_None,
-                          ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_NavFlattened);
-        ImGui::PopStyleColor();
-        ui_touch_scroll();
-        if (total < avail) ImGui::SetCursorPosX((avail - total) * 0.5f);
         ImDrawList *dl = ImGui::GetWindowDrawList();
-        for (int i = 0; i < ntabs && i < 16; i++) {
+        ImGui::SetCursorPosY(tabs_pad);
+        for (int i = 0; i < ntabs; i++) {
             const Tab &t = tabs[i];
-            if (i) ImGui::SameLine(0, 0);
+            if (i) ImGui::SameLine();
             ImGui::PushID(t.id);
-            ImVec2 a = ImGui::GetCursorScreenPos();
+            const char *nm = tr(t.id == -1 ? "Files" : t.name);
+            // (the Zonai icon before the name: Files, Video, Audio, Controls, Mods, Quit)
+            ZonaiIcon ti = t.id == -1 ? Z_FILES : t.id == 0 ? Z_VIDEO : t.id == 1 ? Z_AUDIO : t.id == 8 ? Z_CONTROLS
+                         : t.id == 10 ? Z_MODS : t.id == 9 ? Z_EXIT : Z_NONE;
+            float iw = ti != Z_NONE ? (32 + 10) * k : 0;
+            float tw = text_size(F_TAB, nm).x + 40 * k + iw;
+            ImVec2 a = ImGui::GetCursorScreenPos(), b(a.x + tw, a.y + tab_h);
             if (g_focus_tab == t.id || (g_focus_tab == -100 && t.id == g_tab) || (g_focus_tab == -1 && i == 0)) {
                 ImGui::SetKeyboardFocusHere();
                 g_focus_tab = -99;
             }
             ImGui::BeginDisabled(!t.on);
-            ImGui::PushStyleColor(ImGuiCol_NavCursor, ImVec4(0, 0, 0, 0));
-            if (ImGui::InvisibleButton("##tab", ImVec2(tab_w[i], th), ImGuiButtonFlags_EnableNav)) g_tab = t.id;
+            ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
+            if (ImGui::InvisibleButton("##tab", ImVec2(tw, tab_h), ImGuiButtonFlags_EnableNav)) g_tab = t.id;
             ImGui::PopStyleColor();
-            bool hot = ImGui::IsItemFocused() && ImGui::GetCurrentContext()->NavCursorVisible;
+            bool foc = nav_focused(), hov = ImGui::IsItemHovered() && io.MouseSource == ImGuiMouseSource_Mouse;
             ImGui::EndDisabled();
             bool open = g_tab == t.id;
-            ImU32 col = !t.on ? IM_COL32(120, 120, 112, 255) : open ? jade : hot ? ivory : IM_COL32(214, 210, 196, 210);
-            float isz = fs * 0.62f, cy = a.y + th * 0.5f;
-            float content = isz * 2 + 18 * scale + ImGui::CalcTextSize(ups[i]).x, x0 = a.x + (tab_w[i] - content) * 0.5f;
-            settings_icon(dl, t.id, ImVec2(x0 + isz, cy), isz, col, scale);
-            dl->AddText(ImVec2(x0 + isz * 2 + 18 * scale, cy - fs * 0.5f), col, ups[i]);
-            if (open)
-                dl->AddLine(ImVec2(a.x + 14 * scale, a.y + th - 2 * scale), ImVec2(a.x + tab_w[i] - 14 * scale, a.y + th - 2 * scale),
-                            jade, 3.5f * scale);
-            else if (hot)
-                dl->AddLine(ImVec2(a.x + 14 * scale, a.y + th - 2 * scale), ImVec2(a.x + tab_w[i] - 14 * scale, a.y + th - 2 * scale),
-                            gold, 2 * scale);
-            if (i) dl->AddLine(ImVec2(a.x, a.y + th * 0.22f), ImVec2(a.x, a.y + th * 0.78f), gold_dim, 1.2f * scale);
+            if (open && shown_tab != g_tab) ImGui::SetScrollHereX(0.5f), shown_tab = g_tab;
+            if (open) {
+                dl->AddRectFilledMultiColor(a, b, 0, 0, col::tab_glow, col::tab_glow);
+                dl->AddRectFilled(ImVec2(a.x, b.y - 3 * k), b, col::tab_underline);
+            }
+            ImU32 c = !t.on ? alpha(col::tab_idle, 0.4f) : open ? col::tab_selected : hov ? IM_COL32_WHITE : col::tab_idle;
+            if (iw > 0) zicon(dl, ti, ImVec2(a.x + 20 * k + 16 * k, a.y + tab_h * 0.5f - 1.5f * k), 32, t.on ? 1.0f : 0.4f);
+            text(dl, F_TAB, ImVec2(a.x + 20 * k + iw, a.y + (tab_h - size(F_TAB)) * 0.5f - 1.5f * k), c, nm);
+            if (foc) focus_ring(dl, ImVec2(a.x + 4.5f * k, a.y + 4.5f * k), ImVec2(b.x - 4.5f * k, b.y - 4.5f * k), 9 * k);
             ImGui::PopID();
         }
         ImGui::EndChild();
-        ImVec2 q = ImGui::GetCursorScreenPos();  // (a line under the tabs, a diamond in the middle)
-        float lw = ImGui::GetContentRegionAvail().x;
-        wdl->AddLine(ImVec2(q.x, q.y), ImVec2(q.x + lw, q.y), gold_dim, 1.2f * scale);
-        ui_zonai_diamond(wdl, ImVec2(q.x + lw * 0.5f, q.y), 5 * scale, gold, true);
-        ImGui::Dummy(ImVec2(lw, 10 * scale));
     }
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(18 * scale, 18 * scale));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(14 * scale, 14 * scale));
-    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 22 * scale);
-    float bottom = 84 * scale, height = fmaxf(1, ImGui::GetContentRegionAvail().y - bottom);
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
-    ImGui::BeginChild("##touchpage", ImVec2(0, height), ImGuiChildFlags_None);
-    ImGui::PopStyleColor();
-    ui_touch_scroll();
-    ImGui::PushID(g_tab);
-    settings_page(g_tab, scale, in_game, prelaunch);
-    ImGui::PopID();
-    if (const char *t = getenv("LARECOMP_PAGE_SCROLL")) ImGui::SetScrollY(ImGui::GetScrollMaxY() * (float)atof(t));  // (test)
-    ImGui::EndChild();
-    {   // BACK on the left; RESTORE DEFAULTS on the right on Video and Audio (asks first)
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 8 * scale);
-        if (zonai_button("Back", ImVec2(250 * scale, 62 * scale), 0, scale)) {
+
+    // ---- footer (76 tall, padding 12 28): Back on the left; Restore defaults on Video and Audio on the right
+    float foot_h = 62 * k, foot_y = B.y - foot_h, fx = (nar ? 12 : 20) * k;
+    // ---- the page: padding 24 32 32 (narrow 20 16), rows 0 apart, a thin scrollbar
+    {
+        float top = tabs_top + tabs_pad + tab_h;
+        ImGui::SetCursorScreenPos(ImVec2(A.x, top));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2((nar ? 16 : 24) * k, 14 * k));
+        ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 8 * k);
+        ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 4 * k);
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, 0);
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, UI_RGBA(0x4E, 0x72, 0x70, 0xFF));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, UI_RGBA(0x5E, 0x86, 0x83, 0xFF));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, UI_RGBA(0x6E, 0x96, 0x93, 0xFF));
+        ImGui::BeginChild("##touchpage", ImVec2(W, fmaxf(1, foot_y - top)), ImGuiChildFlags_AlwaysUseWindowPadding,
+                          ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NavFlattened);
+        ImGui::PopStyleColor(4);
+        ImGui::PopStyleVar(3);  // (ItemSpacing stays 0 for the page)
+        ui_touch_scroll();
+        {   // (one child for every page: another tab starts at its top, not where the last one was scrolled to)
+            static int scrolled_tab = -99;
+            if (scrolled_tab != g_tab) ImGui::SetScrollY(0), scrolled_tab = g_tab;
+        }
+        ImGui::PushFont(font(F_VALUE));  // (pages not yet made of option rows: the menu's text face)
+        ImGui::PushID(g_tab);
+        settings_page(g_tab, scale, in_game, prelaunch);
+        opt_group_end();  // (a page that left its panel open)
+        ImGui::PopID();
+        ImGui::Dummy(ImVec2(0, 8 * k));  // (32 under the last row: 24 of padding + 8)
+        ImGui::PopFont();
+        if (const char *t = getenv("LARECOMP_PAGE_SCROLL")) ImGui::SetScrollY(ImGui::GetScrollMaxY() * (float)atof(t));  // (test)
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+    }
+    {
+        wdl->AddRectFilled(ImVec2(wp.x, foot_y), ImVec2(wp.x + ws.x, wp.y + ws.y), col::footer_fill);
+        wdl->AddLine(ImVec2(wp.x, foot_y), ImVec2(wp.x + ws.x, foot_y), col::header_border, fmaxf(1, k));
+        float by = foot_y + (foot_h - 48 * k) * 0.5f;
+        ImGui::SetCursorScreenPos(ImVec2(A.x + fx, by));
+        if (button(in_game ? "Back to game" : "Back", B_BACK, I_ARROW_LEFT)) {
             if (prelaunch) g_touch_settings_back = true;
             else set_open(false);
         }
+        if (!nar) {  // (the middle: settings apply and save as they change)
+            const char *note = tr("Settings are saved automatically");
+            float nw = text_size(F_APP, note).x;
+            text(wdl, F_APP, ImVec2(A.x + (W - nw) * 0.5f, foot_y + (foot_h - size(F_APP)) * 0.5f), col::footer_note, note);
+        }
         if (g_tab == 0 || g_tab == 1) {
-            float rw = 380 * scale;
-            ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - rw);
-            if (zonai_button("Restore defaults", ImVec2(rw, 62 * scale), 1, scale)) ImGui::OpenPopup("##restore");
+            ImVec2 rs = button_size("Restore defaults", B_SUBTLE);
+            ImGui::SetCursorScreenPos(ImVec2(B.x - fx - rs.x, by));
+            if (button("Restore defaults", B_SUBTLE)) ImGui::OpenPopup("##restore");
         }
-        ImGui::SetNextWindowPos(ImVec2(wp.x + ws.x * 0.5f, wp.y + ws.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-        ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.035f, 0.075f, 0.055f, 0.97f));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(34 * scale, 26 * scale));
-        if (ImGui::BeginPopupModal("##restore", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize)) {
-            ImVec2 pp = ImGui::GetWindowPos(), ps = ImGui::GetWindowSize();
-            ui_zonai_frame(ImGui::GetWindowDrawList(), ImVec2(pp.x + 2, pp.y + 2), ImVec2(pp.x + ps.x - 2, pp.y + ps.y - 2), gold,
-                             12 * scale, 2 * scale);
-            ImGui::TextUnformatted(tr("Restore the Video and Audio settings to their defaults?"));
-            ImGui::TextDisabled("%s", tr("Saves, game files, mods, drivers and the controls stay as they are."));
-            ImGui::Dummy(ImVec2(0, 10 * scale));
-            if (zonai_button("Restore", ImVec2(260 * scale, 58 * scale), 1, scale)) {
-                settings_reset_defaults();
-                settings_save();
-                ImGui::CloseCurrentPopup();
-            }
-            ImGui::SameLine();
-            if (zonai_button("Cancel", ImVec2(260 * scale, 58 * scale), 0, scale) ||
-                ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))
-                ImGui::CloseCurrentPopup();
-            ImGui::EndPopup();
+        if (confirm("##restore", "Restore video and audio?",
+                    "Restores the video and audio settings together, as before. Saves, game files, mods, drivers and the "
+                    "controls stay as they are.",
+                    "Restore") == 1) {
+            settings_reset_defaults();
+            settings_save();
         }
-        ImGui::PopStyleVar();
-        ImGui::PopStyleColor();
     }
-    ImGui::PopStyleVar(3);
+    toast_draw();
     g_tab_request = -2;
     opt_focus_first(false);
     return;
@@ -1466,7 +1469,8 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
 #ifdef __APPLE__
     if (!g_inited) init(dev);
 #else
-    if (!g_inited) init();
+    g_menu_init_h = (float)th;
+    if (!g_inited && !g_init_failed) init();
 #endif
     ImGui::SetCurrentContext(g_ctx);
     ImGuiIO &io = ImGui::GetIO();
@@ -1527,28 +1531,22 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
 #endif
 
     if (open) {
+#ifdef __ANDROID__
+        // the whole screen: tabs_body draws the art and its gradient, and keeps the controls in the safe area
+        ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(io.DisplaySize, ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0);
+        ImGui::Begin("##menu", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                                         ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::PopStyleVar(2);
+#else
         // dim the game behind the menu
         ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(0, 0, 0, 110));
         float w = fminf(io.DisplaySize.x * 0.9f, 1500 * scale), h = io.DisplaySize.y - 2 * 18 * scale;
-        float pos_y = io.DisplaySize.y * 0.5f;
-#ifdef __ANDROID__
-        int inL = 0, inT = 0, inR = 0, inB = 0;
-        plat_safe_insets(&inL, &inT, &inR, &inB);
-        float safeH = fmaxf(io.DisplaySize.x * 0.03f, fmaxf((float)inL, (float)inR) + 18 * scale);
-        float safeT = fmaxf(20 * scale, (float)inT + 12 * scale);
-        float safeB = fmaxf(24 * scale, (float)inB + 14 * scale);
-        w = fmaxf(320 * scale, io.DisplaySize.x - 2.0f * safeH);
-        h = fmaxf(240 * scale, io.DisplaySize.y - safeT - safeB);
-        pos_y = safeT + (io.DisplaySize.y - safeT - safeB) * 0.5f;
-#endif  // (all the height: a slim margin)
-        ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, pos_y), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
         ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
-#ifdef __ANDROID__
-        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.035f, 0.075f, 0.055f, 0.9f));  // (the Zonai look: tabs_body)
-#endif
         ImGui::Begin("##menu", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
-#ifdef __ANDROID__
-        ImGui::PopStyleColor();
 #endif
         ImFont *keep_big = g_font_big;  // (the window in the menu's font; header() uses g_font_big)
         g_font_big = g_menu_font_big;

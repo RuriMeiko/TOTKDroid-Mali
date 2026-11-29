@@ -119,8 +119,15 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
     double hs;
     int mode = g_settings.res_mode;
     if (forced > 0) hs = forced;
-    else if (mode == 1 && g_settings.scene_scale > 0.5f && g_settings.scene_scale < 4.0f) hs = g_settings.scene_scale;
-    else if (mode >= 1 && mode <= 8) hs = mode;
+    else if (mode == 1 && g_settings.scene_scale > 0.5f && g_settings.scene_scale < 4.0f &&
+             fabsf(g_settings.scene_scale - 1.0f) > 0.01f)
+        hs = g_settings.scene_scale;
+    else if (mode == 1) {
+        // 1x, at most the final image's lines: with Output resolution under 900 lines the 900-line scene was drawn
+        // only to be scaled down to it.
+        hs = fmin(1.0, h * 1080.0 / SCENE_LINES);
+    }
+    else if (mode >= 2 && mode <= 8) hs = mode;
     else {
         hs = h * 1080.0 / SCENE_LINES;  // Match display
         // (Auto output: the shares below are of the screen's lines, as they were before it - only the final image is

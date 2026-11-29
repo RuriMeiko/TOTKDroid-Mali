@@ -127,7 +127,7 @@ Current goal: buy a **POCO X7 Pro ($455)**, a test device equipped with a MediaT
   [Unicorn](https://www.unicorn-engine.org) (GPLv2, built from its source by `android/deps/build_unicorn.sh`),
   [Python](https://www.python.org) (PSF) and [Zig](https://ziglang.org) (MIT) for the phone-side build.
 - [Mesa](https://www.mesa3d.org)'s Turnip driver (MIT), which players load themselves.
-- Fonts: [Baloo 2](https://github.com/EkType/Baloo2) (OFL), DejaVu Sans (Bitstream Vera license). The Android robot
+- Fonts: [Baloo 2](https://github.com/EkType/Baloo2) (OFL), [Karla](https://github.com/googlefonts/karla) (OFL, the menus), DejaVu Sans (Bitstream Vera license). The Android robot
   is reproduced or modified from work created and shared by Google (CC BY 3.0).
 - Made with [Claude Code](https://claude.com/claude-code) (Anthropic).
 

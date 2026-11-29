@@ -1676,12 +1676,16 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
     if (!t->addr || t->target == 10) return;
     uint64_t frame = vk_frame_counter();
     if (b->uploaded && b->checked_frame == frame) return;
+    // Linear textures (flag 0x40 / 0x10) and array terrain clipmaps checked every frame (BOTWRecomp 8053dc8 + Mali zero-frame clipmap);
+    // CPU_UNCACHED checked every 2nd frame; ordinary static textures every 8th frame unless pool flush bumped wgen.
+    static int lin_every = -1;
+    if (lin_every < 0) lin_every = !getenv("LARECOMP_LIN_STAGGER");
     bool pool_maybe_dirty = b->wgen && b->pool_valid &&
                             ((b->pool_flags & NVN_POOL_FLAG_CPU_MASK) == NVN_POOL_FLAG_CPU_CACHED) &&
                             !(t->flags & 0x10) && vk_pool_flush_seq() != b->wgen;
     bool is_array = (t->target == 4 || t->layout.layers > 1);
     bool uncached_pool = b->pool_valid && ((b->pool_flags & NVN_POOL_FLAG_CPU_MASK) == NVN_POOL_FLAG_CPU_UNCACHED);
-    uint64_t check_mask = is_array ? 0u : (uncached_pool ? 1u : 7u);
+    uint64_t check_mask = (is_array || (lin_every && (t->flags & 0x50))) ? 0u : (uncached_pool ? 1u : 7u);
     if (b->uploaded && !b->dynamic && !pool_maybe_dirty &&
         ((frame + ((uintptr_t)b >> 6)) & check_mask) &&
         !__atomic_load_n(&b->check_suspect, __ATOMIC_ACQUIRE))

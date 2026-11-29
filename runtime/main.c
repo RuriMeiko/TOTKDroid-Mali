@@ -147,7 +147,7 @@ void rt_request_reboot(int kind) {
     g_reboots++;
 }
 int rt_reboot_requested(void) { return g_reboot; }
-unsigned rt_reboot_count(void) { return g_reboots; }  // (watchdog.c: reboot between two looks)
+unsigned rt_reboot_count(void) { return g_reboots; }  // (the watchdog: a reboot between two of its looks, vulkan/watchdog.c)
 
 // LARECOMP_REBOOT_AT=<frame>:<game | title>[,...] (test): at that presented frame, restart the game in place, or go
 // back to the start screen (with LARECOMP_LAUNCHER_AUTOPLAY it plays again).

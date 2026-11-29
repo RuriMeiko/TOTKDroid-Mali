@@ -28,6 +28,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"  // (SetKeyOwner)
 #include "option_rows.h"
+#include "ui_theme.h"
 #include "osk.h"
 #ifdef __APPLE__
 #include "imgui_impl_metal.h"
@@ -65,18 +66,7 @@ void vk_imgui_backend_shutdown(void);
 uint64_t vk_imgui_texture_rgba(const void *rgba, int w, int h);
 #endif
 #ifdef __ANDROID__
-typedef struct {
-    int phase;
-    int done, total;
-    int built, skipped, failed;
-    bool finished;
-    char detail[128];
-} VkPrecompProgress;
 bool vk_prealloc_mali_heap(uint64_t *base_out, uint64_t *size_out);
-void vk_precomp_start(const char *root);
-void vk_precomp_cancel(void);
-void vk_precomp_progress(VkPrecompProgress *out);
-bool vk_precomp_done(void);
 #endif
 }
 #ifdef __APPLE__
@@ -135,6 +125,18 @@ static std::string tag_label(const std::string &t, bool with_word) {
 static std::string g_update_tag;  // a newer release's tag (g_update_lock)
 static pthread_mutex_t g_update_lock = PTHREAD_MUTEX_INITIALIZER;
 
+#ifdef __ANDROID__
+// This app's releases: "v0.5.3-beta" (its versionName "0.5.3-beta"); -1 for anything else
+static long long app_tag_rank(const std::string &t) {
+    int a, b, c;
+    const char *s = t.c_str() + (t.size() > 1 && t[0] == 'v' ? 1 : 0);
+    if (sscanf(s, "%d.%d.%d", &a, &b, &c) != 3 || a < 0 || b < 0 || c < 0 || b >= 4096 || c >= 4096) return -1;
+    return ((long long)a << 24) + ((long long)b << 12) + c;
+}
+static bool banner_fetch(const std::string &url, const std::string &dst, int max_bytes);  // (below)
+static std::string app_version();
+#endif
+
 static void *update_thread(void *) {
     std::string body;
     if (const char *t = getenv("LARECOMP_UPDATE_TAGS")) {  // (test) "beta_2,v1.0.0": these releases, no network
@@ -144,6 +146,12 @@ static void *update_thread(void *) {
             p = c ? c + 1 : p + strlen(p);
         }
     } else {
+#ifdef __ANDROID__
+        // (the activity's download: no curl on a phone; GitHub's API wants a User-Agent, which it sends)
+        std::string out = std::string(rt_data_root()) + "/cache/releases.json";
+        mkdir((std::string(rt_data_root()) + "/cache").c_str(), 0755);
+        if (!banner_fetch(RELEASES_URL, out, 4 << 20)) return NULL;
+#else
 #ifdef _WIN32
         const char *sr = getenv("SystemRoot");
         std::string curl = std::string(sr ? sr : "C:\\Windows") + "\\System32\\curl.exe";
@@ -156,6 +164,7 @@ static void *update_thread(void *) {
                             "-A", "TOTKDroid/" LARECOMP_VERSION, RELEASES_URL, NULL};
         PlatProc p = plat_spawn(av, out.c_str(), false);
         if (!p || plat_proc_wait(p, true) != 0) { remove(out.c_str()); return NULL; }
+#endif
         if (FILE *f = fopen(out.c_str(), "rb")) {
             char buf[8192];
             size_t n;
@@ -165,12 +174,19 @@ static void *update_thread(void *) {
         remove(out.c_str());
     }
     std::string best;
+#ifdef __ANDROID__
+    auto rank = app_tag_rank;  // (against this app's own version, not the PC's tags)
+    long long best_rank = app_tag_rank(app_version());
+    if (best_rank < 0) return NULL;  // (a build without a version: nothing to compare)
+#else
+    auto rank = tag_rank;
     long long best_rank = tag_rank(LARECOMP_VERSION);
+#endif
     for (size_t at = 0; (at = body.find("\"tag_name\"", at)) != std::string::npos;) {
         size_t q1 = body.find('"', body.find(':', at) + 1), q2 = q1 == std::string::npos ? q1 : body.find('"', q1 + 1);
         if (q2 == std::string::npos) break;
         std::string tag = body.substr(q1 + 1, q2 - q1 - 1);
-        if (tag_rank(tag) > best_rank) best_rank = tag_rank(tag), best = tag;
+        if (rank(tag) > best_rank) best_rank = rank(tag), best = tag;
         at = q2;
     }
     if (!best.empty()) fprintf(stderr, "[launcher] update available: %s (this build %s)\n", best.c_str(), LARECOMP_VERSION);
@@ -624,6 +640,7 @@ static bool android_copy_document(const std::string &uri, const std::string &dst
 // (TOTKRecompAndroidActivity pickLogFolder / openLog), where a file manager can open it - Android/data/ is out of its reach
 extern "C" void android_log_file(bool on);
 extern "C" bool vk_adreno_8xx(const char *name);
+extern "C" bool vk_heap_auto(void);
 extern "C" bool vk_adreno_7xx_8xx(const char *name);  // (Driver compatibility's Automatic: runtime/nvn/vulkan/device.c)
 extern "C" const char *vk_driver_env_at_start(void);
 extern "C" bool vk_lrz_at_start(void);
@@ -1403,7 +1420,7 @@ static void load_background(GpuDevice dev) {
 
 // ------------------------------------------------------------------ screen
 static ImFont *g_font_title, *g_font_menu, *g_font_small;
-enum Page { MAIN, SETTINGS, SETUP, PRECOMPILE };  // SETTINGS: the in-game menu's tabs (runtime/ui/menu.mm)
+enum Page { MAIN, SETTINGS, SETUP };  // SETTINGS: the in-game menu's tabs (runtime/ui/menu.mm)
 static int g_refocus = MAIN;  // back on the main page: select the item of the page we came from (controllers)
 
 // A big menu line: gold + a marker when focused / hovered (keyboard, gamepad or mouse), grey when disabled
@@ -1752,28 +1769,15 @@ static SDL_Window *g_launcher_win;
 static bool g_files_deleted;  // set here: the start screen goes back to setting the game files up
 static bool g_open_files;     // Settings > Prelaunch: the Game Files page (versions, setup) instead
 static void prelaunch_tab(float sc) {
-    const ImVec4 gold(0.93f, 0.76f, 0.33f, 1);
-    auto heading = [&](const char *t) {
-#ifdef __ANDROID__  // (the Zonai look of the menu's pages)
-        ui_zonai_heading(t, sc);
-        return;
-#endif
-        ImGui::PushFont(g_font_menu);
-        ImGui::TextColored(gold, "%s", tr(t));
-        ImGui::PopFont();
-        ImGui::Separator();
-        ImGui::Spacing();
-    };
-    heading("Autoplay");
-    if (ImGui::Checkbox(tr("Start the game directly"), &g_settings.autoplay)) settings_save();
-    ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("%s", tr("Once the game is set up, the start screen plays by itself after a short countdown. Touch "
-                                 "the screen or press a button during it to stay on the start screen."));
-    ImGui::PopTextWrapPos();
-    ImGui::Spacing();
-    ImGui::Spacing();
+    opt_begin("##files-tab", sc);
+    opt_page("Files", "Manage the game installation.");
+    opt_section("Autoplay");
+    if (opt_toggle("Start the game directly", &g_settings.autoplay, true,
+                   "Once the game is set up, the start screen plays by itself after a short countdown. Touch the screen "
+                   "or press a button during it to stay on the start screen."))
+        settings_save();
 #ifdef __ANDROID__
-    heading("Vulkan driver");
+    opt_section("Vulkan driver");
     {
         const char *d = getenv("LARECOMP_VK_DRIVER");
         const char *rejected = vk_driver_rejected();  // (chosen, but the system's ran: android_driver.c)
@@ -1785,104 +1789,93 @@ static void prelaunch_tab(float sc) {
             slash = pkg.rfind('/');
             if (slash != std::string::npos) pkg.erase(0, slash + 1);
         }
-        ImGui::Text(tr("In use: %s"), pkg.c_str());
-        ImGui::PushTextWrapPos(0);
-        if (*vk_driver_desc()) ImGui::TextDisabled("%s", vk_driver_desc());  // (its own name and version)
-        if (*rejected)
-            ImGui::TextColored(ImVec4(1.0f, 0.62f, 0.3f, 1.0f), tr("%s couldn't be used on this GPU: choose a driver made for it."),
-                               rejected);
-        ImGui::TextDisabled("%s", tr("The game runs on the system's driver, lighting included. On Adreno GPUs, Mesa's Turnip "
-                                     "driver runs it faster: choose a Turnip driver package (.zip, as for adrenotools)."));
-        ImGui::PopTextWrapPos();
-        if (ImGui::Button(tr("Choose driver"))) android_call("pickDriver");
-        if (d && *d) {  // (a custom driver in use: back to the system's)
-            ImGui::SameLine();
-            if (ImGui::Button(tr("Use the system driver"))) android_call("useSystemDriver");
+        opt_info("Driver in use", pkg.c_str(), *vk_driver_desc() ? vk_driver_desc() : NULL);  // (its own name and version)
+        if (opt_button("Choose driver", "The game runs on the system's driver, lighting included. On Adreno GPUs, Mesa's Turnip "
+                       "driver runs it faster: choose a Turnip driver package (.zip, as for adrenotools).", "Choose"))
+            android_call("pickDriver");
+        if (d && *d && opt_button("Use the system driver", NULL, "Use"))  // (a custom driver in use: back to the system's)
+            android_call("useSystemDriver");
+        opt_group_end();
+        if (*rejected) {
+            char line[400];
+            snprintf(line, sizeof line, tr("%s couldn't be used on this GPU: choose a driver made for it."), rejected);
+            ui::notice(line, true);
         }
         pthread_mutex_lock(&g_lock);
         std::string msg = g_driver_msg;
         bool restart = g_driver_restart;
         pthread_mutex_unlock(&g_lock);
         if (!msg.empty()) {
-            ImGui::Text("%s", msg.c_str());
+            ui::notice(msg.c_str());
             if (restart) {
-                ImGui::SameLine();
-                if (ImGui::Button(tr("Restart now"))) android_call("restartApp");
+                ui::actions_begin();
+                ui::actions_next("Restart now", ui::B_PRIMARY);
+                if (ui::button("Restart now", ui::B_PRIMARY)) android_call("restartApp");
+                ui::actions_end();
             }
         }
     }
-    ImGui::Spacing();
-    ImGui::Spacing();
-    heading("Driver compatibility");
+    opt_section("Driver compatibility");
     {   // (runtime/settings.h gpu_heap / inplace_reads / turnip_lrz / log_file: for GPUs where a Turnip path draws wrong;
         // LASRecompAndroid's, with BOTW's in-place reads of draw targets)
         bool changed = false;
         const bool a8 = vk_adreno_8xx(vk_gpu_name());  // (Automatic: on for Adreno 8xx only)
+        const bool heap_auto = vk_heap_auto();  // (the game's memory on the GPU: 7xx too)
         const bool a78 = vk_inplace_auto();  // (in-place reads: 7xx too, #48; Mali, #73)
-        auto tri = [&](const char *id, int *v, bool auto_on) {  // Automatic / On / Off: -1 / 1 / 0
-            bool ch = false;
-            ImGui::PushID(id);
-            ch |= ImGui::RadioButton(tr(auto_on ? "Automatic (on for this GPU)" : "Automatic (off for this GPU)"), v, -1);
-            ImGui::SameLine();
-            ch |= ImGui::RadioButton(tr("On"), v, 1);
-            ImGui::SameLine();
-            ch |= ImGui::RadioButton(tr("Off"), v, 0);
-            ImGui::PopID();
-            return ch;
+        // Automatic / On / Off (-1 / 1 / 0) as one choice; auto_on: what Automatic means on this GPU
+        auto tri = [&](const char *label, int *v, bool auto_on, const char *desc) {
+            const char *names[3] = {auto_on ? "Automatic (on for this GPU)" : "Automatic (off for this GPU)", "On", "Off"};
+            int idx = *v < 0 ? 0 : *v == 1 ? 1 : 2;
+            if (!opt_choice(label, &idx, names, 3, 0, desc)) return false;
+            *v = idx == 0 ? -1 : idx == 1 ? 1 : 0;
+            return true;
         };
-        ImGui::PushTextWrapPos(0);
-        ImGui::TextDisabled("%s", tr("For GPUs where the game draws wrong with Turnip (missing text, odd colors, black "
-                                  "patches). Automatic suits most phones: the fastest paths on Adreno 8xx GPUs, the safer "
-                                  "ones on the others."));
-        ImGui::Text(tr("This GPU: %s"), vk_gpu_desc());
+        std::string gpu_d = tr("For GPUs where the game draws wrong with Turnip (missing text, odd colors, black "
+                               "patches). Automatic suits most phones: the fastest paths on Adreno 8xx GPUs, the safer "
+                               "ones on the others.");
         if (!vk_driver_is_turnip())
-            ImGui::TextDisabled("%s", tr("These options are for Turnip: the driver in use takes the safer paths anyway."));
-        ImGui::Spacing();
-        ImGui::Text("%s", tr("Game memory on the GPU (Turnip)"));
-        changed |= tri("heap", &g_settings.gpu_heap, a8);
-        ImGui::TextDisabled("%s", tr("On: the game's memory is mapped straight into the GPU's, the fastest way. Off: what each "
-                                  "frame uses is copied instead - it draws right where the fast way doesn't, but this game "
-                                  "runs at about half the frame rate (15 fps instead of 35 on an Adreno 830). Automatic: on "
-                                  "for Adreno 8xx GPUs, off for the others. On holds over 2 GB of the GPU's memory at once: with 8 "
-                                  "GB of RAM or less the GPU may run out of it and close the game - then use Off. Applies "
-                                  "when the game starts."));
-        ImGui::Spacing();
-        changed |= ImGui::Checkbox(tr("Game memory through a shared file (experimental)"), &g_settings.heap_file);
-        ImGui::TextDisabled("%s", tr("For GPUs where the option above can't work (Mali, Xclipse): the game's memory is shared "
-                                  "with the GPU through a file the driver exports, instead of being copied each frame - "
-                                  "possibly much faster, but untested on those GPUs: if the game draws wrong, runs slower "
-                                  "or closes, turn it off. Needs 8 GB of RAM or more. Applies when the game starts."));
+            gpu_d += std::string("\n\n") + tr("These options are for Turnip: the driver in use takes the safer paths anyway.");
+        opt_info("This GPU", vk_gpu_desc(), gpu_d.c_str());
+        changed |= tri("Game memory on the GPU (Turnip)", &g_settings.gpu_heap, heap_auto,
+                       "On: the game's memory is mapped straight into the GPU's, the fastest way. Off: what each "
+                       "frame uses is copied instead - it draws right where the fast way doesn't, but this game "
+                       "runs at about half the frame rate (15 fps instead of 35 on an Adreno 830). Automatic: on "
+                       "for Adreno 7xx and 8xx GPUs, off for the others. On holds over 2 GB of the GPU's memory at once: with 8 "
+                       "GB of RAM or less the GPU may run out of it and close the game - then use Off. Applies "
+                       "when the game starts.");
+        std::string file_d = tr("For GPUs where the option above can't work (Mali, Xclipse): the game's memory is shared "
+                                "with the GPU through a file the driver exports, instead of being copied each frame - "
+                                "possibly much faster, but untested on those GPUs: if the game draws wrong, runs slower "
+                                "or closes, turn it off. Needs 8 GB of RAM or more. Applies when the game starts.");
         if (!vk_heap_file_possible())
-            ImGui::TextDisabled("%s", tr("This driver can't export its memory: the option does nothing here."));
-        ImGui::Spacing();
-        ImGui::Text("%s", tr("Draw-target reads in place"));
-        changed |= tri("inplace", &g_settings.inplace_reads, a78);
-        ImGui::TextDisabled("%s", tr("On: decals and effects read the image they draw on as it is, the fastest way. Off: a copy "
-                                  "of it each time, slower (fewer fps) but by the Vulkan rules. Automatic: on for Adreno 7xx "
-                                  "and 8xx and Mali GPUs, off for the others. Applies when the game starts."));
-        ImGui::Spacing();
-        ImGui::Text("%s", tr("Turnip low-resolution Z (LRZ)"));
-        changed |= tri("lrz", &g_settings.turnip_lrz, a8);
-        ImGui::TextDisabled("%s", tr("Turnip's early depth test, a little faster. Off can fix missing or broken drawing on "
-                                  "some Adreno GPUs. Automatic: on for Adreno 8xx GPUs, off for the others. Applies when "
-                                  "TOTKDroid restarts."));
-        ImGui::Spacing();
-        ImGui::Text("%s", tr("Driver variables"));  // (#227: g_settings.driver_env, vulkan/device.c)
-        ImGui::SetNextItemWidth(-FLT_MIN);
-        changed |= ImGui::InputTextWithHint("##driverenv", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1", g_settings.driver_env,
-                                            sizeof g_settings.driver_env);
-        ImGui::TextDisabled("%s", tr("Advanced: switches the Vulkan driver reads when it starts, as NAME=value, separated by "
-                                  "spaces. Leave it empty unless a guide for your phone tells you which ones. Applies when "
-                                  "TOTKDroid restarts."));
+            file_d += std::string("\n\n") + tr("This driver can't export its memory: the option does nothing here.");
+        changed |= opt_toggle("Game memory through a shared file (experimental)", &g_settings.heap_file, false, file_d.c_str());
+        changed |= tri("Draw-target reads in place", &g_settings.inplace_reads, a78,
+                       "On: decals and effects read the image they draw on as it is, the fastest way. Off: a copy "
+                       "of it each time, slower (fewer fps) but by the Vulkan rules. Automatic: on for Adreno 7xx "
+                       "and 8xx and Mali GPUs, off for the others. Applies when the game starts.");
+        changed |= tri("Turnip low-resolution Z (LRZ)", &g_settings.turnip_lrz, a8,
+                       "Turnip's early depth test, a little faster. Off can fix missing or broken drawing on "
+                       "some Adreno GPUs. Automatic: on for Adreno 8xx GPUs, off for the others. Applies when "
+                       "TOTKDroid restarts.");
+        // (#227: g_settings.driver_env, vulkan/device.c)
+        changed |= opt_text("Driver variables", g_settings.driver_env, sizeof g_settings.driver_env,
+                            "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1",
+                            "Advanced: switches the Vulkan driver reads when it starts, as NAME=value, separated by "
+                            "spaces. Leave it empty unless a guide for your phone tells you which ones. Applies when "
+                            "TOTKDroid restarts.");
+        opt_group_end();
         bool lrz_now = g_settings.turnip_lrz < 0 ? a8 : g_settings.turnip_lrz != 0;
         if (lrz_now != vk_lrz_at_start() || strcmp(g_settings.driver_env, vk_driver_env_at_start())) {  // (read once, at the start)
-            ImGui::Text("%s", tr("Restart TOTKDroid to apply it."));
-            ImGui::SameLine();
+            ui::notice("Restart TOTKDroid to apply it.");
             ImGui::PushID("lrz");  // (the driver's own Restart now may be showing too)
-            if (ImGui::Button(tr("Restart now"))) {
+            ui::actions_begin();
+            ui::actions_next("Restart now", ui::B_PRIMARY);
+            if (ui::button("Restart now", ui::B_PRIMARY)) {
                 settings_save();
                 android_call("restartApp");
             }
+            ui::actions_end();
             ImGui::PopID();
         }
         if (!g_log_folder_read) {
@@ -1892,148 +1885,578 @@ static void prelaunch_tab(float sc) {
         pthread_mutex_lock(&g_lock);
         std::string folder = g_log_folder;
         pthread_mutex_unlock(&g_lock);
-        ImGui::Spacing();
-        if (ImGui::Checkbox(tr("Save a log file"), &g_settings.log_file)) {
+        opt_section("Log file");
+        if (opt_toggle("Save a log file", &g_settings.log_file, false,
+                       "Writes what the app reports (GPU, driver, errors) to totkrecomp-log.txt in a folder you "
+                       "choose (create one, e.g. Download/TOTKRecomp), to open on the phone and send with a "
+                       "bug report. Turn it on and play until the problem shows; after a crash, the run "
+                       "before is kept as totkrecomp-log-previous.txt.")) {
             changed = true;
             if (g_settings.log_file && folder.empty()) android_call("pickLogFolder");  // (then nativeLogFolderPicked)
             else android_log_file(g_settings.log_file);
         }
-        ImGui::TextDisabled("%s", tr("Writes what the app reports (GPU, driver, errors) to totkrecomp-log.txt in a folder you "
-                                  "choose (create one, e.g. Download/TOTKRecomp), to open on the phone and send with a "
-                                  "bug report. Turn it on and play until the problem shows; after a crash, the run "
-                                  "before is kept as totkrecomp-log-previous.txt."));
-        if (folder.empty()) ImGui::TextDisabled("%s", tr("No folder chosen: the log stays in the app's own folder, which "
+        char folder_d[1400];
+        if (folder.empty())
+            snprintf(folder_d, sizeof folder_d, "%s", tr("No folder chosen: the log stays in the app's own folder, which "
                                                          "Android only lets a computer (adb) read."));
-        else ImGui::Text(tr("Log folder: %s"), folder.c_str());
-        ImGui::PushID("logdir");
-        if (ImGui::Button(tr(folder.empty() ? "Choose folder" : "Change folder"))) android_call("pickLogFolder");
-        ImGui::PopID();
-        ImGui::PopTextWrapPos();
+        else snprintf(folder_d, sizeof folder_d, tr("Log folder: %s"), folder.c_str());
+        if (opt_button("Log folder", folder_d, folder.empty() ? "Choose" : "Change")) android_call("pickLogFolder");
         if (changed) settings_save();
     }
-    ImGui::Spacing();
-    ImGui::Spacing();
 #endif
-    heading("Game files");
-    ImGui::Text(tr("Game version: %s"), version_name(rt_game_version()));
-    ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("%s", tr("Tears of the Kingdom 1.4.3 (the game with its last update)."));
-    ImGui::PopTextWrapPos();
-    if (ImGui::Button(tr("Versions and setup"))) g_open_files = true;
+    opt_section("Game files");
+    opt_info("Game version", version_name(rt_game_version()), "Tears of the Kingdom 1.4.3 (the game with its last update).");
+    if (opt_button("Versions and setup", NULL, "Manage")) g_open_files = true;
     static double gb = -1;
     if (gb < 0) gb = rt_game_files_size(g_root.c_str()) / 1e9;
 #ifdef __ANDROID__
     // (no file manager to show the folder in)
 #elif defined(_WIN32)
-    if (ImGui::Button("Show in Explorer")) reveal_folder(g_root);
+    if (opt_button("Show in Explorer", NULL, "Open")) reveal_folder(g_root);
 #elif defined(__linux__)
-    if (ImGui::Button("Open folder")) reveal_folder(g_root);
+    if (opt_button("Open folder", NULL, "Open")) reveal_folder(g_root);
 #else
-    if (ImGui::Button("Show in Finder")) reveal_folder(g_root);
-#endif
-#ifndef __ANDROID__
-    ImGui::SameLine();
+    if (opt_button("Show in Finder", NULL, "Open")) reveal_folder(g_root);
 #endif
     static bool shot_del = getenv("LARECOMP_LAUNCHER_SHOT") && strstr(getenv("LARECOMP_LAUNCHER_SHOT"), ":askdelete");
-    if (ImGui::Button(tr("Delete game files")) || shot_del) ImGui::OpenPopup("##delfiles"), shot_del = false;  // (test: :askdelete)
-    if (ImGui::BeginPopupModal("##delfiles", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
-        ImGui::PushFont(g_font_menu);
-        ImGui::TextColored(ImVec4(1, 0.72f, 0.4f, 1), "%s", tr("Are you sure?"));
-        ImGui::PopFont();
-        ImGui::Text(tr("This deletes TOTKDroid's copy of the game files (%.1f GB)."), gb);
-        ImGui::TextDisabled("%s", tr("Saves and settings are kept. Your own game files aren't touched."));
+    {
+        char gbs[32];
+        snprintf(gbs, sizeof gbs, "%.1f GB", gb);
+        std::string del_d = std::string(tr("Frees the space TOTKDroid's copy of the game files takes. "
+                                           "Saves and settings are kept, and your own game files aren't touched: you can "
+                                           "set the game files up again from them.")) + "\n\n" + gbs;
+        if (opt_button("Delete game files", del_d.c_str(), "Delete") || shot_del) ImGui::OpenPopup("##delfiles"), shot_del = false;  // (test: :askdelete)
+    }
+    {   // the confirmation (a modal): what goes, what stays
+        char body_buf[400];
+        snprintf(body_buf, sizeof body_buf, tr("This deletes TOTKDroid's copy of the game files (%.1f GB)."), gb);
+        std::string body = std::string(body_buf) + "\n\n" + tr("Saves and settings are kept. Your own game files aren't touched.");
         if (rt_dev_mode()) {  // (a source checkout: the files are the project's own extracted/)
             bool abs = !g_root.empty() && (g_root[0] == '/' || (g_root.size() > 1 && g_root[1] == ':'));
             std::string where = abs ? g_root : std::string(rt_data_root()) + "/" + g_root;
-            ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "Dev checkout: this is %s", where.c_str());
+            body += "\n\nDev checkout: this is " + where;
         }
-        ImGui::Spacing();
-        if (ImGui::Button(tr("Delete"), ImVec2(220 * sc, 0))) {
+        if (ui::confirm("##delfiles", "Delete the game files?", body.c_str(), "Delete", true) == 1) {
             bool ok = rt_remove_game_files(g_root.c_str());  // (runtime/paths.c: only what the extraction made)
             set_job(ok ? "Game files deleted." : "Could not delete the game files (not in TOTKDroid's data folder?).", !ok);
             g_files_deleted = true, gb = -1;
-            ImGui::CloseCurrentPopup();
         }
-        ImGui::SameLine();
-        ImGui::SetItemDefaultFocus();
-        if (ImGui::Button(tr("Cancel"), ImVec2(220 * sc, 0)) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) ||
-            ImGui::IsKeyPressed(ImGuiKey_Escape, false))
-            ImGui::CloseCurrentPopup();
-        ImGui::EndPopup();
     }
 #ifdef __ANDROID__
-    ImGui::Spacing();
-    ImGui::Spacing();
-    heading("Saves");
+    opt_section("Saves");
     {
         pthread_mutex_lock(&g_lock);
         std::string msg = g_save_msg;
         bool failed = g_save_failed, sbusy = g_save_busy;
         pthread_mutex_unlock(&g_lock);
-        ImGui::PushTextWrapPos(0);
-        ImGui::TextDisabled("%s", tr("The saves are in the app's own folder, out of file managers' reach. Export saves this "
-                                     "version's as one .zip where you choose (to keep, edit, send or move them). Import "
-                                     "replaces them with the saves in a .zip - one exported here, or any holding slot_00, "
-                                     "slot_01... and option.sav; Import from folder takes an emulator's save folder. The ones before "
-                                     "are kept beside them. A save from a newer version of the game may not load in an "
-                                     "older one."));
-        if (sbusy) ImGui::BeginDisabled();
-        if (ImGui::Button(tr("Export saves"))) {
+        auto save_job = [&](const char *method) {
             pthread_mutex_lock(&g_lock);
             g_save_busy = true, g_save_msg.clear();
             pthread_mutex_unlock(&g_lock);
-            android_call("pickSaveExport");  // (then nativeSaveDone)
-        }
-        ImGui::SameLine();
-        if (ImGui::Button(tr("Import saves"))) {
-            pthread_mutex_lock(&g_lock);
-            g_save_busy = true, g_save_msg.clear();
-            pthread_mutex_unlock(&g_lock);
-            android_call("pickSaveImport");
-        }
-        ImGui::SameLine();
-        if (ImGui::Button(tr("Import from folder"))) {
-            pthread_mutex_lock(&g_lock);
-            g_save_busy = true, g_save_msg.clear();
-            pthread_mutex_unlock(&g_lock);
-            android_call("pickSaveImportFolder");
-        }
-        if (sbusy) ImGui::EndDisabled();
-        if (!msg.empty()) {
-            if (failed) ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "%s", msg.c_str());
-            else ImGui::Text("%s", msg.c_str());
-        }
-        ImGui::PopTextWrapPos();
+            android_call(method);
+        };
+        if (sbusy) opt_disable_next();
+        if (opt_button("Export saves", "The saves are in the app's own folder, out of file managers' reach. Export saves "
+                       "this version's as one .zip where you choose (to keep, edit, send or move them).", "Export"))
+            save_job("pickSaveExport");  // (then nativeSaveDone)
+        if (sbusy) opt_disable_next();
+        if (opt_button("Import saves", "Replaces them with the saves in a .zip - one exported here, or any holding slot_00, "
+                       "slot_01... and option.sav. The ones before are kept beside them. A save from a newer version of "
+                       "the game may not load in an older one.", "Import"))
+            save_job("pickSaveImport");
+        if (sbusy) opt_disable_next();
+        if (opt_button("Import from folder", "Takes an emulator's save folder. The ones before are kept beside them.", "Import"))
+            save_job("pickSaveImportFolder");
+        opt_group_end();
+        if (!msg.empty()) ui::notice(msg.c_str(), failed);
     }
 #endif
-    ImGui::Spacing();
-    ImGui::Spacing();
-    heading("Game font");
+    opt_section("Game font");
     import_fonts();
     bool fs = have_font(FONT_STD, 4), fe = have_font(FONT_EXT, 2);
-    ImGui::Text(tr("Text: %s    Button icons: %s"), tr(fs ? "Nintendo font (imported)" : "substitute (Hiragino Sans)"),
-                tr(fe ? "imported" : "substitute"));
-    ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("%s", tr("Fonts aren't included. For the original look, dump them from your own Switch and import: "
-                                 "nintendo_udsg-r_std_003.bfttf (text) and nintendo_ext_003.bfttf (button icons). "
-                                 ".ttf versions with the same names work too."));
-    ImGui::PopTextWrapPos();
-    if (!g_font_msg.empty()) ImGui::Text("%s", tr(g_font_msg.c_str()));
+    opt_info("Text", tr(fs ? "Nintendo font (imported)" : "substitute (Hiragino Sans)"),
+             "Fonts aren't included. For the original look, dump them from your own Switch and import: "
+             "nintendo_udsg-r_std_003.bfttf (text) and nintendo_ext_003.bfttf (button icons). "
+             ".ttf versions with the same names work too.");
+    opt_info("Button icons", tr(fe ? "imported" : "substitute"));
     static const SDL_DialogFileFilter font_f[] = {{"Switch fonts", "bfttf;ttf"}};
-    if (ImGui::Button(tr("Import fonts"))) SDL_ShowOpenFileDialog(picked_fonts, NULL, g_launcher_win, font_f, 1, NULL, true);
-    if (fs || fe) {
-        ImGui::SameLine();
-        if (ImGui::Button(tr("Use substitute font"))) remove_fonts();
-    }
+    if (opt_button("Import fonts", NULL, "Import")) SDL_ShowOpenFileDialog(picked_fonts, NULL, g_launcher_win, font_f, 1, NULL, true);
+    if ((fs || fe) && opt_button("Use substitute font", NULL, "Use")) remove_fonts();
+    opt_group_end();
+    if (!g_font_msg.empty()) ui::notice(g_font_msg.c_str());
+    opt_end();
 }
+
+#ifdef __ANDROID__
+// ------------------------------------------------------------------ the start screen, TOTKDroid Zonai Mobile UI
+// (design/mobile-menu-v2: TELA-INICIAL.md, CARROSSEL-INICIAL.md, home.css; BOTWRecomp's v2.1 start screen in the Zonai
+// colours, landscape only) The Hyrule sky islands under two jade gradients; the
+// project's mark at the top, the game's name, PLAY (gold), SETTINGS and - while the game files aren't ready - SET UP
+// GAME FILES on the left; on the right a carousel of the banner and a newer release (both open the project's GitHub);
+// the installation, the game's and the app's versions and QUIT (asks first) along the bottom. The actions are the old
+// ones: PLAY's first-run questions, Settings' tab memory, Setup's busy state.
+static bool g_home_bg;  // the app is in the background (the carousel's timer waits)
+
+// A big action of the start screen: its Zonai icon (Image Gen, its own colours - never the arrow's dark tint), a name
+// over a line of description, an arrow. kind 0 PLAY, 1 SETTINGS, 2 SET UP GAME FILES.
+static bool home_button(const char *id, int kind, ui::ZonaiIcon ic, const char *name, const char *desc, bool enabled,
+                        float w) {
+    using namespace ui;
+    bool play = kind == 0;
+    Font nf = play ? F_PLAY : F_HOME_BUTTON;
+    // (home.css: padding 9 18 9 9, gap 10; the icon's canvas 60 for PLAY and 52 for the others - the atlas cuts the
+    // art to its edges, so it is drawn at about two thirds of that)
+    float padl = 9 * k, padx = 18 * k, pady = 9 * k, isz = play ? 40.0f : 35.0f, gap = 10 * k, cell = (play ? 60 : 52) * k;
+    const char *n = tr(name), *d = tr(desc);
+    float tw = w - padl - padx - cell - gap - (play ? 22 : 20) * k - 12 * k;
+    float dh, nh = size(nf);  // (the name's height: before the description's size override)
+    {
+        SizeOverride so(13);
+        dh = text_size(F_SESSION, d, tw, play ? 0 : 1.45f).y;
+    }
+    float th = nh + (play ? 3 : 4) * k + dh;
+    float h = fmaxf((play ? 77 : 72) * k, 2 * pady + fmaxf(th, cell));
+    ImVec2 a = ImGui::GetCursorScreenPos(), b(a.x + w, a.y + h);
+    ImGui::PushID(id);
+    ImGui::BeginDisabled(!enabled);
+    ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
+    bool hit = ImGui::InvisibleButton("##home", ImVec2(w, h), ImGuiButtonFlags_EnableNav);
+    ImGui::PopStyleColor();
+    bool foc = nav_focused(), held = ImGui::IsItemActive();
+    bool hov = ImGui::IsItemHovered() && ImGui::GetIO().MouseSource == ImGuiMouseSource_Mouse;
+    ImGui::EndDisabled();
+    ImGui::PopID();
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    float al = enabled ? 1 : 0.4f, r = (play ? 13 : 12) * k;
+    ImU32 fill = play ? (hov || held ? UI_RGBA(0xE9, 0xD9, 0xA8, 0xFF) : col::primary_fill)
+                      : UI_RGBA(0x14, 0x39, 0x2E, 0xE8);
+    if (!play && (hov || held)) fill = UI_RGBA(0x1F, 0x4A, 0x3C, 0xFF);
+    ImU32 border = play ? UI_RGBA(0xFF, 0xF0, 0xBD, 0x44) : kind == 2 ? UI_RGBA(0xD8, 0xC9, 0x95, 0x55) : UI_RGBA(0xAC, 0xBD, 0xA3, 0x2B);
+    dl->AddRectFilled(a, b, alpha(fill, al), r);
+    dl->AddRect(a, b, alpha(border, al), r, 0, fmaxf(1, k));
+    float cy = (a.y + b.y) * 0.5f, x = a.x + padl;
+    zicon(dl, ic, ImVec2(x + cell * 0.5f, cy), isz, al);
+    x += cell + gap;
+    float ty = cy - th * 0.5f;
+    text(dl, nf, ImVec2(x, ty), alpha(play ? col::primary_text : UI_RGBA(0xE8, 0xE8, 0xD5, 0xFF), al), n);
+    {
+        SizeOverride so(13);
+        text(dl, F_SESSION, ImVec2(x, ty + nh + (play ? 3 : 4) * k),
+             alpha(play ? UI_RGBA(0x34, 0x47, 0x3B, 0xFF) : UI_RGBA(0xA5, 0xBB, 0xAF, 0xFF), al), d, tw, play ? 0 : 1.45f);
+    }
+    // (the arrow: dark on the gold PLAY - the arrow's own tint, not the icon's - light on the others)
+    icon(dl, I_ARROW_RIGHT, ImVec2(b.x - padx - (play ? 11 : 10) * k, cy), play ? 22 : 20,
+         play ? alpha(IM_COL32(40, 44, 36, 255), 0.75f * al) : alpha(IM_COL32_WHITE, 0.8f * al));
+    if (foc) focus_ring(dl, a, b, r);
+    return hit && enabled;
+}
+
+// The carousel (banner + a newer release): one slide at a time, 5 s each while there are two, a single timer that
+// waits while a finger is on it, the cursor is in it, a dialog is open or the app is away, and starts over after any
+// manual change. A horizontal swipe changes the slide (never opens it); a tap opens the slide's GitHub page.
+static void home_carousel(ImVec2 p, float w, bool draw_only_measure, float *out_h) {
+    using namespace ui;
+    enum { BANNER, UPDATE };
+    int slides[2], n = 0;
+    if (g_banner && g_banner_w > 0 && g_banner_h > 0) slides[n++] = BANNER;
+    pthread_mutex_lock(&g_update_lock);
+    std::string upd = g_update_tag;
+    pthread_mutex_unlock(&g_update_lock);
+    if (!upd.empty()) slides[n++] = UPDATE;
+    *out_h = 0;
+    if (!n) return;
+    static int shown = BANNER;  // (the slide on screen, by what it is: kept when the other one comes or goes)
+    static double next_at;
+    static bool paused, swiped, touching;
+    static ImVec2 press_at;
+    int idx = 0;
+    for (int i = 0; i < n; i++) if (slides[i] == shown) idx = i;
+    shown = slides[idx];
+    // the slide's content: its height decides the card's (at least 258)
+    float pad = 24 * k, main_h;
+    float img_w = w, img_h = w * 9 / 16;  // (the banner: a 16:9 area, contained)
+    char title[160];
+    snprintf(title, sizeof title, tr("Version %s is available."), tag_label(upd, false).c_str());
+    const char *body = tr("See what changed and download the latest version.");
+    // (each slide's own height; the card takes the tallest present, so it doesn't jump when the slides turn, and the
+    // shorter one's content sits in its middle - the preview's justify-content: center)
+    float banner_h = img_h + 2 * 15 * k + size(F_SESSION) * 1.2f + 7 * k + size(F_BUTTON) * 1.2f, update_h;
+    {
+        SizeOverride so(10);
+        update_h = pad + size(F_SECTION);
+    }
+    update_h += 14 * k + text_size(F_PROMO_TITLE, title, w - 2 * pad, 1.2f).y + 10 * k +
+                text_size(F_HELP, body, w - 2 * pad, 1.5f).y + 16 * k + 48 * k + pad;
+    main_h = 258 * k;
+    for (int i = 0; i < n; i++) main_h = fmaxf(main_h, slides[i] == BANNER ? banner_h : update_h);
+    float nav_h = n > 1 ? 48 * k : 0, h = main_h + nav_h;
+    *out_h = h;
+    if (draw_only_measure) return;
+
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    ImVec2 a = p, b(p.x + w, p.y + h);
+    dl->AddRectFilled(a, b, UI_RGBA(0x10, 0x2F, 0x25, 0xEF), 16 * k);
+    ImGuiIO &io = ImGui::GetIO();
+    double now = ImGui::GetTime();
+    bool focus_in = false;
+    int step = 0;
+    // the slide: one link over its whole area
+    ImGui::SetCursorScreenPos(a);
+    ImGui::PushID("carousel");
+    ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
+    bool open = ImGui::InvisibleButton("##slide", ImVec2(w, main_h), ImGuiButtonFlags_EnableNav);
+    ImGui::PopStyleColor();
+    ImGuiID slide_id = ImGui::GetItemID();
+    bool sfoc = nav_focused();
+    focus_in |= sfoc;
+    if (ImGui::IsItemActivated()) press_at = io.MousePos, swiped = false, touching = true;
+    if (ImGui::IsItemActive()) {
+        float dx = io.MousePos.x - press_at.x, dy = io.MousePos.y - press_at.y;
+        if (!swiped && fabsf(dx) > 40 * k && fabsf(dx) > fabsf(dy) * 1.25f) swiped = true, step = dx < 0 ? 1 : -1;
+    } else touching = false;
+    if (open && swiped) open = false, swiped = false;  // (a swipe never opens the page)
+    if (sfoc && n > 1) {
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft) || ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) step = -1;
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight) || ImGui::IsKeyPressed(ImGuiKey_RightArrow)) step = 1;
+        for (ImGuiKey key : {ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadDpadRight, ImGuiKey_LeftArrow, ImGuiKey_RightArrow})
+            ImGui::SetKeyOwner(key, slide_id);
+    }
+    if (open) SDL_OpenURL(shown == BANNER ? "https://github.com/mamcjr/TOTKDroid" : (RELEASE_PAGE + upd).c_str());
+    dl->PushClipRect(a, ImVec2(b.x, a.y + main_h), true);
+    if (shown == BANNER) {
+        dl->AddRectFilled(a, ImVec2(b.x, a.y + img_h), UI_RGBA(0x0C, 0x21, 0x1B, 0xFF), 16 * k, ImDrawFlags_RoundCornersTop);
+        float s = fminf(img_w / g_banner_w, img_h / g_banner_h), bw = g_banner_w * s, bh = g_banner_h * s;
+        ImVec2 i0(a.x + (img_w - bw) * 0.5f, a.y + (img_h - bh) * 0.5f);
+        dl->AddImage(BANNER_TEXID, i0, ImVec2(i0.x + bw, i0.y + bh));
+        float y = a.y + img_h + 15 * k + (main_h - banner_h) * 0.5f;
+        {
+            SizeOverride so(13);
+            text(dl, F_SESSION, ImVec2(a.x + 18 * k, y), UI_RGBA(0xB7, 0xC7, 0xB7, 0xFF), tr("Made with the community's support"));
+        }
+        y += size(F_SESSION) * 1.2f + 7 * k;
+        SizeOverride so(14);
+        const char *cta = tr("See on GitHub");
+        float cw = text_size(F_BUTTON, cta).x;
+        text(dl, F_BUTTON, ImVec2(a.x + 18 * k, y), col::gold, cta);
+        icon(dl, I_ARROW_OUT, ImVec2(a.x + 18 * k + cw + 8 * k + 9 * k, y + size(F_BUTTON) * 0.5f), 18);
+    } else {
+        float y = a.y + pad + (main_h - update_h) * 0.5f, x = a.x + pad, tw = w - 2 * pad;
+        {
+            SizeOverride so(10);
+            y += text(dl, F_SECTION, ImVec2(x, y), col::gold_text, ui_upper(tr("New version")).c_str(), 0, 0, 1.7f);
+        }
+        y += 14 * k;
+        y += text(dl, F_PROMO_TITLE, ImVec2(x, y), col::text_primary, title, tw, 1.2f, -0.4f) + 10 * k;
+        y += text(dl, F_HELP, ImVec2(x, y), UI_RGBA(0xB7, 0xC7, 0xB7, 0xFF), body, tw, 1.5f) + 16 * k;
+        dl->AddLine(ImVec2(x, y), ImVec2(x + tw, y), UI_RGBA(0xA8, 0xB9, 0xA5, 0x30), fmaxf(1, k));
+        SizeOverride so(14);
+        const char *cta = tr("See the update on GitHub");
+        float cy = y + 15 * k + (48 * k - 15 * k) * 0.5f;
+        text(dl, F_BUTTON, ImVec2(x, cy - size(F_BUTTON) * 0.5f), col::gold, cta);
+        icon(dl, I_ARROW_OUT, ImVec2(x + tw - 9 * k, cy), 18);
+    }
+    dl->PopClipRect();
+    if (sfoc) focus_ring(dl, ImVec2(a.x + 7.5f * k, a.y + 7.5f * k), ImVec2(b.x - 7.5f * k, a.y + main_h - 7.5f * k), 12 * k);
+    if (n > 1) {  // prev, the dots, Pause / Resume, next - each a 48 target
+        float ny = a.y + main_h;
+        dl->AddLine(ImVec2(a.x, ny), ImVec2(b.x, ny), UI_RGBA(0xA8, 0xB9, 0xA5, 0x22), fmaxf(1, k));
+        auto nav_button = [&](const char *bid, ImVec2 at, float bw) {
+            ImGui::SetCursorScreenPos(at);
+            ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
+            bool c = ImGui::InvisibleButton(bid, ImVec2(bw, 48 * k), ImGuiButtonFlags_EnableNav);
+            ImGui::PopStyleColor();
+            bool f = nav_focused();
+            focus_in |= f;
+            if (f) focus_ring(dl, ImVec2(at.x + 6 * k, at.y + 6 * k), ImVec2(at.x + bw - 6 * k, at.y + 42 * k), 8 * k);
+            return c;
+        };
+        const char *pl = tr(paused ? "Resume" : "Pause");
+        float pw;
+        {
+            SizeOverride so(12);
+            pw = fmaxf(64 * k, text_size(F_BUTTON, pl).x + 20 * k);
+        }
+        float dots_w = n * 44 * k, inner = w - 16 * k, free = inner - 48 * k * 2 - dots_w - pw;
+        float gap = free / 3, x = a.x + 8 * k;
+        if (nav_button("##prev", ImVec2(x, ny), 48 * k)) step = -1;
+        icon(dl, I_ARROW_LEFT, ImVec2(x + 24 * k, ny + 24 * k), 18);
+        x += 48 * k + gap;
+        for (int i = 0; i < n; i++) {
+            ImGui::PushID(i);
+            if (nav_button("##dot", ImVec2(x, ny + 2 * k), 44 * k) && i != idx) step = i - idx;
+            ImGui::PopID();
+            dl->AddCircleFilled(ImVec2(x + 21.5f * k, ny + 24 * k), 3.5f * k,
+                                i == idx ? UI_RGBA(0x7E, 0xE0, 0xB7, 0xFF) : UI_RGBA(0x82, 0x9B, 0x8B, 0x66), 12);
+            x += 44 * k;
+        }
+        x += gap;
+        if (nav_button("##pause", ImVec2(x, ny), pw)) paused = !paused, next_at = now + 5;
+        {
+            SizeOverride so(12);
+            float tw = text_size(F_BUTTON, pl).x;
+            text(dl, F_BUTTON, ImVec2(x + (pw - tw) * 0.5f, ny + 24 * k - size(F_BUTTON) * 0.5f), UI_RGBA(0xD8, 0xC9, 0x95, 0xFF), pl);
+        }
+        x = b.x - 8 * k - 48 * k;
+        if (nav_button("##next", ImVec2(x, ny), 48 * k)) step = 1;
+        icon(dl, I_ARROW_RIGHT, ImVec2(x + 24 * k, ny + 24 * k), 18);
+    }
+    dl->AddRect(a, b, UI_RGBA(0xC7, 0xC6, 0xA6, 0x38), 16 * k, 0, fmaxf(1, k));
+    ImGui::PopID();
+    // the timer: one, 5 s from the last change; it doesn't run while waiting (it starts over when it may again)
+    bool waits = n < 2 || paused || touching || focus_in || g_home_bg || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
+    if (step && n > 1) idx = ((idx + step) % n + n) % n, shown = slides[idx], next_at = now + 5;
+    else if (waits || next_at <= 0) next_at = now + 5;
+    else if (now >= next_at) idx = (idx + 1) % n, shown = slides[idx], next_at = now + 5;
+    ImGui::SetCursorScreenPos(ImVec2(a.x, b.y));
+    ImGui::Dummy(ImVec2(0, 0));
+}
+
+static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *page, bool *play, float s) {
+    using namespace ui;
+    frame_begin(ds.y);
+    {   // the art, then home.css's gradients: one from the bottom (header / footer), one from the left (the actions)
+        ImDrawList *bg = ImGui::GetBackgroundDrawList();
+        background_art(bg, ImVec2(0, 0), ds);
+        const struct { float at; ImU32 c; } v[] = {{0, UI_RGBA(0x07, 0x1E, 0x19, 0xAA)}, {0.5f, UI_RGBA(0x0B, 0x23, 0x20, 0x00)},
+                                                   {1, UI_RGBA(0x0E, 0x28, 0x26, 0x77)}};
+        for (int i = 0; i < 2; i++) {  // (0deg: from the bottom up)
+            float y0 = ds.y * (1 - v[i + 1].at), y1 = ds.y * (1 - v[i].at);
+            bg->AddRectFilledMultiColor(ImVec2(0, y0), ImVec2(ds.x, y1), v[i + 1].c, v[i + 1].c, v[i].c, v[i].c);
+        }
+        const struct { float at; ImU32 c; } hz[] = {{0, UI_RGBA(0x07, 0x1E, 0x19, 0xF5)}, {0.34f, UI_RGBA(0x0E, 0x2B, 0x23, 0xDC)},
+                                                    {0.78f, UI_RGBA(0x12, 0x38, 0x2C, 0x22)}, {1, UI_RGBA(0x12, 0x38, 0x2C, 0x22)}};
+        for (int i = 0; i < 3; i++)
+            bg->AddRectFilledMultiColor(ImVec2(ds.x * hz[i].at, 0), ImVec2(ds.x * hz[i + 1].at, ds.y), hz[i].c, hz[i + 1].c,
+                                        hz[i + 1].c, hz[i].c);
+    }
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    ImVec4 in = insets();
+    ImVec2 A(in.x, in.y), B(ds.x - in.z, ds.y - in.w);
+    float W = B.x - A.x, H = B.y - A.y;
+    bool low = H / k < 650;  // (home.css: max-height 650, the compact composition)
+    {   // the whole composition fits the screen's height, as the reference's does: a landscape phone is ~480 units tall
+        // against its 730, and scrolling hid the game's name and cut the banner. Everything is drawn a little smaller
+        // together (never the text alone) - the compact header, body and footer, the hero and the actions
+        bool setup = !status.empty() || busy;
+        // (header + body padding + footer, then the hero: eyebrow, the two-line title, intro, state, PLAY + SETTINGS)
+        float hs = low || W / H > 2.1f ? 52 : 64;
+        float need = (low ? 76 + 6 + 16 + 60 : 88 + 8 + 24 + 64) + (22 + 2 * 1.02f * hs + (low ? 45.5f : 53.5f) + 32 + 159 + 3);
+        if (setup) need += 82;
+        k = fminf(k, H / need);
+    }
+    bool mid = W / k <= 1050;  // (701-1050: the narrower text column)
+
+    // ---- header: the mark (the Zonai crest, TOTK Droid, ANDROID) and BETA for a beta build
+    // (side margins tighter than home.css's 38 / 54 / 36: on a phone they ate the screen - the user, 2026-11-28)
+    float hx = 22 * k, hy = (low ? 14 : 20) * k, mark = 48 * k;
+    {
+        ImVec2 m0(A.x + hx, A.y + hy);
+        zicon(dl, Z_CREST, ImVec2(m0.x + mark * 0.5f, m0.y + mark * 0.5f), 38);  // (home.css: the crest's 56 canvas, no box)
+        float tx = m0.x + mark + 12 * k, l1 = size(F_BRAND) * 24 / 21, l2;
+        {
+            SizeOverride so(9);
+            l2 = size(F_BADGE);
+        }
+        float ty = m0.y + (mark - (l1 + 5 * k + l2)) * 0.5f;
+        float bw;
+        {   // (home.css .brand: 24, 600, "TOTK" and a lighter "Droid")
+            SizeOverride so(24);
+            bw = text_size(F_HEADER, "TOTK", 0, 0, -0.4f).x;
+            text(dl, F_HEADER, ImVec2(tx, ty), UI_RGBA(0xF0, 0xED, 0xDB, 0xFF), "TOTK", 0, 0, -0.4f);
+            text(dl, F_VALUE, ImVec2(tx + bw, ty), UI_RGBA(0xD0, 0xD9, 0xCD, 0xFF), "Droid", 0, 0, -0.4f);
+        }
+        SizeOverride so(9);
+        text(dl, F_BADGE, ImVec2(tx, ty + l1 + 5 * k), UI_RGBA(0xC3, 0xCB, 0xB4, 0xFF), "ANDROID", 0, 0, 4);
+    }
+    std::string ver = app_version();
+    if (ver.find("beta") != std::string::npos) {
+        SizeOverride so(11);
+        const char *t = "BETA";
+        ImVec2 ts = text_size(F_BADGE, t, 0, 0, 1.8f);
+        ImVec2 b1(B.x - hx, A.y + hy + mark * 0.5f + (ts.y + 14 * k) * 0.5f), b0(b1.x - ts.x - 24 * k, b1.y - ts.y - 14 * k);
+        dl->AddRectFilled(b0, b1, UI_RGBA(0x12, 0x38, 0x2B, 0x66), 6 * k);
+        dl->AddRect(b0, b1, UI_RGBA(0xE4, 0xCC, 0x89, 0x45), 6 * k, 0, fmaxf(1, k));
+        text(dl, F_BADGE, ImVec2(b0.x + 12 * k, b0.y + 7 * k), UI_RGBA(0xEA, 0xD8, 0xA1, 0xFF), t, 0, 0, 1.8f);
+    }
+    float head_h = 2 * hy + mark;
+
+    // ---- footer: the installation and versions on the left, the app's version and QUIT on the right
+    float foot_h = (low ? 60 : 64) * k, foot_y = B.y - foot_h;
+    pthread_mutex_lock(&g_lock);
+    bool failed = g_job_failed;
+    std::string job = g_job;
+    pthread_mutex_unlock(&g_lock);
+    bool ready = status.empty();
+    int state = busy ? 2 : ready ? 0 : failed ? 3 : 1;  // ready, missing, preparing, failed
+    {
+        dl->AddRectFilled(ImVec2(0, foot_y), ImVec2(ds.x, ds.y), UI_RGBA(0x0C, 0x24, 0x1B, 0xDD));
+        dl->AddLine(ImVec2(0, foot_y), ImVec2(ds.x, foot_y), UI_RGBA(0xBD, 0xC8, 0xAC, 0x22), fmaxf(1, k));
+        float x = A.x + 22 * k, cy = foot_y + foot_h * 0.5f;
+        dl->AddCircleFilled(ImVec2(x + 3 * k, cy), 3 * k, state == 0 ? UI_RGBA(0x7E, 0xE0, 0xB7, 0xFF) : state == 3 ? UI_RGBA(0xDF, 0x9E, 0x88, 0xFF)
+                                                                                                 : UI_RGBA(0xD4, 0xBB, 0x76, 0xFF), 12);
+        x += 6 * k + 9 * k;
+        const char *inst = tr(state == 0 ? "Installation ready" : state == 1 ? "Game files not set up"
+                              : state == 2 ? "Setting up the game files" : "Check the game files");
+        text(dl, F_APP, ImVec2(x, cy - size(F_APP) * 0.5f), UI_RGBA(0xB1, 0xC3, 0xB6, 0xFF), inst);
+        x += text_size(F_APP, inst).x + 15 * k;
+        dl->AddLine(ImVec2(x, cy - 6.5f * k), ImVec2(x, cy + 6.5f * k), UI_RGBA(0xA6, 0xB9, 0xA5, 0x33), fmaxf(1, k));
+        x += 15 * k;
+        char gv[64];
+        if (ready) snprintf(gv, sizeof gv, tr("Game %s"), version_name(rt_game_version()));
+        else snprintf(gv, sizeof gv, "%s", tr("Game not set up"));
+        text(dl, F_APP, ImVec2(x, cy - size(F_APP) * 0.5f), UI_RGBA(0xB1, 0xC3, 0xB6, 0xFF), gv);
+        // QUIT (asks first), its Zonai icon before it (home.css: 36, gap 4)
+        const char *q = tr("Quit");
+        float qw;
+        {
+            SizeOverride so(14);
+            qw = 4 * k + 36 * k + 4 * k + text_size(F_SESSION, q).x + 4 * k;
+        }
+        ImVec2 q0(B.x - 22 * k - qw, cy - 24 * k);
+        ImGui::SetCursorScreenPos(q0);
+        ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
+        if (ImGui::InvisibleButton("##quit", ImVec2(qw, 48 * k), ImGuiButtonFlags_EnableNav)) ImGui::OpenPopup("##quit_app");
+        ImGui::PopStyleColor();
+        bool qf = nav_focused();
+        {
+            SizeOverride so(14);
+            text(dl, F_SESSION, ImVec2(q0.x + 4 * k + 36 * k + 4 * k, cy - size(F_SESSION) * 0.5f), UI_RGBA(0xC6, 0xD0, 0xB9, 0xFF), q);
+        }
+        zicon(dl, Z_EXIT, ImVec2(q0.x + 4 * k + 18 * k, cy), 26);
+        if (qf) focus_ring(dl, q0, ImVec2(q0.x + qw, q0.y + 48 * k), 8 * k);
+        if (!ver.empty()) {
+            char vl_b[96];
+            snprintf(vl_b, sizeof vl_b, tr("Version %s"), tag_label(ver, false).c_str());
+            std::string vl = vl_b;
+            SizeOverride so(11);
+            float vw = text_size(F_APP, vl.c_str()).x;
+            text(dl, F_APP, ImVec2(q0.x - 24 * k - vw, cy - size(F_APP) * 0.5f), UI_RGBA(0x8E, 0xA7, 0x9A, 0xFF), vl.c_str());
+        }
+        if (confirm("##quit_app", "Close the app?", "TOTKDroid closes. Your saves stay as they are.", "Close") == 1) exit(0);
+    }
+
+    // ---- the body: the game's name and the actions on the left, the carousel on the right; it scrolls when low
+    float body_y = A.y + head_h, body_h = foot_y - body_y;
+    float bx = (mid ? 24 : 28) * k, bt = (low ? 6 : 8) * k, bb = (low ? 16 : 24) * k;  // (home.css .home-body: 8 48 24)
+    ImGui::SetCursorScreenPos(ImVec2(A.x, body_y));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(bx, bt));
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 6 * k);
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, 0);
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, UI_RGBA(0x65, 0x86, 0x7A, 0xFF));
+    // (no scrolling: the composition is fitted to the height above)
+    ImGui::BeginChild("##home_body", ImVec2(W, body_h), ImGuiChildFlags_AlwaysUseWindowPadding,
+                      ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NavFlattened | ImGuiWindowFlags_NoScrollbar |
+                          ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(2);  // (ItemSpacing 0 stays for the body)
+    ImGui::SetScrollY(0);  // (nor does a focus move scroll it)
+    dl = ImGui::GetWindowDrawList();
+    ImVec2 c0 = ImGui::GetCursorScreenPos();
+    float cw = ImGui::GetContentRegionAvail().x, ch = body_h - bt - bb;
+    float hero_w = fminf(fminf(470 * k, cw * 0.44f), cw), act_w = fminf(390 * k, hero_w);
+    // the hero's height, to centre it (margin-block: auto)
+    float hero_size = low || W / H > 2.1f ? 52 : 64;  // (home.css: 52 on wide landscape screens)
+    float eyebrow_h = size(F_TAB) * 12 / 17 + 10 * k, title_h = 2 * 1.02f * hero_size * k;
+    float intro_h = (low ? 10 : 14) * k + 1.5f * 17 * k + (low ? 10 : 14) * k, status_h = 20 * k + 12 * k;
+    bool setup_shown = !ready || busy;
+    float acts_h = 77 * k + 10 * k + 72 * k + (setup_shown ? 10 * k + 72 * k : 0);
+    float hero_h = eyebrow_h + title_h + intro_h + status_h + acts_h + 3 * k;
+    float y = c0.y + fmaxf(0, (ch - hero_h) * 0.5f), x = c0.x;
+    {   // THE LEGEND OF ZELDA, with a short line before it
+        SizeOverride so(12);
+        dl->AddLine(ImVec2(x, y + size(F_TAB) * 0.5f), ImVec2(x + 27 * k, y + size(F_TAB) * 0.5f), UI_RGBA(0xD1, 0xC1, 0x8D, 0xFF), fmaxf(1, k));
+        text(dl, F_TAB, ImVec2(x + 39 * k, y), UI_RGBA(0xD1, 0xC1, 0x8D, 0xFF), "THE LEGEND OF ZELDA", 0, 0, 3.4f);
+        y += size(F_TAB) + 10 * k;
+    }
+    {
+        SizeOverride so(hero_size);
+        y += text(dl, F_HERO, ImVec2(x, y), UI_RGBA(0xF0, 0xED, 0xDB, 0xFF), "Tears of\nthe Kingdom", 0, 1.02f, -2);
+    }
+    y += (low ? 10 : 14) * k;
+    y += text(dl, F_VALUE, ImVec2(x, y), UI_RGBA(0xB5, 0xC5, 0xB9, 0xFF), tr("Hyrule in the palm of your hand."), hero_w, 1.5f);
+    y += (low ? 10 : 14) * k;
+    {   // the installation's state: ready, what's missing, setting up (a pulsing dot), the failure
+        std::string st = state == 0 ? tr("Everything is ready to start.") : state == 2 ? tr("Setting up the game files...")
+                       : state == 3 && !job.empty() ? tr(job.c_str()) : tr(status.c_str());
+        ImU32 c = state == 0 ? UI_RGBA(0xBD, 0xCE, 0xBD, 0xFF) : state == 3 ? col::error_text : col::notice_text;
+        SizeOverride so(13);
+        float sh = text_size(F_SESSION, st.c_str(), hero_w - 14 * k, 1.5f).y, cy = y + fmaxf(20 * k, sh) * 0.5f;
+        ImU32 dot = state == 0 ? UI_RGBA(0x7E, 0xE0, 0xB7, 0xFF) : state == 3 ? col::error_text : col::status_connecting;
+        if (state == 2) dot = alpha(dot, 0.3f + 0.7f * (0.5f + 0.5f * cosf((float)ImGui::GetTime() * 6.2832f)));
+        dl->AddCircleFilled(ImVec2(x + 3 * k, cy), 3 * k, dot, 12);
+        text(dl, F_SESSION, ImVec2(x + 14 * k, cy - sh * 0.5f), c, st.c_str(), hero_w - 14 * k, 1.5f);
+        y += fmaxf(20 * k, sh) + 12 * k;
+    }
+    ImGui::SetCursorScreenPos(ImVec2(x, y));
+    static bool focused_once;
+    if (!focused_once) ImGui::SetKeyboardFocusHere(), focused_once = true;
+    bool pressed = home_button("play", 0, Z_PLAY, "Play", "Start the game", ready && !busy, act_w);
+    // first PLAY ever: the aspect ratio question, then how to reach our menu, then the game
+    if (pressed) {
+        if (!g_settings.aspect_asked) ImGui::OpenPopup("##aspect");
+        else if (!g_settings.menu_tip_seen) ImGui::OpenPopup("##menutip");
+        else *play = true;
+    }
+    if (g_tip_test) ImGui::OpenPopup(g_settings.aspect_asked ? "##menutip" : "##aspect"), g_tip_test = false;
+    if (aspect_prompt(s)) {
+        if (g_settings.menu_tip_seen) *play = true;
+        else ImGui::OpenPopup("##menutip");
+    }
+    if (menu_tip(s)) *play = true;
+    ImGui::SetCursorScreenPos(ImVec2(x, ImGui::GetCursorScreenPos().y + 10 * k));
+    if (g_refocus == SETTINGS) ImGui::SetKeyboardFocusHere(), g_refocus = MAIN;  // (back from Settings: it stays selected)
+    if (home_button("settings", 1, Z_SETTINGS, "Settings", "Picture, audio, controls and files", true, act_w)) {
+        static bool opened;
+        menu_tabs_focus(!opened);  // (first time this session: Files; later: the selected tab)
+        opened = true;
+        *page = SETTINGS;
+    }
+    if (setup_shown) {  // (once set up, the game files are kept up in Settings > Files)
+        ImGui::SetCursorScreenPos(ImVec2(x, ImGui::GetCursorScreenPos().y + 10 * k));
+        if (g_refocus == SETUP) ImGui::SetKeyboardFocusHere(), g_refocus = MAIN;
+        if (home_button("setup", 2, Z_FILES, "Set up game files", "Pick your copy and prepare the installation", !busy, act_w))
+            *page = SETUP;
+    }
+    float left_bottom = ImGui::GetCursorScreenPos().y;
+    {   // the carousel, at the bottom right of the body (and its caption under it)
+        float aside_x = c0.x + hero_w + (mid ? 24 : 32) * k, aside_w = c0.x + cw - aside_x;
+        float pw = fminf(460 * k, aside_w), ph = 0;
+        if (pw >= 300 * k) {
+            home_carousel(ImVec2(0, 0), pw, true, &ph);
+            if (ph > 0) {
+                float cap_h = low ? 0 : 9 * k * 1.3f;
+                float below = cap_h > 0 ? cap_h + 32 * k + 8 * k : 0;  // (home.css .home-aside: centred, the caption under it)
+                float py = fmaxf(c0.y, c0.y + (ch - below - ph) * 0.5f);
+                home_carousel(ImVec2(c0.x + cw - pw, py), pw, false, &ph);
+                left_bottom = fmaxf(left_bottom, py + ph);
+            }
+            if (!low) {  // (decorative: dropped first on a low screen)
+                SizeOverride so(9);
+                const char *cap = tr("EXPLORE. DISCOVER. ADVENTURE.");
+                float tw = text_size(F_SESSION, cap, 0, 0, 2.2f).x, cy = c0.y + ch - 8 * k - size(F_SESSION) * 0.5f;
+                text(dl, F_SESSION, ImVec2(c0.x + cw - tw, cy - size(F_SESSION) * 0.5f), UI_RGBA(0xE2, 0xE2, 0xCA, 0x9C), cap, 0, 0, 2.2f);
+                dl->AddLine(ImVec2(c0.x + cw - tw - 13 * k - 42 * k, cy), ImVec2(c0.x + cw - tw - 13 * k, cy), UI_RGBA(0xD1, 0xC1, 0x8D, 0x88),
+                            fmaxf(1, k));
+            }
+        }
+    }
+    // (the child adds its top padding again under the content: the content ends bb - bt above the box's bottom, so
+    // nothing scrolls while it fits)
+    ImGui::SetCursorScreenPos(ImVec2(c0.x, fmaxf(left_bottom + bb, c0.y + ch + bb) - bt - 1));
+    ImGui::Dummy(ImVec2(0, 1));
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    toast_draw();
+}
+#endif
 
 extern "C" void launcher_run(const char *root) {
     g_root = root;
     g_start_screen = 1;
-    static bool update_checked;  // (once per launch, not again after a "Title screen" reboot)
-#ifdef __ANDROID__
-    update_checked = true;  // (the PC releases: not for this app, and no curl on the phone)
-#endif
+    // (once per launch, not again after a "Title screen" reboot; on Android this app's own releases, for the start
+    // screen's carousel)
+    static bool update_checked;
     if (!update_checked && !getenv("LARECOMP_NO_UPDATE_CHECK")) {
         update_checked = true;
         pthread_t t;
@@ -2085,6 +2508,11 @@ extern "C" void launcher_run(const char *root) {
         g_font_title = io.Fonts->AddFontFromFileTTF(p, 92 * (b2 ? 2.3f : 1), NULL, ranges);
     }
     if (!g_font_menu) g_font_small = g_font_menu = g_font_title = io.Fonts->AddFontDefault();
+    {   // the v2 menu's Karla faces (ui/ui_theme.mm), baked for the density of the height the start screen renders at
+        int pw = 0, ph = 0;
+        SDL_GetWindowSizeInPixels(win, &pw, &ph);
+        ui::add_fonts(io.Fonts, ui::px_per_dp(ph > 0 ? (float)ph : 1080.0f));
+    }
     if (!io.Fonts->Build()) {  // (a font ImGui couldn't read left the atlas empty: its upload crashed - ImGui's own font)
         fprintf(stderr, "[ui] the start screen's fonts didn't build: ImGui's default font instead\n");
         io.Fonts->Clear();
@@ -2134,14 +2562,8 @@ extern "C" void launcher_run(const char *root) {
     const char *ap = getenv("LARECOMP_LAUNCHER_AUTOPLAY");
     auto trigger_play = [&]() {
 #ifdef __ANDROID__
-        if (!shot_at && env_flag("LARECOMP_PRECOMP_UI", true)) {
-            settings_save();
-            uint64_t hb = 0, hs = 0;
-            vk_prealloc_mali_heap(&hb, &hs);
-            vk_precomp_start(g_root.c_str());
-            page = PRECOMPILE;
-            return;
-        }
+        uint64_t hb = 0, hs = 0;
+        vk_prealloc_mali_heap(&hb, &hs);
 #endif
         play = true;
     };
@@ -2204,6 +2626,10 @@ extern "C" void launcher_run(const char *root) {
             if (page == SETTINGS && bind_capture_event(&e)) continue;  // (waiting for a new binding: controls_ui.mm)
             if (!launcher_pad_event(e)) ImGui_ImplSDL3_ProcessEvent(&e);
             if (e.type == SDL_EVENT_QUIT) exit(0);
+#ifdef __ANDROID__
+            if (e.type == SDL_EVENT_DID_ENTER_BACKGROUND) g_home_bg = true;  // (the start screen's carousel waits)
+            if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND) g_home_bg = false;
+#endif
         }
         // extraction finished: re-check, load the background
         pthread_mutex_lock(&g_lock);
@@ -2279,7 +2705,13 @@ extern "C" void launcher_run(const char *root) {
             float padB = fmaxf(0.0f, (float)inB);
             ImGui::GetIO().FontGlobalScale = s * 0.5f;
             ImDrawList *bg = ImGui::GetBackgroundDrawList();
-            if (g_bg) {  // cover the window, keep the aspect
+#ifdef __ANDROID__
+            const bool v2_home = page == MAIN;  // (the v2 start screen draws its own art and gradients: home_draw)
+#else
+            const bool v2_home = false;
+#endif
+            if (v2_home) {
+            } else if (g_bg) {  // cover the window, keep the aspect
                 float ia = (float)g_bg_w / g_bg_h, wa = ds.x / ds.y;
                 ImVec2 uv0(0, 0), uv1(1, 1);
                 if (wa > ia) { float v = ia / wa; uv0.y = (1 - v) / 2; uv1.y = 1 - uv0.y; }
@@ -2289,7 +2721,7 @@ extern "C" void launcher_run(const char *root) {
                 bg->AddRectFilledMultiColor(ImVec2(0, 0), ds, IM_COL32(18, 34, 40, 255), IM_COL32(40, 70, 64, 255),
                                             IM_COL32(12, 20, 24, 255), IM_COL32(8, 12, 16, 255));
             }
-            {  // a shadow banner fading in from the left behind the menu, and one from the right behind the version
+            if (!v2_home) {  // a shadow banner fading in from the left behind the menu, and one from the right behind the version
                 float scrim_shift = fmaxf(0.0f, (x0 - 90 * s) / fmaxf(ds.x, 1.0f));
                 const float stops[][2] = {{0.0f, 225}, {fminf(0.85f, 0.3f + scrim_shift), 215}, {fminf(0.85f, 0.44f + scrim_shift), 165},
                                           {fminf(0.85f, 0.55f + scrim_shift), 95}, {fminf(0.85f, 0.64f + scrim_shift), 35},
@@ -2314,11 +2746,11 @@ extern "C" void launcher_run(const char *root) {
             ImGui::SetScrollY(0);
             ImGui::SetCursorPos(ImVec2(x0, 120 * s));
             ImGui::PushFont(g_font_title);
-            if (page == MAIN && g_logo && g_logo_w > 0) {  // the logo, from near the top down to just above the menu
-                float h = 245 * s, w = h * g_logo_w / g_logo_h;
-                ImVec2 p(x0, 32 * s);
+            if (page == MAIN && !v2_home && g_logo && g_logo_w > 0) {  // the logo, from near the top down to just above the menu
+                float h = 250 * s, w = h * g_logo_w / g_logo_h;
+                ImVec2 p(x0 - 20 * s, 28 * s);
                 ImGui::GetWindowDrawList()->AddImage(LOGO_TEXID, p, ImVec2(p.x + w, p.y + h));
-            } else if (page == MAIN) {  // gold to orange, shadowed (not behind the Settings / Game Files windows)
+            } else if (page == MAIN && !v2_home) {  // gold to orange, shadowed (not behind the Settings / Game Files windows)
                 const char *t = "TOTKDroid";
                 ImVec2 p = ImGui::GetCursorScreenPos();
                 text_fx(ImGui::GetWindowDrawList(), ImGui::GetFont(), ImGui::GetFontSize(), p, IM_COL32(255, 232, 120, 255),
@@ -2332,6 +2764,13 @@ extern "C" void launcher_run(const char *root) {
             static bool typed_before;
             bool typing = typed_before || ui_text_busy();
 
+#ifdef __ANDROID__
+            if (v2_home) {
+                Page pg = page;
+                home_draw(ds, status, busy, &pg, &play, s);
+                page = pg;
+            } else
+#endif
             if (page == MAIN) {
                 {  // the four items close together, the block anchored where QUIT always was (the gap to the status
                    // line stays)
@@ -2401,56 +2840,21 @@ extern "C" void launcher_run(const char *root) {
                     fg->AddText(g_font_menu, g_font_menu->FontSize, ImVec2(x, y), IM_COL32(236, 194, 84, 255), msg);
                 }
             } else if (page == SETTINGS) {
-                // the in-game menu's tabs (runtime/ui/menu.mm), in a window like the in-game one; tabs that need a
-                // loaded game say so
-                float sc = ds.y / 1080.0f, w = fminf(ds.x * 0.9f, 1500 * sc), h = ds.y - 2 * 18 * sc;  // (all the height: a slim margin)
-                float pos_x = (ds.x - w) * 0.5f, pos_y = (ds.y - h) * 0.5f;
-#ifdef __ANDROID__
-                float safeH = fmaxf(ds.x * 0.03f, fmaxf((float)inL, (float)inR) + 18 * sc);
-                float safeT = fmaxf(20 * sc, (float)inT + 12 * sc);
-                float safeB = fmaxf(24 * sc, (float)inB + 14 * sc);
-                w = fmaxf(320 * sc, ds.x - 2.0f * safeH);
-                h = fmaxf(240 * sc, ds.y - safeT - safeB);
-                pos_x = (ds.x - w) * 0.5f;
-                pos_y = safeT + (ds.y - safeT - safeB - h) * 0.5f;
-#endif
-                ImGui::GetWindowDrawList()->AddRectFilled(ImGui::GetWindowPos(), ImVec2(ImGui::GetWindowPos().x + ds.x,
-                                                          ImGui::GetWindowPos().y + ds.y), IM_COL32(0, 0, 0, 110));
+                // the in-game menu's tabs (runtime/ui/menu.mm); tabs that need a loaded game say so. menu_tabs_draw draws
+                // the whole v2 frame (art, header, tabs, content, Back), so the child takes the whole display
+                float sc = ds.y / 1080.0f;
                 ImVec2 wp = ImGui::GetWindowPos();
-                ImGui::SetCursorScreenPos(ImVec2(wp.x + pos_x, wp.y + pos_y));
-#ifdef __ANDROID__  // (the Zonai look, menu.mm tabs_body: its own frame, title and BACK)
-                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.035f, 0.075f, 0.055f, 0.94f));
-                ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6 * sc);
-#else
-                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.06f, 0.09f, 0.08f, 0.96f));
-                ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 14 * sc);
-#endif
-                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28 * sc, 24 * sc));
-                ImGui::BeginChild("##settings", ImVec2(w, h), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NavFlattened);
-                ImGui::PopStyleVar(2);
+                ImGui::SetCursorScreenPos(wp);
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+                ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0);
+                ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0);
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+                ImGui::BeginChild("##settings", ds, ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NavFlattened |
+                                  ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+                ImGui::PopStyleVar(3);
                 ImGui::PopStyleColor();
                 ImGui::PushFont(g_font_small);
                 bool back = false;
-#ifndef __ANDROID__
-                ImGui::PushFont(g_font_menu);
-                ImGui::TextColored(ImVec4(0.93f, 0.76f, 0.33f, 1), "%s", tr("Settings"));
-                ImGui::PopFont();
-                {  // close: a drawn X in the corner (B / Esc too)
-                    float bx = 44 * sc;
-                    ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - bx);
-                    ImVec2 p = ImGui::GetCursorScreenPos();
-                    ImGui::PushStyleColor(ImGuiCol_NavCursor, ImVec4(0, 0, 0, 0));
-                    back = ImGui::InvisibleButton("##close", ImVec2(bx, bx), ImGuiButtonFlags_EnableNav);
-                    ImGui::PopStyleColor();
-                    bool hot = ImGui::IsItemHovered() || ImGui::IsItemFocused();
-                    ImU32 col = hot ? IM_COL32(236, 194, 84, 255) : IM_COL32(220, 216, 205, 255);
-                    float m = bx * 0.3f, t = (hot ? 3.0f : 2.4f) * sc * 1.5f;
-                    ImDrawList *dl = ImGui::GetWindowDrawList();
-                    if (hot) dl->AddRectFilled(p, ImVec2(p.x + bx, p.y + bx), IM_COL32(255, 255, 255, 20), 8 * sc);
-                    dl->AddLine(ImVec2(p.x + m, p.y + m), ImVec2(p.x + bx - m, p.y + bx - m), col, t);
-                    dl->AddLine(ImVec2(p.x + bx - m, p.y + m), ImVec2(p.x + m, p.y + bx - m), col, t);
-                }
-#endif
                 bool popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);  // (before the pages run, like the menu)
                 menu_tabs_draw(sc, g_font_small, g_font_menu, false, prelaunch_tab);
 #ifdef __ANDROID__
@@ -2469,113 +2873,36 @@ extern "C" void launcher_run(const char *root) {
                     settings_save();
                     page = MAIN, g_refocus = SETTINGS;
                 }
-            } else if (page == PRECOMPILE) {
-#ifdef __ANDROID__
-                VkPrecompProgress pr = {};
-                vk_precomp_progress(&pr);
-                float sc = ds.y / 1080.0f;
-                ImDrawList *fg = ImGui::GetForegroundDrawList();
-                ImVec2 o = ImGui::GetMainViewport()->Pos;
-                fg->AddRectFilled(o, ImVec2(o.x + ds.x, o.y + ds.y), IM_COL32(0, 0, 0, 155));
-
-                float cw = fminf(ds.x * 0.72f, 920.0f * sc);
-                float tfs = g_font_menu->FontSize * 0.68f, sfs = g_font_small->FontSize * 0.85f;
-                const char *head = pr.phase <= 1 ? "Loading Shader Pipelines..."
-                                 : pr.phase == 2 ? "Scanning Game Shaders..."
-                                 : pr.phase == 3 ? "Compiling Shaders (One-Time Setup)..."
-                                                 : "Starting Game...";
-                ImVec2 hsz = g_font_menu->CalcTextSizeA(tfs, FLT_MAX, 0, head);
-                float ch = 220.0f * sc;
-                ImVec2 a(o.x + (ds.x - cw) * 0.5f, o.y + ds.y - ch - 72.0f * sc);
-                ImVec2 b(a.x + cw, a.y + ch);
-                fg->AddRectFilled(a, b, IM_COL32(15, 23, 20, 245), 14.0f * sc);
-                fg->AddRect(a, b, IM_COL32(236, 194, 84, 150), 14.0f * sc, 0, 1.5f * sc);
-                fg->AddText(g_font_menu, tfs, ImVec2(a.x + 36.0f * sc, a.y + 26.0f * sc), IM_COL32(236, 194, 84, 255), head);
-
-                float frac = pr.total > 0 ? fminf(1.0f, fmaxf(0.0f, (float)pr.done / (float)pr.total)) : (pr.phase >= 4 ? 1.0f : 0.0f);
-                char pct[32];
-                snprintf(pct, sizeof pct, "%d%%", (int)(frac * 100.0f + 0.5f));
-                ImVec2 psz = g_font_small->CalcTextSizeA(sfs, FLT_MAX, 0, pct);
-                fg->AddText(g_font_small, sfs, ImVec2(b.x - 36.0f * sc - psz.x, a.y + 26.0f * sc + (hsz.y - psz.y) * 0.5f),
-                            IM_COL32(236, 194, 84, 255), pct);
-
-                float bar_y = a.y + 26.0f * sc + hsz.y + 22.0f * sc;
-                ImVec2 ba(a.x + 36.0f * sc, bar_y), bb(b.x - 36.0f * sc, bar_y + 22.0f * sc);
-                fg->AddRectFilled(ba, bb, IM_COL32(255, 255, 255, 25), 11.0f * sc);
-                if (frac > 0.0f) {
-                    ImVec2 bf(ba.x + fmaxf(22.0f * sc, (bb.x - ba.x) * frac), bb.y);
-                    fg->AddRectFilledMultiColor(ba, bf, IM_COL32(215, 168, 62, 255), IM_COL32(246, 214, 114, 255),
-                                                IM_COL32(246, 214, 114, 255), IM_COL32(215, 168, 62, 255));
-                }
-
-                char sub[256];
-                if (pr.phase <= 1) snprintf(sub, sizeof sub, "%d / %d pipelines ready", pr.done, pr.total);
-                else if (pr.phase == 3) snprintf(sub, sizeof sub, "%s  ·  %d compiled  ·  %d cached", pr.detail, pr.built, pr.skipped);
-                else snprintf(sub, sizeof sub, "%s", pr.detail);
-                fg->AddText(g_font_small, sfs, ImVec2(ba.x, bb.y + 20.0f * sc), IM_COL32(220, 216, 205, 235), sub);
-
-                // Skip button (touch or B / Esc)
-                float sw = 128.0f * sc, sh = 42.0f * sc;
-                ImVec2 sa(b.x - 36.0f * sc - sw, b.y - 22.0f * sc - sh), sb(b.x - 36.0f * sc, b.y - 22.0f * sc);
-                ImGui::SetCursorScreenPos(sa);
-                bool skip = ImGui::InvisibleButton("##precomp_skip", ImVec2(sw, sh));
-                bool shot = ImGui::IsItemHovered();
-                fg->AddRectFilled(sa, sb, shot ? IM_COL32(236, 194, 84, 55) : IM_COL32(255, 255, 255, 18), 8.0f * sc);
-                fg->AddRect(sa, sb, IM_COL32(236, 194, 84, 130), 8.0f * sc, 0, 1.2f * sc);
-                ImVec2 ssz = g_font_small->CalcTextSizeA(sfs, FLT_MAX, 0, "Skip");
-                fg->AddText(g_font_small, sfs, ImVec2(sa.x + (sw - ssz.x) * 0.5f, sa.y + (sh - ssz.y) * 0.5f),
-                            IM_COL32(236, 194, 84, 255), "Skip");
-                if (skip || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))
-                    vk_precomp_cancel();
-                if (vk_precomp_done()) play = true;
-#else
-                play = true;
-#endif
             } else {
-                // SETUP: the game files, in a window like Settings (option rows: runtime/ui/option_rows.h) - choose the
-                // folder with the game files, set up; once set up, delete. Each row's explanation on the right.
-                float sc = ds.y / 1080.0f, w = fminf(ds.x * 0.9f, 1500 * sc), h = ds.y - 2 * 18 * sc;
-                float pos_x = (ds.x - w) * 0.5f, pos_y = (ds.y - h) * 0.5f;
-#ifdef __ANDROID__
-                float safeH = fmaxf(ds.x * 0.03f, fmaxf((float)inL, (float)inR) + 18 * sc);
-                float safeT = fmaxf(20 * sc, (float)inT + 12 * sc);
-                float safeB = fmaxf(24 * sc, (float)inB + 14 * sc);
-                w = fmaxf(320 * sc, ds.x - 2.0f * safeH);
-                h = fmaxf(240 * sc, ds.y - safeT - safeB);
-                pos_x = (ds.x - w) * 0.5f;
-                pos_y = safeT + (ds.y - safeT - safeB - h) * 0.5f;
-#endif
-                ImGui::GetWindowDrawList()->AddRectFilled(ImGui::GetWindowPos(), ImVec2(ImGui::GetWindowPos().x + ds.x,
-                                                          ImGui::GetWindowPos().y + ds.y), IM_COL32(0, 0, 0, 110));
+                // SETUP: the game files, full screen like Settings (option rows: runtime/ui/option_rows.h) - choose the
+                // folder with the game files, set up; once set up, delete. Each row's explanation under its name.
+                float sc = ds.y / 1080.0f;
+                ui::frame_begin(ds.y);
                 ImVec2 wp = ImGui::GetWindowPos();
-                ImGui::SetCursorScreenPos(ImVec2(wp.x + pos_x, wp.y + pos_y));
-                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.06f, 0.09f, 0.08f, 0.96f));
-                ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 14 * sc);
-                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28 * sc, 24 * sc));
-                ImGui::BeginChild("##setup", ImVec2(w, h), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NavFlattened);
-                ImGui::PopStyleVar(2);
+                ImGui::SetCursorScreenPos(wp);
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+                ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0);
+                ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0);
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+                ImGui::BeginChild("##setup", ds, ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NavFlattened |
+                                  ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+                ImGui::PopStyleVar(3);
                 ImGui::PopStyleColor();
                 ImGui::PushFont(g_font_small);
-                ImGui::PushFont(g_font_menu);
-                ImGui::TextColored(ImVec4(0.93f, 0.76f, 0.33f, 1), "%s", tr("Game Files"));
-                ImGui::PopFont();
+                ui::background(ImGui::GetWindowDrawList(), wp, ImVec2(wp.x + ds.x, wp.y + ds.y));
                 bool back = false;
-                if (!busy) {  // close: the drawn X in the corner, as Settings (B / Esc too)
-                    float bx = 44 * sc;
-                    ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - bx);
-                    ImVec2 p = ImGui::GetCursorScreenPos();
-                    ImGui::PushStyleColor(ImGuiCol_NavCursor, ImVec4(0, 0, 0, 0));
-                    back = ImGui::InvisibleButton("##close", ImVec2(bx, bx), ImGuiButtonFlags_EnableNav);
-                    ImGui::PopStyleColor();
-                    bool hot = ImGui::IsItemHovered() || ImGui::IsItemFocused();
-                    ImU32 col = hot ? IM_COL32(236, 194, 84, 255) : IM_COL32(220, 216, 205, 255);
-                    float m = bx * 0.3f, t = (hot ? 3.0f : 2.4f) * sc * 1.5f;
-                    ImDrawList *dl = ImGui::GetWindowDrawList();
-                    if (hot) dl->AddRectFilled(p, ImVec2(p.x + bx, p.y + bx), IM_COL32(255, 255, 255, 20), 8 * sc);
-                    dl->AddLine(ImVec2(p.x + m, p.y + m), ImVec2(p.x + bx - m, p.y + bx - m), col, t);
-                    dl->AddLine(ImVec2(p.x + bx - m, p.y + m), ImVec2(p.x + m, p.y + bx - m), col, t);
-                }
-                ImGui::Spacing();
+                // the scrolling content (a column up to 760 wide, centred) and, under it, the footer with Back
+                const ImVec4 in = ui::insets();
+                const bool popup_before = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);  // (before the rows run)
+                const float foot_h = 80 * ui::k + in.w, col_w = fminf(ds.x - 2 * 16 * ui::k, 760 * ui::k);
+                ImGui::SetCursorScreenPos(ImVec2(wp.x + (ds.x - col_w) * 0.5f, wp.y));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 24 * ui::k));
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+                ImGui::BeginChild("##setup_body", ImVec2(col_w, ds.y - foot_h), ImGuiChildFlags_AlwaysUseWindowPadding,
+                                  ImGuiWindowFlags_NavFlattened);
+                ImGui::PopStyleColor();
+                ImGui::PopStyleVar();
+                ui_touch_scroll();
 
                 pthread_mutex_lock(&g_lock);
                 std::string src = g_src, job = g_job, job_hint = g_job_hint, job_detail = g_job_detail;
@@ -2583,19 +2910,7 @@ extern "C" void launcher_run(const char *root) {
                 pthread_mutex_unlock(&g_lock);
                 bool ready = status.empty() && !busy;  // (set up: the window offers to delete them)
                 static double files_gb = -1;
-                // chosen: "Selected" with a green check (long paths ran over the label); the path is in the
-                // explanation, and choosing again opens the picker again
-                std::string src_v = src.empty() ? "Choose..." : "Selected";
-                auto check_left_of_value = [&](const std::string &v) {
-                    if (v != "Selected") return;
-                    ImVec2 rb = ImGui::GetItemRectMax(), ra = ImGui::GetItemRectMin();
-                    float fs = ImGui::GetFontSize(), vw = ImGui::CalcTextSize(tr(v.c_str())).x;
-                    float x = rb.x - 16 * sc - vw - fs * 0.95f, cy = (ra.y + rb.y) * 0.5f, u = fs * 0.62f;
-                    ImU32 g = IM_COL32(120, 220, 120, 255);
-                    ImDrawList *dl = ImGui::GetWindowDrawList();
-                    dl->AddLine(ImVec2(x, cy), ImVec2(x + u * 0.35f, cy + u * 0.35f), g, fs * 0.11f);
-                    dl->AddLine(ImVec2(x + u * 0.35f, cy + u * 0.35f), ImVec2(x + u, cy - u * 0.4f), g, fs * 0.11f);
-                };
+                // chosen: the button says "Change" (the path is in the explanation); choosing again opens the picker again
                 std::string src_d = tr("The folder with your own game folders (exefs/romfs, or exefs and a romfs.bin) of The Legend of Zelda: Tears of "
                                        "the Kingdom for Nintendo Switch, with its update 1.4.3 applied. The version is told from "
                                        "the files, and each one is set up in a place of its own, beside the others. The game "
@@ -2618,6 +2933,7 @@ extern "C" void launcher_run(const char *root) {
                 if (seen_frame != ImGui::GetFrameCount() - 1) focus_first = 4;
                 seen_frame = ImGui::GetFrameCount();
                 opt_begin("##files", sc);
+                opt_page("Files", "Manage the game installation.");
                 version_rows(busy, focus_first > 0 && focus_first--);
                 // the folder: this version's files when they aren't set up, else another version's (or this one's again)
                 opt_section("Your copy of the game");
@@ -2641,17 +2957,16 @@ extern "C" void launcher_run(const char *root) {
 #endif
                 if (busy) opt_disable_next();
 #ifdef __ANDROID__
-                if (opt_action("Game files folder", src_v.c_str(), src_d.c_str(), true))
+                if (opt_button("Game files folder", src_d.c_str(), src.empty() ? "Select" : "Change"))
                     android_call(g_settings.files_in_place ? "pickGameFolderInPlace" : "pickGameFolder");
 #else
-                if (opt_action("Game files folder", src_v.c_str(), src_d.c_str(), true))
+                if (opt_button("Game files folder", src_d.c_str(), src.empty() ? "Select" : "Change"))
                     SDL_ShowOpenFolderDialog(picked, NULL, win, NULL, false);
 #endif
-                check_left_of_value(src_v);
                 if (!ready || !src.empty()) {  // (Android: picking the folder sets it up at once)
                     opt_section("Set up");
                     if (busy || (src.empty() && !copied)) opt_disable_next();
-                    if (opt_action("Set up game files", busy ? "Working..." : "", ex_d.c_str(), true)) {
+                    if (opt_button("Set up game files", ex_d.c_str(), busy ? "Working..." : "Set up")) {
                         pthread_mutex_lock(&g_lock);
                         g_busy = true;
                         pthread_mutex_unlock(&g_lock);
@@ -2668,40 +2983,42 @@ extern "C" void launcher_run(const char *root) {
                     char gb[32];
                     snprintf(gb, sizeof gb, "%.1f GB", files_gb);
                     opt_section("Game files");
-                    if (!g_confirm_delete) {
-                        if (opt_action("Delete game files", gb, "Frees the space TOTKDroid's copy of the game files takes. "
-                                       "Saves and settings are kept, and your own game files aren't touched: you can "
-                                       "set the game files up again from them.", true))
-                            g_confirm_delete = true;
-                    } else {
-                        if (opt_action("Yes, delete them", gb, "Deletes the extracted game files now.", true)) {
-                            bool ok = rt_remove_game_files(g_root.c_str());
-                            status = check_game_files(g_root);
-                            if (ok) set_job("Game files deleted.");
-                            else set_job("Couldn't delete the game files", true, "They aren't in TOTKDroid's data folder, "
-                                         "so they were left alone.");
-                            if (!status.empty()) g_bg = 0;
-                            g_confirm_delete = false, files_gb = -1;
-                        }
-                        if (opt_action("Cancel", "", "Keeps the game files.", true)) g_confirm_delete = false;
+                    std::string del_d = std::string(tr("Frees the space TOTKDroid's copy of the game files takes. "
+                                                       "Saves and settings are kept, and your own game files aren't touched: you can "
+                                                       "set the game files up again from them.")) + "\n\n" + gb;
+                    if (opt_button("Delete game files", del_d.c_str(), "Delete")) g_confirm_delete = true;
+                    if (g_confirm_delete && !ImGui::IsPopupOpen("##setupdel")) ImGui::OpenPopup("##setupdel");
+                    int answer = ui::confirm("##setupdel", "Delete the game files?", "Deletes the extracted game files now.", "Delete", true);
+                    if (answer == 1) {
+                        bool ok = rt_remove_game_files(g_root.c_str());
+                        status = check_game_files(g_root);
+                        if (ok) set_job("Game files deleted.");
+                        else set_job("Couldn't delete the game files", true, "They aren't in TOTKDroid's data folder, "
+                                     "so they were left alone.");
+                        if (!status.empty()) g_bg = 0;
+                        files_gb = -1;
                     }
+                    if (answer) g_confirm_delete = false;
                 }
-                if (!job_line.empty()) {  // the current step / result
-                    ImGui::Dummy(ImVec2(0, 14 * sc));
-                    ImGui::PushTextWrapPos(0);
-                    ImGui::TextColored(failed ? ImVec4(1, 0.5f, 0.4f, 1) : busy ? ImVec4(0.93f, 0.76f, 0.33f, 1)
-                                              : ImVec4(0.45f, 0.95f, 0.55f, 1), "%s", tr(job_line.c_str()));
-                    if (failed && !job_hint.empty())  // (what to do next, in the rows' own text colour)
-                        ImGui::TextColored(ImVec4(0.86f, 0.85f, 0.80f, 1), "%s", tr(job_hint.c_str()));
-                    if (failed && !job_detail.empty()) ImGui::TextDisabled("(%s)", job_detail.c_str());  // (its cause)
-                    ImGui::PopTextWrapPos();
+                if (!job_line.empty()) {  // the current step / result (a notice: gold while it runs or done, red on failure)
+                    opt_group_end();
+                    ImGui::Dummy(ImVec2(0, 14 * ui::k));
+                    std::string line = tr(job_line.c_str());
+                    if (failed && !job_hint.empty()) line += "\n" + std::string(tr(job_hint.c_str()));  // (what to do next)
+                    if (failed && !job_detail.empty()) line += "\n(" + job_detail + ")";  // (its cause)
+                    ui::notice(line.c_str(), failed);
                 }
                 opt_end();
-                if (g_confirm_delete && (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) ||
-                                         ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
-                    g_confirm_delete = false;  // (B / Esc: back out of the question first)
-                else if (!busy && !typing && (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) ||
-                                              ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
+                ImGui::EndChild();  // ##setup_body
+                {   // the footer: Back (not while the setup runs: input waits)
+                    ImVec2 fa(wp.x, wp.y + ds.y - foot_h), fb(wp.x + ds.x, wp.y + ds.y);
+                    ImGui::GetWindowDrawList()->AddRectFilled(fa, fb, ui::col::footer_fill);
+                    ImGui::SetCursorScreenPos(ImVec2(wp.x + fmaxf(in.x, 0) + 16 * ui::k, fa.y + (foot_h - in.w - 48 * ui::k) * 0.5f));
+                    if (!busy && ui::button("Back", ui::B_BACK, ui::I_ARROW_LEFT)) back = true;
+                }
+                // (B / Esc: the delete question or any list open takes it first)
+                if (!popup_before && !g_confirm_delete && !busy && !typing && !opt_modal_open() &&
+                    (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
                     back = true;
                 ImGui::PopFont();
                 ImGui::EndChild();
@@ -2761,7 +3078,7 @@ extern "C" void launcher_run(const char *root) {
             }
 
             // status (lower left) and version (lower right) - not under the Settings / Game Files windows
-            if (page == MAIN) {
+            if (page == MAIN && !v2_home) {
             ImGui::PushFont(g_font_small);
             ImGui::SetCursorPos(ImVec2(x0, ds.y - 114 * s - padB));
             if (status.empty()) {
