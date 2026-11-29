@@ -524,16 +524,15 @@ static int shadow_quality_target(void) {
 }
 extern bool rt_in_cutscene(void);
 // PSSM cascade split rebalancing (main+0x683458: stp s17, s22, [x29, #-0x40]).
-// TOTK natively places c0's far split at ~6.8m from camera (~2.5m ahead of Link) with 0.8cm/texel,
-// forcing c1 to stretch 6.8->46m (6.8x depth ratio) and creating a 3.1x sharpness seam right in front of Link.
-// Expanding c0's far split to ~16.5m moves the entire near combat/walking zone inside snapped c0 Ortho
-// (~1.85cm/texel) and halves c1's depth ratio (3.3x), dropping the c0/c1 resolution jump to ~1.15x (~12.5m out).
-// Cutscenes keep native close-up 0.8cm shadows. Toggle: LARECOMP_SHADOW_C0_FAR=16.5 (0: game native).
+// Disabled by default (opt-in via LARECOMP_SHADOW_C0_FAR=<m>, e.g. 16.5): expanding c0's far split from ~6.8m
+// to 16.5m on 20:9 ultrawide inflates the ortho world-space box D to ~35-42m (~4cm/texel, 4-5x coarser than
+// native ~0.8cm), causing severe diagonal Shadow Acne striping across floors, walls, and trees because TOTK's
+// depth bias is calibrated for ~0.8cm texels. Cutscenes also keep native splits.
 static int fix_shadow_splits(Cpu *c) {
     static float target = -1.0f;
     if (target < 0.0f) {
         const char *e = getenv("LARECOMP_SHADOW_C0_FAR");
-        target = e && *e ? (float)atof(e) : 16.5f;
+        target = e && *e ? (float)atof(e) : 0.0f;
         if (target < 0.0f) target = 0.0f;
     }
     if (target <= 0.0f || (uint32_t)c->x[15] != 4u || rt_in_cutscene()) return 0;

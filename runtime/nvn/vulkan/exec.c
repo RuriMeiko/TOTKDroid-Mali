@@ -1445,8 +1445,7 @@ static bool pass_elide_on(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("LARECOMP_BARRIER_ELIDE");
-        bool mali_g925 = g_vk.props.vendorID == 0x13B5 && strstr(g_vk.props.deviceName, "G925") != NULL;
-        on = (frag_barrier_on() && (e ? atoi(e) != 0 : mali_g925)) ? 1 : 0;
+        on = (frag_barrier_on() && e && atoi(e) != 0) ? 1 : 0;
         if (on) LOG("[vk] disjoint render-pass barriers elided across non-overlapping targets\n");
     }
     return on != 0;
@@ -14222,7 +14221,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     if (heap_barrier) {
         static int narrow_compute = -1, inter_bar = -1;
         if (narrow_compute < 0) narrow_compute = env_flag("LARECOMP_VK_DCHAIN_COMPUTE_BARRIER", true);
-        if (inter_bar < 0) inter_bar = env_flag("LARECOMP_VK_DCHAIN_INTER_BARRIER", false);
+        if (inter_bar < 0) inter_bar = env_flag("LARECOMP_VK_DCHAIN_INTER_BARRIER", true);
         narrow = narrow_compute != 0;
         if (!inter_bar) heap_barrier = false;
     }
