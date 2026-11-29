@@ -16,7 +16,7 @@ All on an OPPO Find X8 (Mali-G925-Immortalis MC12, driver `v1.r49p1-03bet0`, Vul
 reports **no** `VK_EXT_external_memory_host` (`host import no`), so upstream's Mali host import (PR #100) doesn't apply
 here. Each run: 120 s from a save (`LARECOMP_SAVE_DIR`, a scratch copy per run), `LARECOMP_VK_PROF=1`, the first 40 s
 left out, cooled down between runs (battery < 36 °C, skin < 38 °C), screen recorded. The `[vk] t=...` lines give fps,
-GPU and CPU time per 2 s. Script: `android/out/pr5test/matrix.sh` (variant x save x repetition, alternating order).
+GPU and CPU time per 2 s. Script: [`android/ab_matrix.sh`](android/ab_matrix.sh) (variant x save x repetition, alternating order).
 
 **Mali BDA unified heap** (upstream `main` 7be5131 + the heap; one binary, `LARECOMP_MALI_BDA_HEAP=0` = upstream):
 
@@ -31,9 +31,10 @@ GPU and CPU time per 2 s. Script: `android/out/pr5test/matrix.sh` (variant x sav
 GPU memory drops 200-480 MB with the heap on. The spread between sessions is large (distance_A heap off: 25.8, 17.5 and
 27.6 fps in three sessions), so these are directions, not final numbers; the heap is opt-in for that reason.
 
-**Crashes seen during these runs** (3 of 36 runs, heap on and off alike, ~20 s in): inside `libGLES_mali.so` at
-submission (`abort` from the driver under `vk_submit_extra`; a null read deeper in the driver), one `vkWaitSemaphores:
-device lost`, and once `FORTIFY: pthread_mutex_destroy called on a destroyed mutex`. That's with dynamic rendering
+**Crashes seen during these runs** (4 of 35 runs, heap on and off alike, 20-30 s in): twice inside
+`libGLES_mali.so` at submission (an `abort` from the driver under `vk_submit_extra`, heap on; a null read deeper in the
+driver, heap off), once `vkWaitSemaphores: device lost` (heap off), and once `FORTIFY: pthread_mutex_destroy called on a
+destroyed mutex` (heap off). That's with dynamic rendering
 (before upstream's classic render passes on Mali), the same family as upstream's `begin_pass` crash (#90, #88).
 
 **Host tests** (x86-64 PC and the Find X8):
