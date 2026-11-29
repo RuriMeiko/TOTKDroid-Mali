@@ -3,7 +3,7 @@
 # a detailed log and temperature samples. Saves are copied to a scratch folder per run so the originals stay intact.
 #   matrix.sh <out_dir> <secs> "<variant>=<env,...>;..." "<scene> <scene> ..."
 # Example: matrix.sh out 120 "base=LARECOMP_MALI_BDA_HEAP=0;bda=LARECOMP_MALI_BDA_HEAP=1" "op_test_save grass_1795626041"
-SERIAL=${SERIAL:-856D59B6DAEIKZV8}; PKG=com.totkrecompandroid.dev; ACT=$PKG/com.totkrecompandroid.TOTKRecompAndroidActivity
+SERIAL=${SERIAL:-$(adb get-serialno)}; PKG=com.totkrecompandroid.dev; ACT=$PKG/com.totkrecompandroid.TOTKRecompAndroidActivity
 FILES=/data/user/0/$PKG/files
 OUT=$1; SECS=${2:-120}; VARIANTS=$3; SCENES=$4
 mkdir -p "$OUT"
