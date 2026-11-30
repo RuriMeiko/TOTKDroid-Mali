@@ -28,6 +28,10 @@
   follows its `games/totk/runtime/swkbd_host.c` (Copyright (c) 2026 MacNativeGames contributors, MIT). The optional
   rendering reductions in `runtime/native.c` (shadow map size, the game's FXAA, the render far plane) use the sites
   its `games/totk/runtime/game_patches_v143.c` found (same copyright, MIT).
+- **From [totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp)** (MIT, Copyright (c) 2026 Valiantsin Dzerakh):
+  the touch camera in `runtime/hle/cam_direct.c` is adapted from its `runtime/mouse_direct.c` (read at 889da4e; the hook
+  sites of game 1.4.3, the camera modes' table, the free camera's and Recall's handling, the shake), whose mouse camera
+  works with rates from Weeping of the Empire's (https://github.com/daniel-madrid-07/weeping-of-the-empire, MIT).
 - **From [Savage Wind Recomp](https://github.com/Revivedx/SavageWindRecomp)** (MIT, Copyright (c) 2026 Revivedx and the
   Savage Wind Recomp contributors; Copyright (c) 2026 Peiikai), its `mali-fixes` branch (StonedEdge): the low bits of
   16 / 8-bit integer colour targets on Mali (`rt_kind_key` in `runtime/nvn/vulkan/exec.c`, the narrow outputs in

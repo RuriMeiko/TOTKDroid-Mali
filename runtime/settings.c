@@ -52,6 +52,10 @@ Settings g_settings = {
     .touch_scale = 1.0f,
     .touch_opacity = 1.0f,
     .touch_drag_sens = 1.0f,
+    .touch_direct = true,
+    .touch_cam_sens = 1.0f,
+    .touch_cam_vert = 0.75f,
+    .touch_cam_aim = 1.0f,
     .touch_aim_sens = 1.0f,
     .touch_talk = true,
     .touch_minimap_top = true,
@@ -364,6 +368,10 @@ void settings_load(void) {
         else if (!strcmp(key, "touch_scale")) g_settings.touch_scale = (float)atof(val);
         else if (!strcmp(key, "touch_opacity")) g_settings.touch_opacity = (float)atof(val);
         else if (!strcmp(key, "touch_drag_camera")) g_settings.touch_drag_camera = atoi(val) != 0;
+        else if (!strcmp(key, "touch_direct")) g_settings.touch_direct = atoi(val) != 0;
+        else if (!strcmp(key, "touch_cam_sens")) g_settings.touch_cam_sens = (float)atof(val);
+        else if (!strcmp(key, "touch_cam_vert")) g_settings.touch_cam_vert = (float)atof(val);
+        else if (!strcmp(key, "touch_cam_aim")) g_settings.touch_cam_aim = (float)atof(val);
         else if (!strcmp(key, "touch_drag_sens")) g_settings.touch_drag_sens = (float)atof(val);
         else if (!strcmp(key, "stick_deadzone")) g_settings.stick_deadzone = fminf(fmaxf((float)atof(val), 0), 0.4f);
         else if (!strcmp(key, "touch_sticks_hidden")) g_settings.touch_sticks_hidden = atoi(val) != 0;
@@ -575,6 +583,8 @@ void settings_save(void) {
     fprintf(f, "driver_env = %s\n", g_settings.driver_env);
     fprintf(f, "low_ram = %s\n", TRI(g_settings.low_ram));
 #undef TRI
+    fprintf(f, "touch_direct = %d\ntouch_cam_sens = %.2f\ntouch_cam_vert = %.2f\ntouch_cam_aim = %.2f\n",
+            g_settings.touch_direct ? 1 : 0, g_settings.touch_cam_sens, g_settings.touch_cam_vert, g_settings.touch_cam_aim);
     fprintf(f, "touch_drag_camera = %d\ntouch_drag_sens = %.2f\ntouch_sticks_hidden = %d\ntouch_half_areas = %d\n",
             g_settings.touch_drag_camera, g_settings.touch_drag_sens, g_settings.touch_sticks_hidden,
             g_settings.touch_half_areas);

@@ -45,6 +45,7 @@ bool widescreen_allowed(void) {
     bool test = (g_allowed || ENV("LARECOMP_WIDESCREEN")) && g_settings.aspect == ASPECT_UNLOCKED;
     return (game || test) && !ENV("LARECOMP_NO_WIDESCREEN");
 }
+float widescreen_shape(void) { return widescreen_allowed() && g_shape > 1.001f ? g_shape : 1.0f; }  // (the cameras' aspect over 16:9)
 void widescreen_set_allowed(bool on) { g_allowed = on; }
 
 // In the world: the 3D scene was drawn a moment ago (vulkan/exec.c vk_scene_frame), or the game is paused over it

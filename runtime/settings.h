@@ -109,6 +109,10 @@ typedef struct {
     // area a whole half of the screen
     bool touch_drag_camera, touch_sticks_hidden, touch_half_areas;
     float touch_drag_sens;
+    // The drag turns the game's camera directly, in degrees (hle/cam_direct.c), instead of tilting its right stick: how
+    // fast (1 = 100%), up and down against sideways, and while aiming
+    bool touch_direct;
+    float touch_cam_sens, touch_cam_vert, touch_cam_aim;
     float stick_deadzone;  // a controller's sticks: a round dead zone (share of the travel, 0-0.4), rescaled past it
                            // (hle/input.c): worn sticks that drift. 0: the game's own only
 #endif

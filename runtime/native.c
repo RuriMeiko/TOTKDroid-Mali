@@ -24,6 +24,7 @@
 #include <pthread.h>
 
 #include "hle.h"
+#include "hle/cam_direct.h"
 #include "kernel.h"
 #include "rt.h"
 #include "settings.h"
@@ -1260,7 +1261,9 @@ static const Guard guards[] = {
     {0x7000683448, 0x1f101656}, {0x7000683454, 0x1e3528d5}, {0x7000683478, 0x1e363a58}, {0x700068347c, 0x1f175b17}, {0x7000683480, 0x2d394bb7},
     {0x7000760cb8, 0xf9459680}, {0x7000760cbc, 0x7100033f}, {0x7000760cc4, 0x121e0108}, {0x7000760cc8, 0x7a400904}, {0x7000760ccc, 0x54000100},
 };
-int native_patch_c(Cpu *c, uint32_t i) { return fixes[i].fn(c); }
+// After the fixes' numbers: the touch camera's sites (hle/cam_direct.c), in TOTK 1.4.3's main
+#define NFIX (sizeof fixes / sizeof *fixes)
+int native_patch_c(Cpu *c, uint32_t i) { return i < NFIX ? fixes[i].fn(c) : cam_direct_hook(c, i - (uint32_t)NFIX); }
 
 static uint64_t stub_fix(uint32_t *s, uint64_t at, uint64_t site, uint32_t id, uint32_t orig, uint64_t alt) {
     const uint32_t pop[3] = {enc_ldp(16, 17, SP, 0), enc_ldr(30, SP, 16), 0x9100C3FFu};  // (the frame back, add sp #48)
@@ -1299,8 +1302,11 @@ static void prepare_module(Module *m) {
             nsites++;
     }
     bool is_main = m->base == MAIN_BASE;
-    uint64_t nfix = sizeof fixes / sizeof *fixes;
-    uint64_t area = (m->base + m->size + 0xFFFF) & ~0xFFFFull, asize = (nsites * 80 + nfix * 128 + 0x3FFF) & ~0x3FFFull;
+    uint32_t ncam = 0;
+    const CamDirectSite *cam = cam_direct_sites(&ncam);
+    if (!is_main || g_game_version != 143) ncam = 0;
+    uint64_t nfix = NFIX;
+    uint64_t area = (m->base + m->size + 0xFFFF) & ~0xFFFFull, asize = (nsites * 80 + (nfix + ncam) * 128 + 0x3FFF) & ~0x3FFFull;
     if (!asize) asize = 0x4000;
     plat_commit(area, asize);
     uint64_t at = area;
@@ -1337,6 +1343,13 @@ static void prepare_module(Module *m) {
         at += stub_fix((uint32_t *)(uintptr_t)at, at, site, f, *w, alt);
         *w = enc_b(site, at - 128);
         nfixed++;
+    }
+    for (uint32_t f = 0; f < ncam; f++) {
+        uint32_t *w = (uint32_t *)(uintptr_t)(MAIN_BASE + cam[f].offset);
+        if (*w != cam[f].word) FATAL("[native] camera hook at main+%x: %08x, not %08x\n", cam[f].offset, *w, cam[f].word);
+        uint64_t site = (uint64_t)(uintptr_t)w;
+        at += stub_fix((uint32_t *)(uintptr_t)at, at, site, (uint32_t)nfix + f, *w, 0);
+        *w = enc_b(site, at - 128);
     }
     uint64_t t0 = m->base + m->text_off, tsz = (m->text_size + 0xFFF) & ~0xFFFull;
     __builtin___clear_cache((char *)(uintptr_t)t0, (char *)(uintptr_t)(t0 + tsz));

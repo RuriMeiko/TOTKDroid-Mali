@@ -89,7 +89,7 @@ static void touch_layout_draw(void) {
     }
     if (icons) {  // (the bow and throw buttons' drag: ui/touch_controls.mm recompute)
         if (!(g_settings.touch_aim_sens > 0.1f)) g_settings.touch_aim_sens = 1.0f;
-        pct_row("Aim sensitivity (bow, throw)", &g_settings.touch_aim_sens, 25, 200, NULL);
+        if (!g_settings.touch_direct) pct_row("Aim sensitivity (bow, throw)", &g_settings.touch_aim_sens, 25, 200, NULL);
         if (opt_toggle("Simple controls in talks", &g_settings.touch_talk, false,
                        "In a conversation only the stick, A and B stay on the screen. Off: all the buttons stay."))
             settings_save();
@@ -102,8 +102,18 @@ static void touch_layout_draw(void) {
                    "The camera turns while a finger moves on the right half of the screen and stops when it stops, as in "
                    "phone shooters, instead of a stick held to one side."))
         settings_save();
-    if (g_settings.touch_drag_camera || g_settings.touch_scheme == 1)  // (the action layout's camera drags too: #199)
-        pct_row("Drag sensitivity", &g_settings.touch_drag_sens, 25, 400, NULL);
+    if (g_settings.touch_drag_camera || g_settings.touch_scheme == 1) {  // (the action layout's camera drags too: #199)
+        if (opt_toggle("Direct camera", &g_settings.touch_direct, true,  // (hle/cam_direct.c)
+                       "A finger's drag turns the camera by how far it goes, as in phone shooters, at any frame rate. Off: the drag moves the game's right stick, as before."))
+            settings_save();
+        if (g_settings.touch_direct) {
+            pct_row("Camera sensitivity", &g_settings.touch_cam_sens, 25, 400, NULL);
+            pct_row("Vertical camera sensitivity", &g_settings.touch_cam_vert, 25, 150, "Up and down, compared with sideways.");
+            pct_row("Aim sensitivity (bow, throw)", &g_settings.touch_cam_aim, 25, 400, NULL);
+        } else {
+            pct_row("Drag sensitivity", &g_settings.touch_drag_sens, 25, 400, NULL);
+        }
+    }
     if (opt_toggle("Sticks only while touched", &g_settings.touch_sticks_hidden, false,
                    "The sticks are drawn only while a finger holds them, for a cleaner screen."))
         settings_save();
