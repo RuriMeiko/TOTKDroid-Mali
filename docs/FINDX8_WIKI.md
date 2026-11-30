@@ -318,7 +318,22 @@ Ma trận `android/out/pr5test/matrix2.sh` (`v75v76_clean`, `v76b`+`v76b_b`): m�
 
 - Nhiễu giữa 2 lượt cùng bản tới ±3 fps (main 21.5↔25.2, detfrag 20.6↔26.3) → 2 lần lặp **chưa đủ** để kết luận PR nào nhanh hơn main. Ổn định nhất cả 2 lượt: `texc109`, `bc1` (worst ≤ 78 ms, p10 ≥ 24.8). Không crash ở 22 lượt.
 - `cpu exec` ~1870–1900 ms/2s ở mọi bản → không PR nào đổi được nút cổ chai CPU của upstream; chênh lệch nằm ở GPU/upload.
-- Muốn dùng cho bản riêng: port `bc1` + `texc109` lên v75 rồi A/B trên nền v75 (trần 40.6), không suy ra từ bảng này.
+- `bc1` (encoder word-at-a-time) và `texc109` (TexContentCache, `LARECOMP_TEX_CACHE_MB`) **đã có sẵn trong totk-mali/v75** (hai PR được tách ra từ bản này) → không cần port.
+
+### G. `v76d` (0x40 linear RT dynamic tắt được) & `v75p` (PR #117) — A/B 2026-12-01
+`android/out/pr5test/own_all` (r1 từ `own76d`, r2/r3 từ `own76d_b`), grass, 120 s, 3 lần lặp đảo thứ tự. Lần lặp 2 đầu tiên bị loại (`own76d_hot`): pin không xuống <36 °C trong 6 phút → app tự hạ trần 30 fps (`[framepace] thermal step 2`), bản chạy sau càng tệ. `matrix2.sh` nay có `COOL_N` (số lần ×10 s, mặc định 36); chạy lại với `COOL_N=150` → mọi lượt bắt đầu ở bat<36/skin<38, không lượt nào bị hạ trần.
+
+| Bản | p10 fps | max ms TB / tệ nhất | gpu ms/2s | cpu exec ms/2s |
+|---|---|---|---|---|
+| v75 | 40.6 | 29.5 / 49 | 1336 | 1518 |
+| v75p (#117: gate 1 s, bump skipped) | 40.6 | 28.8 / 53 | 1330 | 1503 |
+| v76d (merge #100 + v76b, 0x40 linear RT dynamic) | 40.4 | 29.8 / **114** | 1359 | 1525 |
+| v76d `LARECOMP_LINRT_DYNAMIC=0` | 40.4 | 29.2 / 66 | 1377 | 1496 |
+
+- Cả 4 bản nằm trong nhiễu (±1 ms max TB, ±40 ms/2s CPU). Khoảng cách v76 kém v75 ở mục E (p10 38.5, cpu 1616) **đã hết** sau `v76b` + lần đo nguội kỹ hơn; một phần chênh lệch cũ ở mục E có thể do nhiệt.
+- `LINRT_DYNAMIC=0` cắt gai 114 ms của v76d (1/3 lượt) nhưng không đổi trung bình.
+- `v75p`: 0 skipped draws nên #117 không có tác dụng ở bản này; không lợi không hại.
+- Kết luận: **giữ v75**. Không bản nào mượt hơn rõ; v76d_lin0 là ứng viên nếu cần tính năng của #100 (pre-rotation, dyn-res theo GPU time). 0 crash / 12 lượt.
 
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
