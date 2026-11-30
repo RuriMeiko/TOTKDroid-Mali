@@ -335,6 +335,20 @@ Ma trận `android/out/pr5test/matrix2.sh` (`v75v76_clean`, `v76b`+`v76b_b`): m�
 - `v75p`: 0 skipped draws nên #117 không có tác dụng ở bản này; không lợi không hại.
 - Kết luận: **giữ v75**. Không bản nào mượt hơn rõ; v76d_lin0 là ứng viên nếu cần tính năng của #100 (pre-rotation, dyn-res theo GPU time). 0 crash / 12 lượt.
 
+### H. Hồ sơ GPU theo pass của v75 ở grass (`LARECOMP_GPUPROF_AT=2400,3000,3600`, 2026-12-01)
+`android/out/pr5test/gprof/v75_grass_pass.log`. **Đừng dùng `LARECOMP_GPUPROF_DRAWS=1` cùng nhiều khung**: ~3.900 dòng/khung, logd bỏ phần lớn (chỉ còn ~300 dòng). Một hàng ngay trước `(submission start…)` gồm cả thời gian GPU rảnh chờ lần submit sau, ví dụ hàng 16x16 = 3,9 ms ở khung 1, không phải việc thật. Mỗi khung khoảng 22–23 ms GPU (first→last) ở 40,6 fps (24,6 ms).
+
+| ms/khung | Pass |
+|---|---|
+| 3,9 | G-buffer 6 màu 1600x896 (fs `e6fb52b5…`, ~2.070 draw: cỏ) |
+| ~2,4 | 4 pass bóng chỉ có depth (fs `809179c5…`, 110–508 draw) |
+| 1,2 | 8 màu 800x448 (fs `41e26c95…`, 6 draw: full-screen nặng) |
+| 1,0 | SGSR 2000x896 → 2760x1256 |
+| 0,9 | 8 màu 1600x896 (fs `07bf083e…`, 143 draw) |
+| 0,8 | 1 màu 1600x896 fmt 0x3f (fs `13fe41b7…`, 12 draw) |
+| 0,75 / 0,48 | G-buffer phụ 6 màu (fs `588a7e48…` / `9162a920…`) |
+| 0,5 | `dispatch 1x1x1 (local 1x1x1)` cs `24298bc00`: một luồng chạy nối tiếp sau pass 128x128 |
+
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
 2. **Cập nhật `docs/FINDX8_WIKI.md` NGAY SAU mỗi đợt sửa code hoặc thí nghiệm A/B** (kể cả khi thất bại/revert: ghi rõ file/địa chỉ, số đo trước/sau, Pros/Cons, lý do bỏ).
