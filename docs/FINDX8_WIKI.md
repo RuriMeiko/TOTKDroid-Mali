@@ -299,6 +299,27 @@ Ma trận `android/out/pr5test/matrix2.sh` (`v75v76_clean`, `v76b`+`v76b_b`): m�
 - Kết luận: **giữ v75**. Việc tiếp: simpleperf v75 vs v76b ở grass để tìm phần CPU còn lại. Không lỗi crash trong 36 lượt.
 - PR #117 (never-stock, gate 1 s + bump skipped draws): bản này **0 skipped draws** (đợi pipeline, ~1 ms/compile) nên chỉ phần gate có thể giúp; đã build `v75p` (nhánh `v75p`) chờ đo. PR #116 = `LARECOMP_BC_THREADS=0` trên máy này (4 lõi A720 `cpu_capacity` 494–509 < 512).
 
+### F. Ma trận các PR upstream mở (từng PR trên upstream `main`, không phải v75) — 2026-11-30
+`android/out/pr5test/prs_all` (+`prs_d` = lần lặp 2), grass, 120 s, 2 lần lặp, nguội trước mỗi lượt. Lib ở `android/out/prlibs/*.so`. Upstream `main` trên r49p1 **không có heap BDA/host-import** nên chỉ ~21–25 fps (v75: 40.6) → đây là trần chung, không phải do PR.
+
+| Bản | fps r1 / r2 | p10 TB | max ms TB / tệ nhất |
+|---|---|---|---|
+| main | 21.5 / 25.2 | 21.7 | 77.8 / 150 |
+| texc109 (`TEX_CACHE_MB=256`) | 26.5 / 25.7 | **25.5** | **52.1 / 78** |
+| bc1 (BC1→ASTC nhanh) | 26.4 / 25.5 | **25.4** | **52.8 / 69** |
+| cbuf105 | 26.0 / 26.4 | 25.1 | 55.3 / 124 |
+| tegra107 | 26.8 / 24.0 | 24.9 | 66.3 / 129 |
+| adpf104 | 25.9 / 25.2 | 23.1 | 58.4 / 120 |
+| views (forget O(1)) | 25.5 / 25.2 | 22.0 | 58.9 / 145 |
+| cstore106 (`VK_COLOR_STORE_NONE=1`) | 25.4 / 23.0 | 21.9 | 64.2 / 122 |
+| native115 (`FAST_TLS+FAST_GATE`) | 24.3 / 22.5 | 21.6 | 69.1 / 119 |
+| fp16_108 | 24.7 / 22.5 | 22.9 | 82.2 / 143 |
+| detfrag110 (`VS_HAZARD_GPU_OWNED=1`) | 20.6 / 26.3 | 22.0 | 84.9 / 158 |
+
+- Nhiễu giữa 2 lượt cùng bản tới ±3 fps (main 21.5↔25.2, detfrag 20.6↔26.3) → 2 lần lặp **chưa đủ** để kết luận PR nào nhanh hơn main. Ổn định nhất cả 2 lượt: `texc109`, `bc1` (worst ≤ 78 ms, p10 ≥ 24.8). Không crash ở 22 lượt.
+- `cpu exec` ~1870–1900 ms/2s ở mọi bản → không PR nào đổi được nút cổ chai CPU của upstream; chênh lệch nằm ở GPU/upload.
+- Muốn dùng cho bản riêng: port `bc1` + `texc109` lên v75 rồi A/B trên nền v75 (trần 40.6), không suy ra từ bảng này.
+
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
 2. **Cập nhật `docs/FINDX8_WIKI.md` NGAY SAU mỗi đợt sửa code hoặc thí nghiệm A/B** (kể cả khi thất bại/revert: ghi rõ file/địa chỉ, số đo trước/sau, Pros/Cons, lý do bỏ).
