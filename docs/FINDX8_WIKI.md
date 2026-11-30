@@ -284,6 +284,21 @@ cd /home/ruri-meiko/TOTKDroid && git bundle create ~/TOTKDroid_KEEP_wip-aot-prew
 
 ---
 
+### E. Thử gộp upstream main `13fcc8e` (PR #100) — `v76` / `v76b` (A/B 2026-11-30, CHƯA nhận)
+Ma trận `android/out/pr5test/matrix2.sh` (`v75v76_clean`, `v76b`+`v76b_b`): mỗi lượt 120 s, nguội `bat<36/skin<38`, video đầy đủ, 3 lần lặp đảo thứ tự, số đo từ `t>=40 s` (`[vk] t=`), không chạm máy. Cả hai bản kẹt trần `40.6 fps` (LTPO ÷3) nên so `p10 fps`, `max ms` và `cpu exec`.
+
+| Cảnh | Bản | p10 fps | max ms TB / tệ nhất | gpu ms/2s | cpu exec ms/2s |
+|---|---|---|---|---|---|
+| op_test_save | v75 / v76 | 40.6 / 40.6 | 26.4/30 · 26.1/30 | 1107 / 1148 | 526 / 499 |
+| distance | v75 / v76 / v76b | 40.6 / 40.4 / 40.6 | 28.1/94 · 29.4/71 · 27.0/51 | 1332 / 1343 / 1344 | 1070 / 1124 / 1030 |
+| grass | v75 / v76 / v76b | **40.6** / 38.5 / 39.7 | **29.8/141** · 36.3/198 · 33.7/185 | 1326 / 1352 / 1352 | **1477** / 1616 / 1556 |
+
+- `v76` = merge `origin/main` vào `totk-mali` (commit `98f56e4`). Chậm hơn ở grass (+9% CPU đều ở `draw/pre/sets`).
+- `v76b` (`10febc0`): heap BDA bỏ qua `gmem_note_read/write/sbuf_reads` của host-import (#100) vì `mali_gpu_read_note*`/`mali_inv_queue` đã lo — mỗi draw bị ghi chú/flush 2 lần. Lấy lại ~60 ms/2s CPU, vẫn kém v75 ~4% ở grass.
+- `LARECOMP_DEPTH_NONE=0` trên v76b: #100 bật depth STORE_NONE cho cả render pass cổ điển (v75: tắt) → +260 pass/2s ở grass. Tắt đi không giúp rõ (p10 40.4, max 33.9 ms).
+- Kết luận: **giữ v75**. Việc tiếp: simpleperf v75 vs v76b ở grass để tìm phần CPU còn lại. Không lỗi crash trong 36 lượt.
+- PR #117 (never-stock, gate 1 s + bump skipped draws): bản này **0 skipped draws** (đợi pipeline, ~1 ms/compile) nên chỉ phần gate có thể giúp; đã build `v75p` (nhánh `v75p`) chờ đo. PR #116 = `LARECOMP_BC_THREADS=0` trên máy này (4 lõi A720 `cpu_capacity` 494–509 < 512).
+
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
 2. **Cập nhật `docs/FINDX8_WIKI.md` NGAY SAU mỗi đợt sửa code hoặc thí nghiệm A/B** (kể cả khi thất bại/revert: ghi rõ file/địa chỉ, số đo trước/sau, Pros/Cons, lý do bỏ).
