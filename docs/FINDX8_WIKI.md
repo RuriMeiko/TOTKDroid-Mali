@@ -363,6 +363,21 @@ grass, 300 s/lượt, nguội trước mỗi lượt, 2 lần lặp đảo thứ
 - #104 trên upstream không trừ thời gian chờ GPU, nên khi báo thêm thời gian GPU thì máy chậm khoảng 5 fps. Đã đề xuất tác giả đóng #104.
 - Test `tools/test_tegra_copy` (PR #107) trên arm64 của máy: block→linear 3,30 → 2,65 ms, linear→block 3,87 → 3,89 ms.
 
+### J. PR #116 (`LARECOMP_BC_THREADS=0`) và v77 (= v75 + camera cảm ứng của upstream 0.5.2) — A/B 2026-12-01
+grass, 120 s, nguội trước mỗi lượt. Thư mục: `android/out/pr5test/v75bc` (3 lần lặp) và `v77ab` (2 lần lặp).
+
+| Bản | fps | p10 | max ms TB / tệ nhất | cpu exec |
+|---|---|---|---|---|
+| v75 | 40.2 | 39.3 | 30.6 / 58 | 1537 |
+| v75 `LARECOMP_BC_THREADS=0` (≈ #116) | 40.1 | 38.9 | 30.7 / 106 | 1524 |
+| v75 (lượt A/B v77) | 40.2 | 38.9 | 30.5 / 94 | 1543 |
+| v77 | 40.6 | 40.6 | 28.3 / 41 | 1491 |
+
+- `BC_THREADS=0` không đổi gì, kể cả lúc load: **giữ mặc định**.
+- v77 (nhánh `v77-touchcam`, cherry-pick 11e5108): `runtime/hle/cam_direct.c` gắn 72 hook, không trùng vị trí nào với hook của fork. Hiệu năng ngang v75 (lượt v75 thứ 2 bị nhiễu). Camera cảm ứng hoạt động: vuốt giả lập trên nửa phải màn hình thì log ra `[cam] finger … direct 1` và camera xoay. Cách vuốt kiểm tra: `input swipe 1700 350 2200 350 500` (tránh cần analog ảo). Tắt camera cảm ứng: Settings > Controls > "Direct camera", hoặc `LARECOMP_TOUCH_DIRECT=0`.
+- Compute shader chạy 1 luồng 0,48 ms/khung (cs `24298bc00`, dump bằng `LARECOMP_SAVE_MSL=1,LARECOMP_AOT_COMPUTE=0`): một vòng lặp xóa `2·cb4[146][2]·cb4[146][3]` ô 16 byte tại `cb0[49]+0x1c0`, rồi ghi vài trường header. Có thể song song hóa (chạy nhiều luồng hơn, vòng lặp chia bước). Chưa làm.
+- Quét nháy tự động trên 18 video v75/v75p/v76d (`flicker.py`: tìm khung khác cả hai khung kề trong khi hai khung kề giống nhau): chỉ bắt được cỏ đung đưa và mặt nước, chưa thấy lỗi render.
+
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
 2. **Cập nhật `docs/FINDX8_WIKI.md` NGAY SAU mỗi đợt sửa code hoặc thí nghiệm A/B** (kể cả khi thất bại/revert: ghi rõ file/địa chỉ, số đo trước/sau, Pros/Cons, lý do bỏ).
