@@ -8908,7 +8908,24 @@ static bool ubo_direct(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out
 // TOTK's HUD out to the screen's edges (widescreen.c widescreen_hud_shift_143), by rows: a pane drawn right after one of
 // the same shader and near it (a row of hearts, 40 of them reaching almost to the middle in the 100% save) moves as the
 // first of its row did - by its own place, the hearts nearer the middle moved less and the row came apart.
-static float hud_dx_143(float x) {  // (per shader: a heart's fill and frame may be drawn by turns)
+// A pane reaching in towards the middle is part of a layout drawn about it, not of the HUD at the sides: the Quick
+// Switch row (its slots at x -340 slide in to -190 - the left one sat apart, then jumped back), a quest banner's "Main
+// Quest" header (600 wide at -320: away from its title), the material grids, wide dialog boxes. Only a pane whose
+// inner edge is this far out (layout units) starts a moved row: LARECOMP_TOTK_HUD_INNER (0: by its centre, as before).
+static float hud_inner_min(void) {
+    static float v = -1.0f;
+    if (v < 0.0f) {
+        const char *e = getenv("LARECOMP_TOTK_HUD_INNER");
+        v = e && *e ? (float)atof(e) : 400.0f;
+        if (v < 0.0f) v = 0.0f;
+    }
+    return v;
+}
+// The panes drawn this frame and how far each moved: a text whose origin lies in one moves with it (the banner's header
+// text with its bar), else by its own place as before
+static struct { uint64_t frame; float l, r, d; } hud_recent[16];
+static unsigned hud_recent_next;
+static float hud_dx_143(float x, float w, float left) {  // (per shader: a heart's fill and frame may be drawn by turns)
     extern float widescreen_hud_shift_143(float x);
     static struct { uint64_t fs, frame; float x, d; } row[8];
     static unsigned next;
@@ -8917,10 +8934,29 @@ static float hud_dx_143(float x) {  // (per shader: a heart's fill and frame may
     while (i < 8 && row[i].fs != g_cur_fs_hash) i++;
     float d;
     if (i < 8 && row[i].frame == pf && fabsf(x - row[i].x) < 150.0f) d = row[i].d;
-    else d = widescreen_hud_shift_143(x);
+    else {
+        float in = hud_inner_min();
+        float inner = w > 0.0f ? fminf(fabsf(left), fabsf(left + w)) : fabsf(x);
+        if (w > 0.0f && left < 0.0f && left + w > 0.0f) inner = 0.0f;  // (across the middle)
+        d = in > 0.0f && w > 0.0f && inner < in ? 0.0f : widescreen_hud_shift_143(x);
+    }
     if (i == 8) i = (int)(next++ & 7);
     row[i].fs = g_cur_fs_hash, row[i].frame = pf, row[i].x = x, row[i].d = d;
+    if (w > 0.0f) {
+        unsigned k = hud_recent_next++ & 15;
+        hud_recent[k].frame = pf, hud_recent[k].l = left, hud_recent[k].r = left + w, hud_recent[k].d = d;
+    }
     return d;
+}
+static float hud_text_dx_143(float x) {  // (x: the text's origin in layout units)
+    if (hud_inner_min() > 0.0f) {
+        uint64_t pf = renderer_present_count();
+        for (unsigned j = 1; j <= 16; j++) {  // (the latest first)
+            unsigned k = (hud_recent_next - j) & 15;
+            if (hud_recent[k].frame == pf && x >= hud_recent[k].l && x <= hud_recent[k].r) return hud_recent[k].d;
+        }
+    }
+    return hud_dx_143(x, 0.0f, 0.0f);
 }
 static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz) {
     if (k == 0) {
@@ -9327,10 +9363,25 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                             m[134] -= pad;
                         }
                     } else if (dx_hud == 0) {
-                        m[19] += hud_dx_143(f[19]);
+                        float d = hud_dx_143(f[19], f[132], f[19] + f[134]);
+                        m[19] += d;
+                        static int hlog = -1;
+                        if (hlog < 0) hlog = getenv("LARECOMP_LOG_HUDSHIFT") != NULL;
+                        if (hlog) {  // (each pane shape once: shader, place, size)
+                            static uint64_t seen[4096];
+                            uint64_t key = g_cur_fs_hash ^ ((uint64_t)(int)f[19] << 20) ^ ((uint64_t)(int)f[23] << 34) ^
+                                           ((uint64_t)(int)f[132] << 8) ^ ((uint64_t)(int)f[133] << 46) ^ 1;
+                            uint64_t *s = &seen[(key * 0x9e3779b97f4a7c15ull) >> 52];
+                            if (*s != key) {
+                                *s = key;
+                                LOG("[hudshift] frame %llu fs %016llx x %.1f y %.1f size %.0fx%.0f off %.1f %.1f d %.1f\n",
+                                    (unsigned long long)renderer_present_count(), (unsigned long long)g_cur_fs_hash,
+                                    f[19], f[23], f[132], f[133], f[134], f[135], d);
+                            }
+                        }
                     }
                 } else if (dx_hud == 0 && g > 1.001f) {  // (the HUD out to the screen's edges while playing: widescreen_hud_shift_143)
-                    m[3] += hud_dx_143(f[3] * 960.0f) / (960.0f * g);  // (text: its origin, in NDC)
+                    m[3] += hud_text_dx_143(f[3] * 960.0f) / (960.0f * g);  // (text: its origin, in NDC)
                 }
                 m[19] += dx_hud;
                 m[23] += dy;

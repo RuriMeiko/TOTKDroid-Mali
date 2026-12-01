@@ -495,11 +495,11 @@ static int fix_cooldown(Cpu *c) { if (!rt_realtime()) return 0; c->v[1] = 0; ret
 //    so c0->c1 blends seamlessly (opt-in LARECOMP_SHADOW_FORCE_ORTHO=1 to force c1..c3 Ortho).
 //  - main+0x0c40f0 (DepthShadow::calcCascade): stabilizes c0's world-space ortho square width D with 8%
 //    hysteresis and snaps ortho bounds to integer world-space shadow texels (D / W), stopping edge shimmer.
-// Switches: LARECOMP_SHADOW_STABLE=1 (0: off), LARECOMP_SHADOW_FORCE_ORTHO=0, LARECOMP_SHADOW_QUALITY=896.
+// Switches: LARECOMP_SHADOW_STABLE=0 (1: on, opt-in since v81), LARECOMP_SHADOW_FORCE_ORTHO=0, LARECOMP_SHADOW_QUALITY=896.
 void rt_render_opts(int *shadow, int *fxaa, float *far_cap);
 static int shadow_stable_on(void) {
     static int on = -1;
-    if (on < 0) on = !getenv("LARECOMP_SHADOW_STABLE") || atoi(getenv("LARECOMP_SHADOW_STABLE")) != 0;
+    if (on < 0) on = getenv("LARECOMP_SHADOW_STABLE") && atoi(getenv("LARECOMP_SHADOW_STABLE")) != 0;  // (opt-in since v81: its locked c0 box dropped near shadows - the pillar's on the steps - and left acne)
     return on;
 }
 static int shadow_force_ortho_on(void) {
@@ -1039,13 +1039,13 @@ static int fix_shadow_cull_far(Cpu *c) {
     return 3;  // skip original str s7 (do not mutate s7 across loop iterations)
 }
 // Cubemap/LightProbe scheduler throttle (main+0x0bf360: ldrb w8, [x8, #0x530] before CubeMapMgr::calc).
-// Keeps full rate on boot/scene transitions, then steps every N frames (default 4) and clears CubeMapMgr
+// Keeps full rate on boot/scene transitions, then steps every N frames (LARECOMP_CUBEMAP_DIV, default 1 = off since v81) and clears CubeMapMgr
 // active bit 2 so both 64x64 face draws and the 145-pass filter mip chain skip together without backlog.
 static int fix_cubemap_throttle(Cpu *c) {
     static int div = -1;
     if (div < 0) {
         const char *e = getenv("LARECOMP_CUBEMAP_DIV");
-        div = e && *e ? atoi(e) : 12;
+        div = e && *e ? atoi(e) : 1;  // (off by default since v81: the IBL lagged seconds after a load / cave entry - dark, teal)
         if (div > 24) div = 24;
     }
     if (div <= 1) return 0;
@@ -1079,12 +1079,12 @@ static int fix_cubemap_throttle(Cpu *c) {
 // already skipped by the game whenever dirty bits are clear; throttling steady-state ticks to 1/6
 // (~5-7 Hz, <0.04 deg sun movement per step) cuts Atmosphere LUT passes without quality loss.
 // Keeps 1/1 on boot (180f), load/scene gap (48f), cutscenes, and forced-rebuild bit 18 (0x40000).
-// Switch: LARECOMP_ATMO_DIV=<N> (default 6, <=1 to disable).
+// Switch: LARECOMP_ATMO_DIV=<N> (default 1 = off since v81; was 6).
 static int fix_atmo_throttle(Cpu *c) {
     static int div = -1;
     if (div < 0) {
         const char *e = getenv("LARECOMP_ATMO_DIV");
-        div = e && *e ? atoi(e) : 6;
+        div = e && *e ? atoi(e) : 1;  // (off by default since v81, with the cubemap one)
         if (div > 24) div = 24;
     }
     if (div <= 1 || !c->x[0] || (uint32_t)c->x[25] != 0) return 0;
