@@ -435,6 +435,13 @@ Thêm một bitmap 4096 bit, mỗi bit ứng với một khối 64 KB (băm theo
 - Fps ở mức khóa 40 gần như không đổi (máy bị GPU giới hạn). Lợi ích là CPU làm ít hơn, nên mát hơn và ít khung giật hơn.
 - **Bản chơi của người dùng giờ là v80:** `android/out/libmain-v80.so`, MD5 `7413d0af58f51bdca501b1a645a80a18`.
 
+### O. Thử thêm phía CPU sau v80 (2026-12-01): KHÔNG có lợi, đã bỏ
+- **Mảng thẻ (tag) cho `vcache_lookup` và `guest_copy` (v81, không commit):** mỗi slot có thêm một thẻ 32 bit, dò thẻ trước rồi mới đọc mục đầy đủ. simpleperf: luồng render 26,92% → 26,83% tổng mẫu, `vcache_lookup` 4,67% → 4,79%, `guest_copy` 6,35% → 5,50%. Coi như không đổi. Chi phí nằm ở việc đọc từ RAM chính mục trúng (cache miss), không phải ở số lần dò. **Không thử lại.**
+- **`stdlibp_neon_f32x16_to_f16x16` (5% luồng render) không phải phép đổi f32→f16 thật.** Driver Mali đã bị strip, nên simpleperf gán mọi mẫu trong driver cho symbol export gần nhất. Call graph dwarf cho thấy đó là toàn bộ thời gian driver xử lý `vkCmdDraw*`/bind (`draw_`) và `vkCmdBeginRendering` (`begin_pass`/`clear`). Không có gì riêng để sửa.
+- **`vc_hash_page_crc32` (khoảng 10%):** đã dùng CRC32C phần cứng 4 làn, nghẽn ở đọc bộ nhớ heap của game. Muốn giảm thì phải hash ít trang hơn, tức là quay lại các đường tắt "tin vùng nhớ" đã bỏ ở v78/v79 vì gây nháy. **Không làm.**
+- **`stage_set` (khoảng 6%):** nóng nhất ở dòng dò cache descriptor set (`cache[2048][4]`), cũng là cache miss. Bảng đã gọn sẵn (4 way × 32 B).
+- **Kết luận:** phía CPU, phần dễ đã lấy xong ở v80. Phần còn lại là độ trễ bộ nhớ, sửa được thì cũng chỉ vài phần trăm của một luồng đang bận khoảng 50%.
+
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
 2. **Cập nhật `docs/FINDX8_WIKI.md` NGAY SAU mỗi đợt sửa code hoặc thí nghiệm A/B** (kể cả khi thất bại/revert: ghi rõ file/địa chỉ, số đo trước/sau, Pros/Cons, lý do bỏ).
