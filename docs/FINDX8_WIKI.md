@@ -456,6 +456,19 @@ Thêm một bitmap 4096 bit, mỗi bit ứng với một khối 64 KB (băm theo
 - **Ghép hash fs của gpuprof với tên file dump** (`LARECOMP_SAVE_MSL=1`, tên file theo địa chỉ) bằng FNV của `vk_shader_source_hash` không khớp, kể cả với bản dump mới. Có thể GLSL còn được biến đổi trước khi biên dịch. Muốn ghép thì thêm log địa chỉ ↔ `fs_spv_hash` vào gpuprof.
 - **Còn lại, không giảm chất lượng:** song song hóa 2 compute shader chạy 1 workgroup (khoảng 0,3 + 0,6 ms, tức 2–4% GPU). Cần viết lại shader của game theo địa chỉ, rủi ro vừa phải. Mọi hướng khác (độ phân giải, độ phân giải bóng, VRS, FP16) đều giảm chất lượng, đã bị người dùng cấm.
 
+### Q. Khóa 30 fps theo yêu cầu người dùng (2026-12-01)
+- **Cách làm:** đổi `frame_rate = 45` thành `30` trong `totkrecompandroid.ini` (mode 1). Bản sao lưu ở `totkrecompandroid.ini.bak_before30`. Người dùng chủ động yêu cầu để chơi ổn định.
+- **Chia đều theo màn hình:** khung được xếp trên lưới các lần quét nguyên của màn hình (`device.c`, VK_GOOGLE_display_timing):
+  - 121,7 Hz: 4 × 8,22 ms = 32,88 ms (30,43 fps).
+  - 60 Hz (Tiết kiệm pin): 2 × 16,4 ms.
+  - Ở mode 1 app không xin tần số quét cố định (`want = 0`), ColorOS tự chọn.
+- **Đo trên grass, 240 s** (`lock30/`, `LARECOMP_FORCE_FPS_MODE=1`, v80):
+  - 105 cửa sổ đo, đều 30,4 fps.
+  - Khung dài nhất mỗi cửa sổ: 34 ms (55 cửa sổ), 35 ms (21), 36–40 ms (9). Có vài gai 49–70 ms, worst 120 ms.
+  - 0 khung trễ nhịp.
+  - GPU 1280 ms/2 s (khoảng 21 ms/khung trên 32,9 ms), CPU exec 906 (so với khoảng 1700 ở mức 40 fps).
+  - Pin 30,7 → 33,1 °C sau 4 phút.
+
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
 2. **Cập nhật `docs/FINDX8_WIKI.md` NGAY SAU mỗi đợt sửa code hoặc thí nghiệm A/B** (kể cả khi thất bại/revert: ghi rõ file/địa chỉ, số đo trước/sau, Pros/Cons, lý do bỏ).
