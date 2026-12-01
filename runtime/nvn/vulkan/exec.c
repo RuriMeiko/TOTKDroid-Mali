@@ -13154,12 +13154,20 @@ void vc_flush(void) {
         prof_vc_queries++;
         if (n < 0 || n >= 4096) {
 #ifdef __ANDROID__
-            static int vc_hash_on = -1, vc_calm_on = -1, pool_trust_on = -1;
+            static int vc_hash_on = -1, vc_calm_on = -1, pool_trust_on = -1, trust_cached_on = -1;
             if (vc_hash_on < 0) {
                 const char *he = getenv("LARECOMP_MALI_VCACHE_HASH");
                 vc_hash_on = he ? atoi(he) != 0 : 1;
-                vc_calm_on = env_flag("LARECOMP_MALI_VCACHE_CALM", true);  // whole-frame calm tracking avoids hashing static buffers on every chunk submit
+                // Off by default (v78): a buffer calm for 16 frames was not hashed again in the same frame, and a
+                // CPU_CACHED pool's pages were trusted until the game flushed them. Both let a vertex buffer the game
+                // rewrites (streamed LOD meshes in reused pool memory) be drawn from its old copy: a far sky island
+                // drawn flattened into a streak for 4 frames (Find X8, 2026-12-01). mamcjr's #114 review names the same
+                // holes (pool Initialize/Finalize/MapVirtual don't bump the epoch, aliases, the same-frame skip).
+                vc_calm_on = env_flag("LARECOMP_MALI_VCACHE_CALM", false);
                 pool_trust_on = env_flag("LARECOMP_NVN_POOL_TRUST", true);
+                trust_cached_on = env_flag("LARECOMP_NVN_POOL_TRUST_CACHED", false);
+                LOG("[vk] vertex cache: calm skip %s, CPU_CACHED pool trust %s\n", vc_calm_on ? "on" : "off",
+                    pool_trust_on && trust_cached_on ? "on" : "off");
             }
             if (n < 0 && !in_alias && gmem_mali_bda && mali_bda_bound_flush && vc_hash_on) {
                 if (!vc_page_hash && vc_total_pages) vc_page_hash = calloc(vc_total_pages, sizeof *vc_page_hash);
@@ -13187,7 +13195,7 @@ void vc_flush(void) {
                         }
                         uint32_t cpu_access = pflags & NVN_POOL_FLAG_CPU_MASK;
                         bool trust_noaccess = (cpu_access == NVN_POOL_FLAG_CPU_NO_ACCESS) && ve->gen != 0;
-                        bool trust_cached = (cpu_access == NVN_POOL_FLAG_CPU_CACHED) && ve->gen != 0 && has_pool_flushes;
+                        bool trust_cached = trust_cached_on && (cpu_access == NVN_POOL_FLAG_CPU_CACHED) && ve->gen != 0 && has_pool_flushes;
                         bool trust_entry = trust_noaccess || trust_cached;
                         bool same_frame = (ve->check_frame == cur_frame);
                         if (!trust_entry && vc_calm_on && ve->gen && ve->calm >= 16 && same_frame) continue;
