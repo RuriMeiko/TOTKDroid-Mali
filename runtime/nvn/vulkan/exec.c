@@ -1988,6 +1988,27 @@ static struct { uint64_t addr, size, seq, listed_seq, cgen; int cidx; VkSpan spa
 static uint16_t gcopy_active[GCOPY_TAB];
 static int gcopy_nactive;
 static uint64_t gcopy_active_seq;
+// The 64 KB blocks the active copies touch, hashed into 4096 bits: guest_copy_invalidate (every storing draw, for each bound
+// storage buffer) skips its scan of up to 8192 copies when none can overlap. Only false positives: a block's bit stays set
+// until the list is reset. Cleared with gcopy_nactive. LARECOMP_GCOPY_FILTER=0: always scan (v80, render thread -10%).
+#define GCOPY_BLK_SHIFT 16
+#define GCOPY_BLK_BITS 4096
+static uint64_t gcopy_blk[GCOPY_BLK_BITS / 64];
+static int gcopy_filter_on = -1;
+static inline void gcopy_blk_clear(void) { memset(gcopy_blk, 0, sizeof gcopy_blk); }
+static inline void gcopy_blk_mark(uint64_t addr, uint64_t size) {
+    uint64_t b0 = addr >> GCOPY_BLK_SHIFT, b1 = (addr + (size ? size - 1 : 0)) >> GCOPY_BLK_SHIFT;
+    if (b1 - b0 >= GCOPY_BLK_BITS) { memset(gcopy_blk, 0xff, sizeof gcopy_blk); return; }
+    for (uint64_t b = b0; b <= b1; b++) gcopy_blk[(b & (GCOPY_BLK_BITS - 1)) >> 6] |= 1ull << (b & 63);
+}
+static inline bool gcopy_blk_any(uint64_t lo, uint64_t hi) {  // (may [lo, hi) overlap an active copy?)
+    if (hi <= lo) return false;
+    uint64_t b0 = lo >> GCOPY_BLK_SHIFT, b1 = (hi - 1) >> GCOPY_BLK_SHIFT;
+    if (b1 - b0 >= GCOPY_BLK_BITS) return true;
+    for (uint64_t b = b0; b <= b1; b++)
+        if (gcopy_blk[(b & (GCOPY_BLK_BITS - 1)) >> 6] & (1ull << (b & 63))) return true;
+    return false;
+}
 static uint64_t gcopy_gen;       // bumped to drop every shared copy (guest memory written mid-list)
 static uint64_t gcopy_list_seq;  // bumped at each top-level vk_execute_now (safe across mid-list chunk submits)
 static bool gcopy_list_on(void) {
@@ -2008,7 +2029,7 @@ static struct { uint64_t addr, size, seq; VkSpan span; } bcopy_upatch[BCOPY_UBO_
 static int bcopy_nupatch;
 #endif
 static void guest_copy_flush(void) {
-    gcopy_gen++; gcopy_nactive = 0;
+    gcopy_gen++; gcopy_nactive = 0; gcopy_blk_clear();
 #ifdef __ANDROID__
     bcopy_nupatch = 0;
 #endif
@@ -2025,6 +2046,8 @@ static void guest_copy_invalidate(uint64_t lo, uint64_t hi) {
 #endif
     uint64_t seq = gcopy_cur_seq();
     if (gcopy_active_seq != seq) return;
+    if (gcopy_filter_on < 0) gcopy_filter_on = env_flag("LARECOMP_GCOPY_FILTER", true);
+    if (gcopy_filter_on && !gcopy_blk_any(lo, hi)) return;
     for (int i = 0; i < gcopy_nactive; i++) {
         uint16_t s = gcopy_active[i];
         if (gcopy[s].seq == seq && gcopy[s].addr < hi && lo < gcopy[s].addr + gcopy[s].size) gcopy[s].seq = 0;
@@ -2265,6 +2288,7 @@ static inline void gcopy_record_slot(uint32_t slot, uint64_t addr, uint64_t size
     gcopy[slot].addr = addr;
     gcopy[slot].size = size;
     gcopy[slot].seq = seq;
+    gcopy_blk_mark(addr, size);
     gcopy[slot].span = s;
     gcopy[slot].cidx = cidx;
     gcopy[slot].cgen = cgen;
@@ -2294,7 +2318,7 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size, int kind) {
     }
     uint64_t pend = vk_pending_seq();
     uint64_t seq = gcopy_cur_seq(), h = addr * 0x9E3779B97F4A7C15ull;
-    if (gcopy_active_seq != seq) { gcopy_active_seq = seq; gcopy_nactive = 0; }
+    if (gcopy_active_seq != seq) { gcopy_active_seq = seq; gcopy_nactive = 0; gcopy_blk_clear(); }
     uint32_t base_slot = (uint32_t)(h ^ (h >> 32)) & (GCOPY_TAB - 1), slot = base_slot;
     int ab_gc = AB("gcreuse");
     for (int p = 0; p < 4; p++) {

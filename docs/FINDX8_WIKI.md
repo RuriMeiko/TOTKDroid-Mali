@@ -402,23 +402,38 @@ grass, 300 s/lượt, 2 lần lặp xen kẽ, cùng binary v78. Thư mục: `and
 - Tắt hết thì mất khoảng 1% fps, CPU tăng khoảng 5%. Nhiệt độ cao hơn khoảng 1 °C, nhưng lượt v78 r1 khởi đầu nguội nhất nên không tách được khỏi thứ tự chạy. Ở mức khóa 40 fps cả CPU và GPU đều còn dư, nên phần CPU tiết kiệm được hầu như không thành fps (xem mục M).
 - **Quyết định:** v79 tắt mặc định `LARECOMP_NVN_POOL_TRUST` và `LARECOMP_TEX_NVN_POOL` (trước đây bật). Hai biến này vẫn bật lại được. Đánh đổi khoảng 1% fps lấy độ đúng: không còn chỗ nào tin vùng nhớ chưa đổi. Log in ra `[vk] vertex cache: calm skip off, pool trust off, CPU_CACHED pool trust off`.
 - Bản chơi của người dùng giờ là **v79**: `android/out/libmain-v79.so`, MD5 `be761b0ab27c7a47d585b05d8d21dd14`. Lượt smoke 120 s (`v79smoke`, chưa nguội hẳn) được 38.1 fps, không crash.
-- **#114:** đóng PR kèm số đo. Ở mức khóa 40 fps nó chỉ đem lại khoảng 1% fps nên không đáng giữ, và upstream đang hash là cách đúng. Comment đóng PR ghi nhầm GPU là điểm nghẽn; đã đính chính (mục M).
+- **#114:** đóng PR kèm số đo. Ở mức khóa 40 fps nó chỉ đem lại khoảng 1% fps nên không đáng giữ, và upstream đang hash là cách đúng. (Comment đính chính trên #114 nói luồng render nghẽn trước; số đó bị VK_PROF thổi phồng, xem mục M.)
 
-### M. Điểm nghẽn thực sự ở grass (đính chính, 2026-12-01)
-Số liệu lấy từ log `v114ab` (v78, `LARECOMP_VK_PROF=1`), trung bình mỗi khung, khoảng 81 khung mỗi 2 giây.
+### M. Điểm nghẽn thực sự ở grass (đính chính 2 lần, 2026-12-01)
+**`LARECOMP_VK_PROF` làm số CPU của luồng render bị thổi phồng.** Nó gọi `SDL_GetTicksNS`/`plat_now_ns` quanh từng lệnh vẽ, và simpleperf cho thấy 21–24% thời gian luồng render nằm trong `__kernel_clock_gettime`. Vì vậy `cpu exec` trong log `[vk] t=` chỉ dùng để so tương đối, không phải thời gian thật. Lưu ý thêm: `LARECOMP_VK_PROF=0` vẫn tính là bật, vì code chỉ kiểm tra `getenv != NULL`.
 
-| | ms/khung | So với 40 fps (24,6 ms) | So với 45 fps (22,2 ms) |
-|---|---|---|---|
-| Luồng render (`cpu exec`, một luồng dịch lệnh NVN sang Vulkan) | **20,2** | 82% | **91%** |
-| GPU thực sự làm việc (`gpu`, tổng timestamp các command buffer) | 18,0 | 73% | 81% |
+Đo thật bằng simpleperf khi không bật VK_PROF (`android/out/pr5test/perf2.sh`, 30 s ở grass, phân tích trên máy tính với lib còn symbol; thư mục `perf79/`):
 
-- CPU gần như không phải chờ GPU (`wait` khoảng 19 ms mỗi 2 giây).
-- Con số 22–23 ms ở mục H đo từ lệnh đầu đến lệnh cuối, nên gồm cả khoảng GPU rảnh chờ CPU gửi lệnh. **Không dùng nó làm thời gian GPU bận.**
-- **Kết luận:** ở mức khóa 40 fps cả CPU và GPU đều còn dư. Muốn lên 45 fps thì luồng render trên CPU chạm trần trước, GPU sau.
-- Trong 20,2 ms của luồng render: phần `draw` chiếm 17,1 ms, trong đó gắn descriptor set 6,0 ms, phần chuẩn bị (`pre`) 3,9 ms, `vtx` 1,3 ms. Truy vấn vertex cache mất thêm 2,1 ms.
-- Đây là các mục tiêu tối ưu tiếp theo.
-- Luồng logic game (CPU khách) chưa đo. Cần chạy `perf.sh` (simpleperf) để tách từng luồng.
-- **Bộ đếm pool trust ở v78:** phía vertex, tin pool NO_ACCESS không bỏ qua trang nào (`vc_skip_noaccess=0`). Phía texture, tin pool CPU_CACHED bỏ qua khoảng 21.000 lần kiểm tra mỗi giây (`skips_cached`), tiết kiệm khoảng 1 ms CPU mỗi khung. Nếu sau này nhắm tới 45 fps thì nên xem lại phần texture này, kèm cơ chế bảo vệ đúng như mamcjr yêu cầu.
+| Luồng | v79 (ms/khung ở 40,6 fps) | Mức bận |
+|---|---|---|
+| render (Thread-5) | **14,8** | 60% |
+| luồng khách bận nhất (Thread-3) | ~6 | 24% |
+| GPU (timestamp, không bị VK_PROF ảnh hưởng) | **18,0** | 73% |
+
+- **Kết luận cuối:** GPU gần trần nhất. Ở mức khóa 40 fps cả hai đều còn dư. Kết luận trước đó (mục M bản cũ: luồng render 20,2 ms nghẽn trước) là sai, do số bị VK_PROF thổi phồng.
+- **Điểm nóng của luồng render (v79):** `guest_copy_invalidate` 10% (quét tuyến tính tới 8192 bản copy UBO đang hoạt động, cho mỗi storage buffer, ở mỗi lệnh vẽ có ghi), `vc_hash_page_crc32` 9% (đã dùng CRC phần cứng, nghẽn ở đọc bộ nhớ), `draw_` 7%, `stage_set` 5%, `guest_copy` 5%, driver Mali `stdlibp_neon_f32x16_to_f16x16` 5% (không truy được nơi gọi vì driver không có frame pointer), `memmove` 4%, `vcache_lookup` 4%.
+- **Cách đo:** `run-as simpleperf` hỏng trên máy này vì không đặt được `debug.perf_event_max_sample_rate`. Phải chạy `simpleperf record --app` qua adb shell, kéo file `.data` về, rồi phân tích với `--symfs` trỏ tới lib còn symbol.
+- **Bộ đếm pool trust ở v78:** phía vertex, tin pool NO_ACCESS không bỏ qua trang nào (`vc_skip_noaccess=0`). Phía texture, tin pool CPU_CACHED bỏ qua khoảng 21.000 lần kiểm tra mỗi giây.
+
+### N. v80: bộ lọc trước vòng quét của `guest_copy_invalidate`, A/B 2026-12-01
+Thêm một bitmap 4096 bit, mỗi bit ứng với một khối 64 KB (băm theo địa chỉ), đánh dấu các khối mà bản copy UBO đang hoạt động chạm tới. Khi vùng cần vô hiệu hóa không chạm bit nào thì bỏ qua cả vòng quét. Bộ lọc chỉ có thể báo nhầm là "có" (lúc đó vẫn quét như cũ), không bao giờ bỏ sót. Bitmap được xóa cùng lúc với `gcopy_nactive`. Tắt bằng `LARECOMP_GCOPY_FILTER=0`.
+- **simpleperf (không bật VK_PROF):** luồng render giảm từ 18.069 xuống 15.084 mẫu/30 s (khoảng −16%, tức 14,8 → 12,4 ms/khung). Riêng `guest_copy_invalidate` giảm từ 1.838 xuống 553 mẫu.
+- **A/B grass, 2 × 300 s** (`v80ab`):
+
+| Bản | fps | p10 | gpu | cpu exec (VK_PROF) |
+|---|---|---|---|---|
+| v79 | 39,5 (38,6 / 40,4) | 38,2 | 1463 | 1791 |
+| v80 | 40,2 (40,2 / 40,3) | 39,2 | 1441 | 1690 (−5,6%) |
+
+  Lượt v79 r1 bị nhiễu nhiệt.
+- **Quét nháy** (`flicker.py`): v79 bắt được 125 và 252 chỗ, v80 được 207 và 251. Cùng một khoảng, đều là cỏ đung đưa, không có lỗi mới. Không crash.
+- Fps ở mức khóa 40 gần như không đổi (máy bị GPU giới hạn). Lợi ích là CPU làm ít hơn, nên mát hơn và ít khung giật hơn.
+- **Bản chơi của người dùng giờ là v80:** `android/out/libmain-v80.so`, MD5 `7413d0af58f51bdca501b1a645a80a18`.
 
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
