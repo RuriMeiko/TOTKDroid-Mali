@@ -389,7 +389,20 @@ grass, 120 s, nguội trước mỗi lượt. Thư mục: `android/out/pr5test/v
 - **Kiểm chứng:** người dùng chơi lại bằng v78 (`android/out/libmain-v78.so`, MD5 `4c802b86fe14f7be9f6b88d17bfc82c4`) và báo **hết nháy**.
 - **Phiên chơi của người dùng (88 s, `android/out/pr5test/userplay3_v78`):** fps trung bình 36.2, trung vị 38.5, p10 29.5. Phiên v77 (`userplay_1201_1313`) là 36.0 / 38.5 / 29.5, nên chưa thấy tốn thêm. Đây chưa phải A/B có kiểm soát: vẫn cần chạy grass v77 và v78 (`matrix2.sh`). Đã báo trên #114: https://github.com/mamcjr/TOTKDroid/pull/114#issuecomment-7304836820
 - v78 còn kèm `LARECOMP_NEAR_LOG=1` (commit `5bb3fc5`), chỉ để chẩn đoán. Biến này ghi near plane và khoảng cách camera mỗi khi chúng đổi, dùng để điều tra hiện tượng camera rung hoặc cắt hình khi áp sát đá (giây ~164 của cùng video, chưa rõ nguyên nhân). Mặc định không chạy.
-- **Bản chơi của người dùng giờ là v78**, không còn là v77.
+- Bản chơi của người dùng: v78, sau đó thay bằng v79 (xem mục L).
+
+### L. v79: tắt hẳn pool trust (quyết định cho #114), A/B 2026-12-01
+grass, 300 s/lượt, 2 lần lặp xen kẽ, cùng binary v78. Thư mục: `android/out/pr5test/v114ab` (`v114ab_chain.sh`).
+
+| Biến thể | fps | p10 | max ms TB / tệ nhất | gpu | cpu exec | pin TB / skin TB (°C) |
+|---|---|---|---|---|---|---|
+| v78 (tin pool NO_ACCESS + texture) | 40.4 (40.2 / 40.5) | 39.5 | 31.6 / 103 | 1448 | 1710 | 33.5 / 36.0 |
+| tắt hết (`LARECOMP_NVN_POOL_TRUST=0,LARECOMP_TEX_NVN_POOL=0`) | 40.0 (40.0 / 40.0) | 39.0 | 33.6 / 135 | 1488 | 1792 | 34.6 / 37.4 |
+
+- Tắt hết thì mất khoảng 1% fps, CPU tăng khoảng 5%. Nhiệt độ cao hơn khoảng 1 °C, nhưng lượt v78 r1 khởi đầu nguội nhất nên không tách được khỏi thứ tự chạy. Máy đang bị GPU giới hạn ở mức 40 fps, nên phần CPU tiết kiệm được hầu như không thành fps.
+- **Quyết định:** v79 tắt mặc định `LARECOMP_NVN_POOL_TRUST` và `LARECOMP_TEX_NVN_POOL` (trước đây bật). Hai biến này vẫn bật lại được. Đánh đổi khoảng 1% fps lấy độ đúng: không còn chỗ nào tin vùng nhớ chưa đổi. Log in ra `[vk] vertex cache: calm skip off, pool trust off, CPU_CACHED pool trust off`.
+- Bản chơi của người dùng giờ là **v79**: `android/out/libmain-v79.so`, MD5 `be761b0ab27c7a47d585b05d8d21dd14`. Lượt smoke 120 s (`v79smoke`, chưa nguội hẳn) được 38.1 fps, không crash.
+- **#114:** đóng PR kèm số đo. Trên Mali GPU là điểm nghẽn nên không đáng giữ, và upstream đang hash là cách đúng.
 
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.

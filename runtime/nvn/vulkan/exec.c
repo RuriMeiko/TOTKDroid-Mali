@@ -12543,7 +12543,9 @@ int vk_pages_changed_cached(uint64_t addr, uint64_t size, uint32_t since, uint32
     if (n < 0) {
 #ifdef __ANDROID__
         static int tex_nvn_pool_on = -1;
-        if (tex_nvn_pool_on < 0) tex_nvn_pool_on = env_flag("LARECOMP_TEX_NVN_POOL", true);
+        // Off by default (v79): trusting pool CPU-access flags saves CPU hashing, but the Find X8 is GPU-bound at the
+        // 40 fps cap; A/B grass 2x300 s: -0.4 fps / +5% CPU exec with it off, no temperature difference.
+        if (tex_nvn_pool_on < 0) tex_nvn_pool_on = env_flag("LARECOMP_TEX_NVN_POOL", false);
         if (gmem_mali_bda && mali_bda_bound_flush && tex_nvn_pool_on) {
             vc_atomic_u32 *pw_arr = vc_pool_write_ensure();
             if (!pw_arr || !vc_pool_write_npages) return -1;
@@ -13164,10 +13166,10 @@ void vc_flush(void) {
                 // drawn flattened into a streak for 4 frames (Find X8, 2026-12-01). mamcjr's #114 review names the same
                 // holes (pool Initialize/Finalize/MapVirtual don't bump the epoch, aliases, the same-frame skip).
                 vc_calm_on = env_flag("LARECOMP_MALI_VCACHE_CALM", false);
-                pool_trust_on = env_flag("LARECOMP_NVN_POOL_TRUST", true);
+                pool_trust_on = env_flag("LARECOMP_NVN_POOL_TRUST", false);  // (v79: off, see LARECOMP_TEX_NVN_POOL)
                 trust_cached_on = env_flag("LARECOMP_NVN_POOL_TRUST_CACHED", false);
-                LOG("[vk] vertex cache: calm skip %s, CPU_CACHED pool trust %s\n", vc_calm_on ? "on" : "off",
-                    pool_trust_on && trust_cached_on ? "on" : "off");
+                LOG("[vk] vertex cache: calm skip %s, pool trust %s, CPU_CACHED pool trust %s\n", vc_calm_on ? "on" : "off",
+                    pool_trust_on ? "on" : "off", pool_trust_on && trust_cached_on ? "on" : "off");
             }
             if (n < 0 && !in_alias && gmem_mali_bda && mali_bda_bound_flush && vc_hash_on) {
                 if (!vc_page_hash && vc_total_pages) vc_page_hash = calloc(vc_total_pages, sizeof *vc_page_hash);
