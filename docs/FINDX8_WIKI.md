@@ -349,6 +349,20 @@ Ma trận `android/out/pr5test/matrix2.sh` (`v75v76_clean`, `v76b`+`v76b_b`): m�
 | 0,75 / 0,48 | G-buffer phụ 6 màu (fs `588a7e48…` / `9162a920…`) |
 | 0,5 | `dispatch 1x1x1 (local 1x1x1)` cs `24298bc00`: một luồng chạy nối tiếp sau pass 128x128 |
 
+### I. ADPF: báo thời gian GPU (`LARECOMP_ADPF_GPU`) — A/B 2026-12-01
+grass, 300 s/lượt, nguội trước mỗi lượt, 2 lần lặp đảo thứ tự. Thư mục: `android/out/pr5test/v75adpf`, và `adpf_all` cho PR #104 trên upstream.
+
+| Bản | fps | p10 | max ms TB / tệ nhất | cpu exec | skin cuối |
+|---|---|---|---|---|---|
+| v75, GPU hint bật (mặc định Mali) | 40.6 | 40.5 | 30.3 / 52 | 1577 | 39.9 / 41.4 |
+| v75, `LARECOMP_ADPF_GPU=0` | 40.5 | 40.5 | 30.4 / 144 | 1538 | 40.0 / 41.7 |
+| upstream + #104, bật (chạy pin) | 27.3 | 24.9 | 91.5 / 182 | 1887 | 40.5 / 41.2 |
+| upstream + #104, `=0` (chạy pin) | 32.2 | 30.7 | 38.8 / 163 | 1866 | 41.8 / 41.5 |
+
+- Trên v75 GPU hint **trung tính**: fps, frame time và nhiệt đều như nhau. Giữ mặc định bật. v75 trừ cả thời gian chờ vsync lẫn thời gian chờ fence GPU (`cum_wait`) khỏi thời lượng CPU.
+- #104 trên upstream không trừ thời gian chờ GPU, nên khi báo thêm thời gian GPU thì máy chậm khoảng 5 fps. Đã đề xuất tác giả đóng #104.
+- Test `tools/test_tegra_copy` (PR #107) trên arm64 của máy: block→linear 3,30 → 2,65 ms, linear→block 3,87 → 3,89 ms.
+
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
 2. **Cập nhật `docs/FINDX8_WIKI.md` NGAY SAU mỗi đợt sửa code hoặc thí nghiệm A/B** (kể cả khi thất bại/revert: ghi rõ file/địa chỉ, số đo trước/sau, Pros/Cons, lý do bỏ).
