@@ -676,7 +676,7 @@ static int fix_game_fxaa(Cpu *c) {  // strb w9, [x0, #0x18c]
 bool rt_in_cutscene(void);   // nvn/objects.c
 bool widescreen_talk(void);  // hle/widescreen.c
 bool widescreen_in_scope(void);
-static int fix_near_plane(Cpu *c) {  // ldr s0, [x19, #0x134]
+static int fix_near_plane_impl(Cpu *c) {
     static float near_far = -1.0f, near_zoom = -1.0f, near_scope = -1.0f, near_sky = -1.0f;
     static float dist_lo = -1.0f, dist_hi = -1.0f, sky_lo = -1.0f, sky_hi = -1.0f;
     if (near_far < 0.0f) {
@@ -769,6 +769,44 @@ static int fix_near_plane(Cpu *c) {  // ldr s0, [x19, #0x134]
     }
     vset(c, 0, target);
     return 3;
+}
+// LARECOMP_NEAR_LOG=1: one [near] line whenever the near plane given out or the camera's distance changes (every
+// call that passes the world-camera guard), to tie clipping against the video
+static int fix_near_plane(Cpu *c) {  // ldr s0, [x19, #0x134]
+    int r = fix_near_plane_impl(c);
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("LARECOMP_NEAR_LOG"); on = e && atoi(e) != 0; }
+    if (!on) return r;
+    float near_v, far_v, fovy, out, cam_dist = -1.0f;
+    memcpy(&near_v, (const void *)(uintptr_t)(c->x[19] + 0x134), 4);
+    memcpy(&far_v, (const void *)(uintptr_t)(c->x[19] + 0x138), 4);
+    memcpy(&fovy, (const void *)(uintptr_t)(c->x[19] + 0x13c), 4);
+    if (!(far_v >= 1000.0f)) return r;
+    memcpy(&out, &c->v[0], 4);
+    if (!r) out = near_v;
+    uint64_t wrap = 0, cam = 0;
+    float pos[3] = {0}, at[3] = {0};
+    if (rt_in_guest(c->x[19] + 0x18, 8)) {
+        memcpy(&wrap, (const void *)(uintptr_t)(c->x[19] + 0x18), 8);
+        if (wrap && rt_in_guest(wrap + 8, 8)) {
+            memcpy(&cam, (const void *)(uintptr_t)(wrap + 8), 8);
+            if (cam && rt_in_guest(cam + 0x38, 24)) {
+                memcpy(pos, (const void *)(uintptr_t)(cam + 0x38), 12);
+                memcpy(at, (const void *)(uintptr_t)(cam + 0x44), 12);
+                float dx = pos[0] - at[0], dy = pos[1] - at[1], dz = pos[2] - at[2];
+                cam_dist = sqrtf(dx * dx + dy * dy + dz * dz);
+            }
+        }
+    }
+    static float lo = -9.0f, ld = -9.0f;
+    static uint64_t lcam;
+    if (fabsf(out - lo) > 0.01f || fabsf(cam_dist - ld) > 0.10f || cam != lcam) {
+        lo = out, ld = cam_dist, lcam = cam;
+        LOG("[near] %.2f -> %.2f cam %llx dist %.2f pos %.1f %.1f %.1f at %.1f %.1f %.1f fovy %.1f cut %d scope %d talk %d\n",
+            near_v, out, (unsigned long long)cam, cam_dist, pos[0], pos[1], pos[2], at[0], at[1], at[2],
+            fovy * 57.29578f, rt_in_cutscene(), widescreen_in_scope(), widescreen_talk());
+    }
+    return r;
 }
 static int fix_far_clamp(Cpu *c) {  // ldr s0, [x19, #0x138]
     int shadow, fxaa;
