@@ -378,6 +378,19 @@ grass, 120 s, nguội trước mỗi lượt. Thư mục: `android/out/pr5test/v
 - Compute shader chạy 1 luồng 0,48 ms/khung (cs `24298bc00`, dump bằng `LARECOMP_SAVE_MSL=1,LARECOMP_AOT_COMPUTE=0`): một vòng lặp xóa `2·cb4[146][2]·cb4[146][3]` ô 16 byte tại `cb0[49]+0x1c0`, rồi ghi vài trường header. Có thể song song hóa (chạy nhiều luồng hơn, vòng lặp chia bước). Chưa làm.
 - Quét nháy tự động trên 18 video v75/v75p/v76d (`flicker.py`: tìm khung khác cả hai khung kề trong khi hai khung kề giống nhau): chỉ bắt được cỏ đung đưa và mặt nước, chưa thấy lỗi render.
 
+### K. v78: sửa nháy đảo trời ở xa (bộ đệm đỉnh dùng dữ liệu cũ), 2026-12-01
+- **Hiện tượng:** người dùng chơi bằng v77. Sau cutscene đầu đảo trời, lúc chạy qua cầu đá (giây 52–56 trong `android/out/pr5test/userplay2_1319/mov/play_01.mp4`), một hòn đảo trời ở xa bị vẽ bẹp thành một vệt trong 4 khung rồi biến mất, dù camera đứng yên. Tìm ra bằng cách giải mã video trên GPU (`ffmpeg -hwaccel cuda`, xám, nửa độ phân giải) và dò điểm ảnh "khác cả hai khung kề trong khi hai khung kề giống nhau", đã che HUD.
+- **Nguyên nhân:** hình học sai nhưng texture vẫn đúng, tức GPU đọc đỉnh cũ từ bộ đệm đỉnh của Mali (BDA heap, `exec.c` ~13155). Hai đường tắt có thể bỏ sót việc game ghi lại đỉnh của LOD đảo đang được stream:
+  1. **Bỏ qua kiểm tra khi vùng đã "yên"** (`ve->calm >= 16 && same_frame`): vùng không đổi suốt 16 khung thì không hash lại trong cùng khung. Bỏ sót các lần ghi xảy ra giữa hai lần flush trong cùng một khung.
+  2. **Tin pool CPU_CACHED** (`trust_cached`): pool CPU_CACHED được coi là không đổi nếu game chưa flush.
+
+  Đây cũng chính là các lỗ mamcjr đã chỉ ra ở #114.
+- **Sửa (commit `48f4151`, nhánh `v78-diag`):** cả hai đường tắt giờ tắt mặc định. Bật lại bằng `LARECOMP_MALI_VCACHE_CALM=1` và `LARECOMP_NVN_POOL_TRUST_CACHED=1`. Giữ nguyên tin pool NO_ACCESS (`LARECOMP_NVN_POOL_TRUST`, mặc định bật) và phía texture (`LARECOMP_TEX_NVN_POOL`). Log in ra `[vk] vertex cache: calm skip off, CPU_CACHED pool trust off`.
+- **Kiểm chứng:** người dùng chơi lại bằng v78 (`android/out/libmain-v78.so`, MD5 `4c802b86fe14f7be9f6b88d17bfc82c4`) và báo **hết nháy**.
+- **Chưa đo:** fps có thể tốn thêm do phải hash nhiều trang hơn. Cần A/B grass v77 và v78 (`matrix2.sh`, đổi bằng biến env trên cùng binary v78).
+- v78 còn kèm `LARECOMP_NEAR_LOG=1` (commit `5bb3fc5`), chỉ để chẩn đoán. Biến này ghi near plane và khoảng cách camera mỗi khi chúng đổi, dùng để điều tra hiện tượng camera rung hoặc cắt hình khi áp sát đá (giây ~164 của cùng video, chưa rõ nguyên nhân). Mặc định không chạy.
+- **Bản chơi của người dùng giờ là v78**, không còn là v77.
+
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
 2. **Cập nhật `docs/FINDX8_WIKI.md` NGAY SAU mỗi đợt sửa code hoặc thí nghiệm A/B** (kể cả khi thất bại/revert: ghi rõ file/địa chỉ, số đo trước/sau, Pros/Cons, lý do bỏ).
