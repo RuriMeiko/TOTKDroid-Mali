@@ -442,6 +442,20 @@ Thêm một bitmap 4096 bit, mỗi bit ứng với một khối 64 KB (băm theo
 - **`stage_set` (khoảng 6%):** nóng nhất ở dòng dò cache descriptor set (`cache[2048][4]`), cũng là cache miss. Bảng đã gọn sẵn (4 way × 32 B).
 - **Kết luận:** phía CPU, phần dễ đã lấy xong ở v80. Phần còn lại là độ trễ bộ nhớ, sửa được thì cũng chỉ vài phần trăm của một luồng đang bận khoảng 50%.
 
+### P. Rà phía GPU ở v80 (2026-12-01): các mẹo không giảm chất lượng đã có sẵn
+- **Hồ sơ GPU theo pass** (`LARECOMP_GPUPROF_AT=3000`, grass, thư mục `gpu80b/`):
+  - G-buffer cỏ (fs `e6fb52b5…`, khoảng 2.030 draw): 2,4 ms.
+  - Pass bóng chỉ có depth (fs `809179c5…`, 541 draw): 1,75 ms, cộng 3 pass bóng nhỏ khoảng 1,1 ms.
+  - Pass 1 màu fmt 0xa (fs `0c672b44…`): 1,0 ms.
+  - Pass 8 màu 800x448 (fs `41e26c95…`): 0,78 ms. Pass 8 màu 1600x896: 0,64 ms.
+  - SGSR: 0,6 ms. Compute 1x1x1 (local 8x8) cs `2429c4800`: 0,58 ms. Compute 1 luồng cs `24298bc00`: 0,27 ms.
+  - Các hàng ngay trước `(submission start…)` (6,3 / 6,6 / 1,0 ms) gồm cả thời gian GPU rảnh, không phải việc thật.
+- **AFBC:** `LARECOMP_LOG_AFBC=1` cho thấy 120/120 render target có `compFlags 0` (nén mặc định, không mất dữ liệu). Không còn target nào thiếu AFBC.
+- **Bỏ fragment shader ở pass chỉ có depth** (`fs_elide`, `LARECOMP_FS_ELIDE`) đã bật mặc định trên Mali. Các FS của pass depth trong dump đều rỗng (`do { break; }`), nên pass bóng đã chạy không có FS.
+- **Tối ưu load/store của tile** (`[mali-tile] load_dont_care` / `store_none`) đã bật sẵn.
+- **Ghép hash fs của gpuprof với tên file dump** (`LARECOMP_SAVE_MSL=1`, tên file theo địa chỉ) bằng FNV của `vk_shader_source_hash` không khớp, kể cả với bản dump mới. Có thể GLSL còn được biến đổi trước khi biên dịch. Muốn ghép thì thêm log địa chỉ ↔ `fs_spv_hash` vào gpuprof.
+- **Còn lại, không giảm chất lượng:** song song hóa 2 compute shader chạy 1 workgroup (khoảng 0,3 + 0,6 ms, tức 2–4% GPU). Cần viết lại shader của game theo địa chỉ, rủi ro vừa phải. Mọi hướng khác (độ phân giải, độ phân giải bóng, VRS, FP16) đều giảm chất lượng, đã bị người dùng cấm.
+
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
 2. **Cập nhật `docs/FINDX8_WIKI.md` NGAY SAU mỗi đợt sửa code hoặc thí nghiệm A/B** (kể cả khi thất bại/revert: ghi rõ file/địa chỉ, số đo trước/sau, Pros/Cons, lý do bỏ).
