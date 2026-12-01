@@ -387,7 +387,7 @@ grass, 120 s, nguội trước mỗi lượt. Thư mục: `android/out/pr5test/v
   Đây cũng chính là các lỗ mamcjr đã chỉ ra ở #114.
 - **Sửa (commit `48f4151`, nhánh `v78-diag`):** cả hai đường tắt giờ tắt mặc định. Bật lại bằng `LARECOMP_MALI_VCACHE_CALM=1` và `LARECOMP_NVN_POOL_TRUST_CACHED=1`. Giữ nguyên tin pool NO_ACCESS (`LARECOMP_NVN_POOL_TRUST`, mặc định bật) và phía texture (`LARECOMP_TEX_NVN_POOL`). Log in ra `[vk] vertex cache: calm skip off, CPU_CACHED pool trust off`.
 - **Kiểm chứng:** người dùng chơi lại bằng v78 (`android/out/libmain-v78.so`, MD5 `4c802b86fe14f7be9f6b88d17bfc82c4`) và báo **hết nháy**.
-- **Chưa đo:** fps có thể tốn thêm do phải hash nhiều trang hơn. Cần A/B grass v77 và v78 (`matrix2.sh`, đổi bằng biến env trên cùng binary v78).
+- **Phiên chơi của người dùng (88 s, `android/out/pr5test/userplay3_v78`):** fps trung bình 36.2, trung vị 38.5, p10 29.5. Phiên v77 (`userplay_1201_1313`) là 36.0 / 38.5 / 29.5, nên chưa thấy tốn thêm. Đây chưa phải A/B có kiểm soát: vẫn cần chạy grass v77 và v78 (`matrix2.sh`). Đã báo trên #114: https://github.com/mamcjr/TOTKDroid/pull/114#issuecomment-7304836820
 - v78 còn kèm `LARECOMP_NEAR_LOG=1` (commit `5bb3fc5`), chỉ để chẩn đoán. Biến này ghi near plane và khoảng cách camera mỗi khi chúng đổi, dùng để điều tra hiện tượng camera rung hoặc cắt hình khi áp sát đá (giây ~164 của cùng video, chưa rõ nguyên nhân). Mặc định không chạy.
 - **Bản chơi của người dùng giờ là v78**, không còn là v77.
 
