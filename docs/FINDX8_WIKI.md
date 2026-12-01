@@ -399,10 +399,26 @@ grass, 300 s/lượt, 2 lần lặp xen kẽ, cùng binary v78. Thư mục: `and
 | v78 (tin pool NO_ACCESS + texture) | 40.4 (40.2 / 40.5) | 39.5 | 31.6 / 103 | 1448 | 1710 | 33.5 / 36.0 |
 | tắt hết (`LARECOMP_NVN_POOL_TRUST=0,LARECOMP_TEX_NVN_POOL=0`) | 40.0 (40.0 / 40.0) | 39.0 | 33.6 / 135 | 1488 | 1792 | 34.6 / 37.4 |
 
-- Tắt hết thì mất khoảng 1% fps, CPU tăng khoảng 5%. Nhiệt độ cao hơn khoảng 1 °C, nhưng lượt v78 r1 khởi đầu nguội nhất nên không tách được khỏi thứ tự chạy. Máy đang bị GPU giới hạn ở mức 40 fps, nên phần CPU tiết kiệm được hầu như không thành fps.
+- Tắt hết thì mất khoảng 1% fps, CPU tăng khoảng 5%. Nhiệt độ cao hơn khoảng 1 °C, nhưng lượt v78 r1 khởi đầu nguội nhất nên không tách được khỏi thứ tự chạy. Ở mức khóa 40 fps cả CPU và GPU đều còn dư, nên phần CPU tiết kiệm được hầu như không thành fps (xem mục M).
 - **Quyết định:** v79 tắt mặc định `LARECOMP_NVN_POOL_TRUST` và `LARECOMP_TEX_NVN_POOL` (trước đây bật). Hai biến này vẫn bật lại được. Đánh đổi khoảng 1% fps lấy độ đúng: không còn chỗ nào tin vùng nhớ chưa đổi. Log in ra `[vk] vertex cache: calm skip off, pool trust off, CPU_CACHED pool trust off`.
 - Bản chơi của người dùng giờ là **v79**: `android/out/libmain-v79.so`, MD5 `be761b0ab27c7a47d585b05d8d21dd14`. Lượt smoke 120 s (`v79smoke`, chưa nguội hẳn) được 38.1 fps, không crash.
-- **#114:** đóng PR kèm số đo. Trên Mali GPU là điểm nghẽn nên không đáng giữ, và upstream đang hash là cách đúng.
+- **#114:** đóng PR kèm số đo. Ở mức khóa 40 fps nó chỉ đem lại khoảng 1% fps nên không đáng giữ, và upstream đang hash là cách đúng. Comment đóng PR ghi nhầm GPU là điểm nghẽn; đã đính chính (mục M).
+
+### M. Điểm nghẽn thực sự ở grass (đính chính, 2026-12-01)
+Số liệu lấy từ log `v114ab` (v78, `LARECOMP_VK_PROF=1`), trung bình mỗi khung, khoảng 81 khung mỗi 2 giây.
+
+| | ms/khung | So với 40 fps (24,6 ms) | So với 45 fps (22,2 ms) |
+|---|---|---|---|
+| Luồng render (`cpu exec`, một luồng dịch lệnh NVN sang Vulkan) | **20,2** | 82% | **91%** |
+| GPU thực sự làm việc (`gpu`, tổng timestamp các command buffer) | 18,0 | 73% | 81% |
+
+- CPU gần như không phải chờ GPU (`wait` khoảng 19 ms mỗi 2 giây).
+- Con số 22–23 ms ở mục H đo từ lệnh đầu đến lệnh cuối, nên gồm cả khoảng GPU rảnh chờ CPU gửi lệnh. **Không dùng nó làm thời gian GPU bận.**
+- **Kết luận:** ở mức khóa 40 fps cả CPU và GPU đều còn dư. Muốn lên 45 fps thì luồng render trên CPU chạm trần trước, GPU sau.
+- Trong 20,2 ms của luồng render: phần `draw` chiếm 17,1 ms, trong đó gắn descriptor set 6,0 ms, phần chuẩn bị (`pre`) 3,9 ms, `vtx` 1,3 ms. Truy vấn vertex cache mất thêm 2,1 ms.
+- Đây là các mục tiêu tối ưu tiếp theo.
+- Luồng logic game (CPU khách) chưa đo. Cần chạy `perf.sh` (simpleperf) để tách từng luồng.
+- **Bộ đếm pool trust ở v78:** phía vertex, tin pool NO_ACCESS không bỏ qua trang nào (`vc_skip_noaccess=0`). Phía texture, tin pool CPU_CACHED bỏ qua khoảng 21.000 lần kiểm tra mỗi giây (`skips_cached`), tiết kiệm khoảng 1 ms CPU mỗi khung. Nếu sau này nhắm tới 45 fps thì nên xem lại phần texture này, kèm cơ chế bảo vệ đúng như mamcjr yêu cầu.
 
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
