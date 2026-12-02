@@ -615,6 +615,34 @@ Người dùng chơi 8 phút (video `android/out/pr5test/userrec1/all.mp4`, log 
   - Cờ: `LARECOMP_NEAR_DIVE` (1,50; `0` tắt), `LARECOMP_NEAR_DIVE_LO/HI` (3,5/4,0), `LARECOMP_NEAR_DIVE_VY` (8). `LARECOMP_NEAR_LOG=1` in thêm `vy` và `fall` mỗi camera. Mọi cờ chẩn đoán (`FULL_SYNC`, `DRAWSIG_*`, `PASSDUMP_*`, `SKIP_VS`, `FRAME_STAMP`, `LOG_FRAMEDRAWS`) mặc định tắt.
   - Chưa kiểm trên máy (cần 1 lần chơi để xác nhận bằng mắt).
 
+- **Reversed-Z, Pha 1: RE và thiết kế (nhánh `exp/reversed-z`, chưa có code).**
+  - **RE `main.bin` (TOTK 1.4.3), sead::PerspectiveProjection:**
+    - vtable ở `0x39023e0`. Hook near cũ ở `0x628c20` chỉ ghi near/far/fovy (`+0x98/+0x9c/+0xa0`) rồi bật cờ dirty `+0x08`. Ma trận được dựng lười sau đó.
+    - `doUpdateMatrix` @ **`0x27d5438`** (slot 11) dựng **ma trận CPU kiểu GL [-1,1]**: `[0x28] = −(f+n)/(f−n)`, `[0x2c] = −2fn/(f−n)`, hàng 3 = `(0,0,−1,0)`.
+    - `doUpdateDeviceMatrix` @ **`0x27d524c`** (slot 12) chép ma trận CPU sang **ma trận device**, xoay theo posture (switch 1..5), rồi **`hàng2' = devZScale·hàng2 + devZOffset·hàng3`**, với `devZScale` = `[this+0x90]`, `devZOffset` = `[this+0x94]`.
+    - ⇒ sead **đã tách sẵn** ma trận CPU (culling) và ma trận gửi GPU. Đặt `devZScale = −0,5`, `devZOffset = +0,5` (hoặc ghi đè hàng 2 trong hook `0x27d524c` bằng giá trị tính chính xác từ n, f) cho ra đúng `P22 = n/(f−n)`, `P23 = fn/(f−n)` (Reversed-Z [1,0]) **chỉ trên ma trận device**.
+    - Đồng nhất thức đã kiểm bằng đại số: `f(w−n)/((f−n)w) = 1 − n(f−w)/((f−n)w)`, tức `d_std ≡ 1 − d_rev`.
+    - **Chưa xác nhận:** (a) UBO camera (VP, invP) lấy từ ma trận device hay ma trận CPU; (b) có chỗ nào CPU tự nhân MVP từ ma trận device không. Cần thêm RE ở chỗ gọi `getDeviceProjectionMatrix` (chưa tìm được offset của mDeviceMatrix), hoặc 1 lượt probe chỉ ghi log.
+  - **Vấn đề thiết kế phát hiện thêm:**
+    1. Ma trận device thuộc **từng camera**, không thuộc depth target. Camera chính vẽ vào cả `0x34` lẫn các depth khác: pass nửa độ phân giải `800x448/d32` (guest D16 được nâng thành D32F) và có thể pass linear-depth. Camera phối cảnh khác (IBL cubemap, model 3D trong menu) cũng là PerspectiveProjection. ⇒ Chỉ đảo ma trận của **camera chính** (object `x20` ở `0x628c20`), và `is_revz` phải gắn cho **mọi depth target mà camera đó vẽ vào**, không riêng `0x34`.
+    2. VS nhân VP (ma trận device đảo) **phải bỏ** bước remap `(z+w)/2`; nếu giữ, phép cộng lại triệt tiêu và mất hết độ chính xác. VS tự xuất z (quad toàn màn hình, z hằng) cần `(w−z)/2`. VS skybox (`z = w`) cần z = 0. ⇒ Translator phải phân loại VS. Có sẵn `analyze_vs_fullscreen_ndc` cho quad; skybox nhận ra được nhờ mẫu `gl_Position.z` gán từ cùng thanh ghi với `.w`.
+    3. FS ghi `gl_FragDepth` vào target `is_revz` phải ghi `1 − d`. Cần 1 bit key, **chỉ cho FS có ghi depth** (ít).
+  - **Quét dump shader có sẵn** (`android/out/caro/glsl`: 254 FS của cảnh "caro", **không có VS**, chưa đại diện toàn game):
+    - 11 FS ghi `gl_FragDepth`, phần lớn là pass "material id làm depth" vào D16 screen-sized (0x32), không phải 0x34.
+    - 7 FS dùng `sampler2DArrayShadow` (shadow cascade dạng array). **Không có** `sampler2DShadow` 2D trên depth chính.
+    - Số VS tự xuất clip z phải đếm lúc chạy, vì dump không có VS.
+  - **Đề xuất cơ chế đọc `1 − d`, gọn nhất: "companion" chuẩn hoá ở tầng descriptor, không đụng translator.**
+    - Khi một texture `is_revz` được bind để **sample** mà nội dung đổi kể từ lần chuyển đổi trước, chạy 1 pass toàn màn hình `d_std = 1 − d_rev` vào một ảnh đi kèm (R32F/D32F), rồi bind ảnh đó thay cho texture gốc.
+    - Dùng lại cơ chế theo dõi "đã ghi từ lần đọc trước" (snapshot/fbcopy) đang có.
+    - Không sinh biến thể shader nên không phình AOT. Chi phí ≈ 1 pass copy cho mỗi lần depth đổi rồi được đọc, cỡ 2 lần copy depth game vốn làm mỗi khung.
+    - Sampler so sánh (nếu có) tự đúng, vì ảnh đi kèm là depth chuẩn.
+    - Đặt sau `LARECOMP_REVZ=1`, mặc định tắt.
+  - **Pha 2 đề xuất (cần duyệt):**
+    - (0) 1 lượt **probe chỉ ghi log**: đọc `devZScale`/`devZOffset` của camera chính, so `c3` trong UBO với ma trận CPU và ma trận device để chốt câu (a). Kèm census VS/FS vẽ vào các depth của camera chính.
+    - (1) Hook `0x27d524c` cho camera chính.
+    - (2) Translator: bit "VP-reversed" cho VS và "flip FragDepth" cho FS.
+    - (3) exec.c: đảo clear, compare, dấu bias trên các target `is_revz`, cộng ảnh đi kèm khi sample.
+
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
 2. **Cập nhật `docs/FINDX8_WIKI.md` NGAY SAU mỗi đợt sửa code hoặc thí nghiệm A/B** (kể cả khi thất bại/revert: ghi rõ file/địa chỉ, số đo trước/sau, Pros/Cons, lý do bỏ).
