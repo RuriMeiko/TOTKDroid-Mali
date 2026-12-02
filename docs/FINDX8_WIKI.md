@@ -629,7 +629,9 @@ Người dùng chơi 8 phút (video `android/out/pr5test/userrec1/all.mp4`, log 
     - `fs_0c672b44543e6d71_vs242401b00.glsl` (pass linear-depth) đọc `d = texture(t0, uv).r` và tính theo công thức Standard-Z `1.0 - d * cb3[0][3]`.
     - `fs_1bff0339d2f50424_vs24251fc00.glsl` (VS 3D thế giới) nhân tọa độ với `VP` row-major ở `cb3[0..3]` rồi xuất `(z + w) * 0.5`.
     - ⇒ Kiến trúc Reversed-Z **0,00 ms GPU / 0 MB VRAM**: đảo trực tiếp `1.0 - texel` inline trong translator khi sample texture đánh dấu `is_revz` (thay cho đề xuất pass copy ảnh đi kèm vốn tốn băng thông/nhiệt).
-  - **Pha 1.5 (đang làm):** Probe `LARECOMP_REVZ_PROBE=1` (mặc định tắt, đánh dấu vô hình `P23 *= 1.005f` sau khi `invP` đã chốt) để kiểm kê 100% VS/FS vẽ vào depth `0x34` / depth kích thước màn hình và mọi FS/CS sample depth trước khi bật Reversed-Z hoàn chỉnh (`LARECOMP_REVZ=1`).
+  - **Pha 1.5 (`v83-revz-probe`, đã build & strip `73a920e7af60cf561985e946b893184b` ở `android/out/libmain-v83-revz-probe.so`, chờ ADB Find X8 kết nối lại để chạy):**
+    - `runtime/native.c`: thêm `fix_viewinfo_proj` tại `0x700064a498` (5 guard words, mặc định tắt sau `LARECOMP_REVZ_PROBE=1`), gắn dấu vô hình `P23 *= 1.005f` sau khi `invP` đã tính xong và ghi 4 slot atomic cho `exec.c` đọc.
+    - `runtime/nvn/vulkan/exec.c`: kiểm kê 120 khung sau khi thấy target depth `0x34` toàn bộ draw vào depth `0x34`/màn hình (phân loại `MATCH_MARKED` vs `MATCH_ORIG` vs `MATCH_OTHER` vs `NO_VP`) và mọi FS/CS sample depth (`renderer_format_is_depth`). Chưa chạy thực tế vì OPPO Find X8 (`adb-856D59B6DAEIKZV8-AKUqqv._adb-tls-connect._tcp`) vừa rớt kết nối ADB.
 
 - **Lỗi A: thu hẹp về race phía CPU (2026-12-02).**
   - `race1` (v82, `SYNC_LAG=0 + VK_ASYNC=0 + SYNC_ALL=1`, 0 skipped):

@@ -1286,6 +1286,80 @@ bool rt_totk_dyn_ubo_ring_safe(uint64_t addr, uint64_t size) {
     }
     return true;
 }
+
+// Reversed-Z Phase 1.5 probe (LARECOMP_REVZ_PROBE=1, default off): marks main-scene P23 at ViewInfo::set (0x64a498)
+// AFTER invP (+0x188) is already computed from [x20+0x0c], using an invisible 0.5% delta so exec.c can census whether
+// 100% of world 3D depth draws consume VP from ViewInfo +0x148. Zero overhead and zero writes when env is unset.
+static uint64_t g_revz_probe_pairs[4];
+static uint32_t g_revz_probe_next;
+RT_ON_RESET(totk_revz_probe_reset) {
+    for (int i = 0; i < 4; i++) __atomic_store_n(&g_revz_probe_pairs[i], 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_revz_probe_next, 0, __ATOMIC_RELAXED);
+}
+int rt_totk_revz_probe_marks(float *orig_out, float *marked_out, int max_n) {
+    int n = 0;
+    for (int i = 0; i < 4 && n < max_n; i++) {
+        uint64_t p = __atomic_load_n(&g_revz_probe_pairs[i], __ATOMIC_ACQUIRE);
+        if (!p) continue;
+        uint32_t ob = (uint32_t)p, mb = (uint32_t)(p >> 32);
+        memcpy(&orig_out[n], &ob, 4);
+        memcpy(&marked_out[n], &mb, 4);
+        n++;
+    }
+    return n;
+}
+static int fix_viewinfo_proj(Cpu *c) {
+    static int probe_on = -1;
+    if (probe_on < 0) {
+        const char *e = getenv("LARECOMP_REVZ_PROBE");
+        probe_on = e && atoi(e) != 0;
+    }
+    if (!probe_on) return 0;
+    uint64_t view = c->x[19];
+    if (!view || !rt_in_guest(view + 0x148, 0x90)) return 0;
+    float p22 = 0.0f, p23 = 0.0f, p32 = 0.0f, p33 = 0.0f, near_v = 0.0f, far_v = 0.0f;
+    memcpy(&p22, (const void *)(uintptr_t)(view + 0x170), 4);
+    memcpy(&p23, (const void *)(uintptr_t)(view + 0x174), 4);
+    memcpy(&p32, (const void *)(uintptr_t)(view + 0x180), 4);
+    memcpy(&p33, (const void *)(uintptr_t)(view + 0x184), 4);
+    memcpy(&near_v, (const void *)(uintptr_t)(view + 0x1c8), 4);
+    memcpy(&far_v, (const void *)(uintptr_t)(view + 0x1cc), 4);
+    if (!(fabsf(p32 + 1.0f) < 1e-4f && fabsf(p33) < 1e-4f)) return 0;
+    {
+        static pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
+        static struct { uint64_t view; int near_mm, far_i; } seen[32];
+        static int nseen;
+        int n_mm = (int)(near_v * 1000.0f + 0.5f), f_i = (int)(far_v + 0.5f);
+        if (nseen < 32) {
+            pthread_mutex_lock(&log_mu);
+            bool found = false;
+            for (int i = 0; i < nseen; i++)
+                if (seen[i].view == view && seen[i].near_mm == n_mm && seen[i].far_i == f_i) { found = true; break; }
+            if (!found && nseen < 32) {
+                seen[nseen].view = view; seen[nseen].near_mm = n_mm; seen[nseen].far_i = f_i; nseen++;
+                LOG("[revz-probe] view=%llx near=%.4f far=%.1f P22=%.7f P23=%.7f\n",
+                    (unsigned long long)view, near_v, far_v, p22, p23);
+            }
+            pthread_mutex_unlock(&log_mu);
+        }
+    }
+    if (far_v >= 1000.0f && near_v > 0.005f && near_v < 20.0f && p23 < -0.001f) {
+        float marked = p23 * 1.005f;
+        memcpy((void *)(uintptr_t)(view + 0x174), &marked, 4);
+        uint32_t ob = 0, mb = 0;
+        memcpy(&ob, &p23, 4);
+        memcpy(&mb, &marked, 4);
+        uint64_t pair = ((uint64_t)mb << 32) | ob;
+        bool present = false;
+        for (int i = 0; i < 4; i++)
+            if (__atomic_load_n(&g_revz_probe_pairs[i], __ATOMIC_RELAXED) == pair) { present = true; break; }
+        if (!present) {
+            uint32_t slot = __atomic_fetch_add(&g_revz_probe_next, 1u, __ATOMIC_RELAXED) & 3u;
+            __atomic_store_n(&g_revz_probe_pairs[slot], pair, __ATOMIC_RELEASE);
+        }
+    }
+    return 0;
+}
 static int fix_fade_w8(Cpu *c) { return fade_step(c, 8); }
 static int fix_fade_w10(Cpu *c) { return fade_step(c, 10); }
 typedef struct { int version; uint64_t addr, alt; uint32_t word; int (*fn)(Cpu *); const char *what; } Fix;
@@ -1345,6 +1419,7 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {143, 0x70000b3794, 0x70000b37d0, 0xbd42ca60, fix_shadow_stagger_calc, "shadow cascade stagger (calc)"},
     {143, 0x70000c6608, 0x70000c6618, 0xaa1403e0, fix_shadow_stagger_cull, "shadow cascade stagger (cull)"},
     {143, 0x70000f5bb8, 0x70000f5cd4, 0xb9436288, fix_shadow_stagger_draw, "shadow cascade stagger (draw)"},
+    {143, 0x700064a498, 0, 0xbd400fe0, fix_viewinfo_proj, "ViewInfo projection (revz probe)"},
 };
 // The words around the shadow cap hooks, only checked (a different build stops the start, as a changed fix word does):
 // the cascade update's loads and stores of w15 / w16, and the point shadow pool's call.
@@ -1373,6 +1448,7 @@ static const Guard guards[] = {
     {0x70000c40e4, 0x1e2638b1}, {0x70000c40e8, 0x1e243850}, {0x70000c40fc, 0x7a400904}, {0x70000c417c, 0x36001bc8},
     {0x7000683448, 0x1f101656}, {0x7000683454, 0x1e3528d5}, {0x7000683478, 0x1e363a58}, {0x700068347c, 0x1f175b17}, {0x7000683480, 0x2d394bb7},
     {0x7000760cb8, 0xf9459680}, {0x7000760cbc, 0x7100033f}, {0x7000760cc4, 0x121e0108}, {0x7000760cc8, 0x7a400904}, {0x7000760ccc, 0x54000100},
+    {0x700064a48c, 0xbd01ba62}, {0x700064a494, 0xbd01be62}, {0x700064a49c, 0x1e202008}, {0x700064a4a8, 0xbd01da60}, {0x700064a4ac, 0xbd41d260},
 };
 // After the fixes' numbers: the touch camera's sites (hle/cam_direct.c), in TOTK 1.4.3's main
 #define NFIX (sizeof fixes / sizeof *fixes)
@@ -1522,4 +1598,5 @@ void native_call(Cpu *c, uint64_t addr) { (void)c; (void)addr; }
 void native_thread_end(void) {}
 uint64_t native_ticks(void) { return 0; }
 bool rt_totk_dyn_ubo_ring_safe(uint64_t addr, uint64_t size) { (void)addr; (void)size; return false; }
+int rt_totk_revz_probe_marks(float *o, float *m, int n) { (void)o; (void)m; (void)n; return 0; }
 #endif

@@ -14297,6 +14297,157 @@ static bool cs_writes_image(const ShaderInfo *si) {  // (from BOTWRecomp 7845d58
 }
 #endif
 
+// Reversed-Z Phase 1.5 diagnostic census (LARECOMP_REVZ_PROBE=1, default off).
+// Completely inert when env is unset; captures one 120-frame window after world 3DViewInfo marks appear.
+static bool revz_probe_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_REVZ_PROBE");
+        on = e && atoi(e) != 0;
+    }
+    return on != 0;
+}
+
+typedef struct {
+    uint64_t vs_code, fs_hash;
+    uint32_t fmt, w, h, ds_key;
+    uint32_t draws, n_marked, n_orig, n_other, n_novp;
+    int32_t ncolor;
+    int16_t bank, off;
+    uint8_t depth_clamp, bias_on;
+    float min_dr, max_dr, sample_b;
+} RevzDepthEnt;
+
+typedef struct {
+    uint64_t sh, vs_code;
+    uint32_t fmt, w, h, cnt;
+    uint8_t stage, slot, shadow, is_img;
+} RevzSampEnt;
+
+static struct {
+    bool active, dumped;
+    uint64_t start_frame;
+    uint32_t total_draws, total_marked, total_orig, total_other, total_novp;
+    int ndepth, nsamp;
+    RevzDepthEnt depth[512];
+    RevzSampEnt samp[256];
+} g_revz_probe;
+
+static int revz_check_rows(const float *r2, const float *r3, const float *origs, const float *markeds, int nmarks,
+                           float *out_b) {
+    float d3 = r3[0] * r3[0] + r3[1] * r3[1] + r3[2] * r3[2];
+    if (!(d3 > 1e-4f && d3 < 1e8f)) return 0;
+    float a = -(r2[0] * r3[0] + r2[1] * r3[1] + r2[2] * r3[2]) / d3;
+    if (!(a < -0.95f && a > -1.15f)) return 0;
+    float rx = r2[0] + a * r3[0], ry = r2[1] + a * r3[1], rz = r2[2] + a * r3[2];
+    if (rx * rx + ry * ry + rz * rz >= 1e-4f * d3) return 0;
+    float b = r2[3] + a * r3[3];
+    if (!isfinite(b)) return 0;
+    *out_b = b;
+    for (int j = 0; j < nmarks; j++) {
+        if (fabsf(b - markeds[j]) < fabsf(markeds[j]) * 0.0015f) return 1;
+        if (fabsf(b - origs[j]) < fabsf(origs[j]) * 0.0015f) return 2;
+    }
+    return (b < -0.01f && b > -50.0f) ? 3 : 0;
+}
+
+static int revz_classify_ubuf(const ShaderInfo *vi, const float *origs, const float *markeds, int nmarks,
+                              int *out_bank, int *out_off, float *out_b) {
+    int best_cls = 0, best_bank = -1, best_off = 0;
+    float best_b = 0.0f;
+    if (!vi) return 0;
+    for (int k = 0; k < 9; k++) {
+        if (!((vi->cbuf_mask >> (k + 3)) & 1)) continue;
+        const Range *u = &st.ubuf[0][k];
+        if (!u->addr || u->size < 64) continue;
+        uint32_t limit = (uint32_t)(u->size < 4096 ? u->size : 4096);
+        const uint8_t *base = (const uint8_t *)(uintptr_t)u->addr;
+        for (uint32_t off = 0; off + 64 <= limit; off += 16) {
+            float m[16];
+            memcpy(m, base + off, sizeof m);
+            float b = 0.0f;
+            int cls = revz_check_rows(&m[8], &m[12], origs, markeds, nmarks, &b);
+            if (!cls) {
+                float cm_r2[4] = {m[2], m[6], m[10], m[14]};
+                float cm_r3[4] = {m[3], m[7], m[11], m[15]};
+                cls = revz_check_rows(cm_r2, cm_r3, origs, markeds, nmarks, &b);
+            }
+            if (cls == 1) {
+                *out_bank = k + 3; *out_off = (int)off; *out_b = b;
+                return 1;
+            }
+            if (cls && (!best_cls || cls < best_cls)) {
+                best_cls = cls; best_bank = k + 3; best_off = (int)off; best_b = b;
+            }
+        }
+    }
+    *out_bank = best_bank; *out_off = best_off; *out_b = best_b;
+    return best_cls;
+}
+
+static void revz_record_sampler(uint8_t stage, uint64_t sh, uint64_t vs_code, int slot, const NvnTexture *t,
+                                bool shadow, bool is_img) {
+    for (int i = 0; i < g_revz_probe.nsamp; i++) {
+        RevzSampEnt *e = &g_revz_probe.samp[i];
+        if (e->stage == stage && e->sh == sh && e->vs_code == vs_code && e->slot == (uint8_t)slot &&
+            e->fmt == t->format && e->w == t->width && e->h == t->height &&
+            e->shadow == (uint8_t)shadow && e->is_img == (uint8_t)is_img) {
+            e->cnt++;
+            return;
+        }
+    }
+    if (g_revz_probe.nsamp >= (int)(sizeof g_revz_probe.samp / sizeof *g_revz_probe.samp)) return;
+    RevzSampEnt *e = &g_revz_probe.samp[g_revz_probe.nsamp++];
+    *e = (RevzSampEnt){
+        .sh = sh, .vs_code = vs_code, .fmt = t->format, .w = t->width, .h = t->height,
+        .cnt = 1, .stage = stage, .slot = (uint8_t)slot, .shadow = (uint8_t)shadow, .is_img = (uint8_t)is_img,
+    };
+}
+
+static void revz_log_depth_ent(const RevzDepthEnt *e) {
+    LOG("[revz-probe] D vs=%llx fs=%016llx fmt=%#x %ux%u nc=%d ds=%u/%u/%u fdepth=%d bias=%d clamp=%d dr=%.2f..%.2f cnt=%u M=%u O=%u X=%u N=%u cb%d+0x%x b=%.4f\n",
+        (unsigned long long)e->vs_code, (unsigned long long)e->fs_hash, e->fmt, e->w, e->h, e->ncolor,
+        e->ds_key & 1u, (e->ds_key >> 1) & 1u, (e->ds_key >> 2) & 0xFu, (e->ds_key >> 6) & 1u,
+        e->bias_on, e->depth_clamp, e->min_dr, e->max_dr, e->draws,
+        e->n_marked, e->n_orig, e->n_other, e->n_novp, e->bank, (unsigned)e->off, e->sample_b);
+}
+
+static void revz_probe_maybe_dump(uint64_t frame) {
+    if (!g_revz_probe.active || g_revz_probe.dumped || frame < g_revz_probe.start_frame + 120) return;
+    g_revz_probe.dumped = true;
+    LOG("[revz-probe] SUMMARY START frames=%llu..%llu depth_entries=%d sampler_entries=%d\n",
+        (unsigned long long)g_revz_probe.start_frame, (unsigned long long)frame,
+        g_revz_probe.ndepth, g_revz_probe.nsamp);
+    LOG("[revz-probe] TOTALS draws=%u marked=%u orig=%u other=%u novp=%u\n",
+        g_revz_probe.total_draws, g_revz_probe.total_marked, g_revz_probe.total_orig,
+        g_revz_probe.total_other, g_revz_probe.total_novp);
+    bool printed[512] = {0};
+    for (int i = 0; i < g_revz_probe.ndepth; i++) {
+        const RevzDepthEnt *e = &g_revz_probe.depth[i];
+        if (e->n_orig > 0 || e->n_novp > 0 || (e->ds_key & 64)) {
+            printed[i] = true;
+            revz_log_depth_ent(e);
+        }
+    }
+    for (int k = 0; k < 40; k++) {
+        int best = -1;
+        for (int i = 0; i < g_revz_probe.ndepth; i++) {
+            if (printed[i]) continue;
+            if (best < 0 || g_revz_probe.depth[i].draws > g_revz_probe.depth[best].draws) best = i;
+        }
+        if (best < 0) break;
+        printed[best] = true;
+        revz_log_depth_ent(&g_revz_probe.depth[best]);
+    }
+    for (int i = 0; i < g_revz_probe.nsamp; i++) {
+        const RevzSampEnt *e = &g_revz_probe.samp[i];
+        LOG("[revz-probe] S stage=%c sh=%016llx vs=%llx t%u fmt=%#x %ux%u shdw=%u img=%u cnt=%u\n",
+            (char)e->stage, (unsigned long long)e->sh, (unsigned long long)e->vs_code, e->slot,
+            e->fmt, e->w, e->h, e->shadow, e->is_img, e->cnt);
+    }
+    LOG("[revz-probe] SUMMARY END\n");
+}
+
 static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     snap_reason = "compute"; snapshots_invalidate(NULL);
     if (!st.program || !gx || !gy || !gz) return;
@@ -14400,6 +14551,17 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
             if (t) LOG(" %s%p/%#x", cp->si->tex[i].is_image ? "I:" : "", (void *)t, t->format);
         }
         LOG("\n");
+    }
+    if (revz_probe_on() && g_revz_probe.active && !g_revz_probe.dumped) {
+        revz_probe_maybe_dump(renderer_present_count());
+        if (!g_revz_probe.dumped) {
+            for (int i = 0; i < cp->si->ntex; i++) {
+                NvnTexture *t = shader_texture_object(5, &cp->si->tex[i]);
+                if (t && renderer_format_is_depth(t->format))
+                    revz_record_sampler('C', st.program->stages[5].code_addr, 0, i, t,
+                                        cp->si->tex[i].shadow != 0, cp->si->tex[i].is_image != 0);
+            }
+        }
     }
 #ifdef __ANDROID__
     if (gmem_mali_bda && cp->si->uses_gmem) mali_note_sbufs(5, cp->si);
@@ -15000,6 +15162,73 @@ static void draw_(CmdRec *r, bool indexed) {
                     const float *f = (const float *)(uintptr_t)u->addr;
                     g_off_layout = f[12] == 0 && f[13] == 0 && f[14] == -1.0f && f[15] == 0 && fabsf(f[19]) > 640.0f;
                 }
+            }
+        }
+    }
+    if (revz_probe_on() && !g_revz_probe.dumped) {
+        extern int rt_totk_revz_probe_marks(float *orig_out, float *marked_out, int max_n);
+        float origs[4], markeds[4];
+        int nmarks = rt_totk_revz_probe_marks(origs, markeds, 4);
+        uint64_t frame = renderer_present_count();
+        if (!g_revz_probe.active && nmarks > 0 && st.rt.depth && st.rt.depth->format == 0x34) {
+            g_revz_probe.active = true;
+            g_revz_probe.start_frame = frame;
+        }
+        if (g_revz_probe.active) revz_probe_maybe_dump(frame);
+        if (g_revz_probe.active && !g_revz_probe.dumped) {
+            if (st.rt.depth && (st.rt.depth->format == 0x34 || (st.rt.depth->width >= 400 && st.rt.depth->height >= 200)) &&
+                (st.ds[0] || st.ds[1])) {
+                int bank = -1, off = 0;
+                float b = 0.0f;
+                int cls = revz_classify_ubuf(pr->vi, origs, markeds, nmarks, &bank, &off, &b);
+                uint64_t vs_code = st.program->stages[0].code_addr;
+                uint32_t fmt = st.rt.depth->format, w = st.rt.depth->width, h = st.rt.depth->height;
+                int32_t nc = st.rt.ncolor;
+                bool bias_on = st.poly_offset[0] != 0.0f || st.poly_offset[1] != 0.0f;
+                uint32_t ds_key = (st.ds[0] ? 1u : 0u) | (st.ds[1] ? 2u : 0u) | ((uint32_t)(st.ds[2] & 0xFu) << 2) |
+                                  ((pr->fi && pr->fi->writes_depth) ? 64u : 0u) | (bias_on ? 128u : 0u);
+                RevzDepthEnt *ent = NULL;
+                for (int i = 0; i < g_revz_probe.ndepth; i++) {
+                    RevzDepthEnt *e = &g_revz_probe.depth[i];
+                    if (e->vs_code == vs_code && e->fs_hash == last_hash && e->fmt == fmt &&
+                        e->w == w && e->h == h && e->ncolor == nc && e->ds_key == ds_key) {
+                        ent = e;
+                        break;
+                    }
+                }
+                if (!ent && g_revz_probe.ndepth < (int)(sizeof g_revz_probe.depth / sizeof *g_revz_probe.depth)) {
+                    ent = &g_revz_probe.depth[g_revz_probe.ndepth++];
+                    *ent = (RevzDepthEnt){
+                        .vs_code = vs_code, .fs_hash = last_hash, .fmt = fmt, .w = w, .h = h,
+                        .ds_key = ds_key, .ncolor = nc, .bank = (int16_t)bank, .off = (int16_t)off,
+                        .min_dr = st.depth_range[0][0], .max_dr = st.depth_range[0][1], .sample_b = b,
+                    };
+                }
+                g_revz_probe.total_draws++;
+                if (cls == 1) g_revz_probe.total_marked++;
+                else if (cls == 2) g_revz_probe.total_orig++;
+                else if (cls == 3) g_revz_probe.total_other++;
+                else g_revz_probe.total_novp++;
+                if (ent) {
+                    ent->draws++;
+                    if (cls == 1) ent->n_marked++;
+                    else if (cls == 2) ent->n_orig++;
+                    else if (cls == 3) ent->n_other++;
+                    else ent->n_novp++;
+                    if (ent->bank < 0 && bank >= 0) {
+                        ent->bank = (int16_t)bank; ent->off = (int16_t)off; ent->sample_b = b;
+                    }
+                    if (st.depth_clamp) ent->depth_clamp = 1;
+                    if (bias_on) ent->bias_on = 1;
+                    if (st.depth_range[0][0] < ent->min_dr) ent->min_dr = st.depth_range[0][0];
+                    if (st.depth_range[0][1] > ent->max_dr) ent->max_dr = st.depth_range[0][1];
+                }
+            }
+            for (int ti = 0; ti < fntex; ti++) {
+                NvnTexture *t = frag_e[ti] ? frag_e[ti]->tex : NULL;
+                if (t && renderer_format_is_depth(t->format))
+                    revz_record_sampler('F', last_hash, st.program->stages[0].code_addr, ti, t,
+                                        pr->fi->tex[ti].shadow != 0, pr->fi->tex[ti].is_image != 0);
             }
         }
     }
