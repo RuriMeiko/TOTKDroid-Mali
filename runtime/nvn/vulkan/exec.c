@@ -8904,6 +8904,7 @@ static bool bcopy_ubo_patched(uint64_t addr, uint64_t size, VkDescriptorBufferIn
 #endif
 
 static bool ubo_direct(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out);
+static void fd_note(int kind, uint64_t n);  // (LARECOMP_LOG_FRAMEDRAWS, below)
 
 // TOTK's HUD out to the screen's edges (widescreen.c widescreen_hud_shift_143), by rows: a pane drawn right after one of
 // the same shader and near it (a row of hearts, 40 of them reaching almost to the middle in the 100% save) moves as the
@@ -14355,6 +14356,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     }
 #endif
     if (cp->si->uses_gmem_store) vc_mark_sbufs(5), note_gmem_store(5);
+    fd_note(2, (uint64_t)gx * gy * gz);
     stat_dispatches++;
     g_cum_dispatches++;
     note_world_activity();
@@ -14544,7 +14546,48 @@ static void draw(CmdRec *r, bool indexed) {
     PROF_ADD(prof_draw);
 }
 static uint64_t prof_tp_;
+// LARECOMP_LOG_FRAMEDRAWS=1 (diagnosis: one-frame dropouts): one line per presented frame - the draws the game sent
+// (sub), the ones issued to Vulkan (iss) and their vertices, per render target (WxH/format, 'd' depth-only), and the
+// dispatches - to tell a frame the game drew less in from one drawn the same but showing wrong.
+static int fd_on = -1;
+static uint64_t fd_frame = ~0ull;
+static struct { uint32_t w, h, fmt, sub, iss; uint64_t v; } fd_tab[24];
+static int fd_n;
+static uint32_t fd_cs;
+static uint64_t fd_cs_groups;
+static void fd_flush(void) {
+    if (fd_frame == ~0ull) return;
+    char b[2048];
+    uint32_t sub = 0, iss = 0;
+    uint64_t v = 0;
+    for (int i = 0; i < fd_n; i++) sub += fd_tab[i].sub, iss += fd_tab[i].iss, v += fd_tab[i].v;
+    int n = snprintf(b, sizeof b, "[fd] f=%llu sub=%u iss=%u v=%llu cs=%u/%llu |", (unsigned long long)fd_frame, sub, iss,
+                     (unsigned long long)v, fd_cs, (unsigned long long)fd_cs_groups);
+    for (int i = 0; i < fd_n && n < (int)sizeof b - 64; i++)
+        n += snprintf(b + n, sizeof b - n, " %ux%u/%x:%u/%u/%llu", fd_tab[i].w, fd_tab[i].h, fd_tab[i].fmt, fd_tab[i].sub,
+                      fd_tab[i].iss, (unsigned long long)fd_tab[i].v);
+    LOG("%s\n", b);
+    fd_n = 0, fd_cs = 0, fd_cs_groups = 0;
+}
+static void fd_note(int kind, uint64_t n) {  // (0: a draw sent, 1: issued with n vertices, 2: a dispatch of n groups)
+    if (fd_on < 0) fd_on = getenv("LARECOMP_LOG_FRAMEDRAWS") != NULL;
+    if (!fd_on) return;
+    uint64_t f = renderer_present_count();
+    if (f != fd_frame) { fd_flush(); fd_frame = f; }
+    if (kind == 2) { fd_cs++, fd_cs_groups += n; return; }
+    NvnTexture *t = st.rt.ncolor && st.rt.color[0] ? st.rt.color[0] : st.rt.depth;
+    uint32_t w = t ? t->width : 0, h = t ? t->height : 0, fmt = t ? (t->format | (st.rt.ncolor && st.rt.color[0] ? 0 : 0xd00)) : 0;
+    int i = 0;
+    while (i < fd_n && !(fd_tab[i].w == w && fd_tab[i].h == h && fd_tab[i].fmt == fmt)) i++;
+    if (i == fd_n) {
+        if (fd_n == 24) i = 23;
+        else fd_tab[fd_n++] = (typeof(fd_tab[0])){w, h, fmt, 0, 0, 0};
+    }
+    if (kind == 0) fd_tab[i].sub++;
+    else fd_tab[i].iss++, fd_tab[i].v += n;
+}
 static void draw_(CmdRec *r, bool indexed) {
+    fd_note(0, 0);
     if (prof) prof_tp_ = SDL_GetTicksNS();
     if (!st.program) { stat_skipped++; return; }
     // Compute fragment-shader hash early (O(1) memoized) so verified 1:1 framebuffer-fetch shaders can select
@@ -15824,6 +15867,7 @@ static void draw_(CmdRec *r, bool indexed) {
     else rpCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
     if (g_debug_frame) pick_after_draw();
     pass_written |= draw_w;
+    fd_note(1, (uint64_t)(use_index ? icount : count) * (inst ? inst : 1));
     stat_draws++;
     ps_draws++;
     cum_draws++;

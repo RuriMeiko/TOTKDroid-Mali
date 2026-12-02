@@ -2091,6 +2091,26 @@ void backend_present(NvnTexture *t) {
         if (menu_at < 0) menu_at = getenv("LARECOMP_MENU_AT") ? atol(getenv("LARECOMP_MENU_AT")) : 0;
         if (menu_at && (long)total_frames + 1 == menu_at) { extern void menu_test_open(void); menu_test_open(); }
         menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
+        {   // (diagnosis) LARECOMP_FRAME_STAMP=1: the frame number ([fd] f=) as a row of 32 px blocks at the window's top
+            // left, to match a screen recording's frames to the log: white, 16 bits (LSB first, white = 1), black
+            static int stamp = -1;
+            if (stamp < 0) stamp = getenv("LARECOMP_FRAME_STAMP") && atoi(getenv("LARECOMP_FRAME_STAMP")) != 0;
+            if (stamp) {
+                VkClearAttachment ca[2] = {{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0,
+                                            .clearValue.color.float32 = {1, 1, 1, 1}},
+                                           {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0,
+                                            .clearValue.color.float32 = {0, 0, 0, 1}}};
+                VkClearRect on[18], off[18];
+                int non = 0, noff = 0;
+                for (int i = 0; i < 18; i++) {
+                    bool w = i == 0 ? true : i == 17 ? false : ((total_frames >> (i - 1)) & 1);
+                    VkClearRect r = {.rect = {{i * 32, 0}, {32, 32}}, .baseArrayLayer = 0, .layerCount = 1};
+                    if (w) on[non++] = r; else off[noff++] = r;
+                }
+                if (non) vkCmdClearAttachments(cb, 1, &ca[0], non, on);
+                if (noff) vkCmdClearAttachments(cb, 1, &ca[1], noff, off);
+            }
+        }
         static long win_shot = -1;
         if (win_shot < 0) win_shot = getenv("LARECOMP_WINDOW_SHOT") ? atol(getenv("LARECOMP_WINDOW_SHOT")) : 0;
         bool shot = win_shot && (long)total_frames + 1 == win_shot;
