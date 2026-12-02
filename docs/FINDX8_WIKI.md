@@ -484,7 +484,11 @@ Người dùng chơi 8 phút (video `android/out/pr5test/userrec1/all.mp4`, log 
   - Cần `adb logcat -G 64M` và bắt log về host trước khi mở game, nếu không bộ đệm sẽ tràn.
 - **Kết quả:** bắt được 2 khung mây lỗi (f=4251 và f=4272): mảng mây ở mép trái bị cắt thành dải có cạnh ngang thẳng trong 1 khung. Ở cả hai khung, **mọi pass có số draw/đỉnh giống hệt khung bên cạnh** (cảnh chính 1600x896 có 4314 draw so với 4343 và 4087). ⇒ Game không bỏ bớt draw. Cùng các draw đó lại cho ra kết quả sai, nghi texture hoặc buffer bị đọc khi đang ghi dở.
 - **Lưu ý cho máy dò:** các vệt sáng dọc hoặc chéo trong 1 khung trên mặt nước là hạt mưa thật (`bigflk2` báo nhầm).
-- **Tiếp theo:** `LARECOMP_SYNC_SUBMIT=1` (CPU chờ GPU sau mỗi command list). Nếu hết nháy thì là race CPU↔GPU; còn nháy thì là phía GPU/shader.
+- **`LARECOMP_SYNC_SUBMIT=1` (CPU chờ GPU sau mỗi command list, `android/out/pr5test/ss1`): VẪN NHÁY.** fps 25–26.
+  - Người dùng: nháy mạnh lúc vừa nhảy khỏi đảo, lúc rơi ít hơn; đa số là vật ở xa bị sai thứ tự trước/sau ("z-index").
+  - Video f=2602: một mảng vách đá tối đè lên mây ở góc dưới phải trong 1 khung. Đó là khung chuyển cảnh: pass 800x448 đổi từ màu `3f` sang chỉ depth `d32` trong 3 khung, pass mây 1600x896/3f tăng từ 220 lên 1172 draw, shadow 896x896 giảm từ 600k xuống 400k đỉnh.
+  - ⇒ Loại trừ race CPU↔GPU (CPU ghi đè dữ liệu khi GPU đang đọc). Nghi phía GPU: depth hoặc thứ tự vẽ của LOD xa, hoặc pass depth-only 800x448 được dùng khi chuyển cảnh.
+  - Depth D24S8 là định dạng gốc trên Mali, không phải đổi định dạng.
 
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
