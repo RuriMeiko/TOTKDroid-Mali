@@ -520,6 +520,12 @@ Người dùng chơi 8 phút (video `android/out/pr5test/userrec1/all.mp4`, log 
   - **Kết quả lượt `pr5test/nsky15`: thử hỏng.** Người dùng vẫn thấy nháy nhiều, nhưng `NEAR_LOG` cho thấy **cảnh rơi từ Room of Awakening bị tính là cutscene (`cut 1`)**. Nhánh cutscene của `fix_near_plane` chỉ đẩy near khi cam_dist ≥ 5,5 m (cứng trong code), còn camera rơi chỉ cách 4–5 m. ⇒ Suốt cảnh rơi, near vẫn là **0,10 m** (mặc định Switch), ở cả v81 lẫn lượt này. Phần chống z-fighting cho lúc nhảy chưa từng có tác dụng ở cảnh này.
   - Sửa: thêm `LARECOMP_NEAR_CUT_LO/HI` (mặc định 5,5/8,5, giữ nguyên hành vi cũ) cho dốc cam_dist trong cutscene. Bản build: `android/out/libmain-v81nc.so`, MD5 `919aae284ae8ce382b0293e13b48e215`.
   - Lượt thử tiếp: `LARECOMP_NEAR_SKY=1.5,LARECOMP_NEAR_CUT_LO=3.5,LARECOMP_NEAR_CUT_HI=4.0`.
+  - **Đính chính:** tính lại near của camera thật sự dùng để vẽ, từ ma trận view-projection `c3` trong `ds2/drawsig.txt` (hàng z và hàng w: `a = z0/w0`, `b = z3 − a·w3`, near ≈ −b/2; f ≈ 26 000 m khớp).
+    - Đi bộ trước khi nhảy (khung 2300–3400): near 0,87–0,90.
+    - Từ lúc nhảy (khung ~3450 trở đi): near **0,10**.
+    - ⇒ Camera vẽ cảnh rơi là camera cách Link 4–5 m. Camera 12 m được 0,90 m chỉ là camera phụ.
+    - ⇒ Trong cảnh rơi, `skip1`, `near0` và `nsky15` đều vẽ với **cùng near 0,10**. Câu "`NEAR_MIN=0` nháy nhiều hơn" chỉ là khác biệt do 3 particle được vẽ lại hoặc do cảm nhận, **không chứng minh** được nguyên nhân là độ chính xác độ sâu. Lượt `NEAR_CUT` sẽ là phép thử thật đầu tiên.
+  - **Lý thuyết độ chính xác:** depth chính là D24S8 cả trên Switch lẫn Mali. Giới hạn thật nằm ở z clip-space mà VS của game tính bằng fp32: z ≈ w − 2n, nên sai số ~ulp(w)/w ≈ 2⁻²³, như nhau trên cả hai máy. Phép `(z+w)/2` của mình chỉ thêm ≤ 1 ulp. ⇒ Theo lý thuyết, độ chính xác ngang Switch. Nếu Mali còn kém hơn thì chỉ có thể do phần cứng nội suy hoặc lưu D24. A/B rẻ để kiểm: `LARECOMP_VK_D24=0` (D32S8).
   - **Đổi quy ước độ sâu sang chuẩn Mali** (người dùng hỏi): game dùng độ sâu kiểu GL [-1,1]. Mali-G925 r49p1 không có `VK_EXT_depth_clip_control`, nên đổi trong shader `z' = (z+w)/2` đã là cách chuẩn duy nhất. Sai số làm tròn của bước này cỡ 1 bậc D24, không phải nguồn chính. Muốn tăng độ chính xác thật thì phải dùng reversed-Z + D32F: viết lại phép chiếu của game, đảo mọi phép so độ sâu và giá trị clear, đảo cả mọi shader đọc depth (SSAO, sương mù, …). Việc rất lớn và rủi ro, để sau nếu near không đủ.
 
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
