@@ -629,9 +629,17 @@ Người dùng chơi 8 phút (video `android/out/pr5test/userrec1/all.mp4`, log 
     - `fs_0c672b44543e6d71_vs242401b00.glsl` (pass linear-depth) đọc `d = texture(t0, uv).r` và tính theo công thức Standard-Z `1.0 - d * cb3[0][3]`.
     - `fs_1bff0339d2f50424_vs24251fc00.glsl` (VS 3D thế giới) nhân tọa độ với `VP` row-major ở `cb3[0..3]` rồi xuất `(z + w) * 0.5`.
     - ⇒ Kiến trúc Reversed-Z **0,00 ms GPU / 0 MB VRAM**: đảo trực tiếp `1.0 - texel` inline trong translator khi sample texture đánh dấu `is_revz` (thay cho đề xuất pass copy ảnh đi kèm vốn tốn băng thông/nhiệt).
-  - **Pha 1.5 (`v83-revz-probe`, đã build & strip `73a920e7af60cf561985e946b893184b` ở `android/out/libmain-v83-revz-probe.so`, chờ ADB Find X8 kết nối lại để chạy):**
-    - `runtime/native.c`: thêm `fix_viewinfo_proj` tại `0x700064a498` (5 guard words, mặc định tắt sau `LARECOMP_REVZ_PROBE=1`), gắn dấu vô hình `P23 *= 1.005f` sau khi `invP` đã tính xong và ghi 4 slot atomic cho `exec.c` đọc.
-    - `runtime/nvn/vulkan/exec.c`: kiểm kê 120 khung sau khi thấy target depth `0x34` toàn bộ draw vào depth `0x34`/màn hình (phân loại `MATCH_MARKED` vs `MATCH_ORIG` vs `MATCH_OTHER` vs `NO_VP`) và mọi FS/CS sample depth (`renderer_format_is_depth`). Chưa chạy thực tế vì OPPO Find X8 (`adb-856D59B6DAEIKZV8-AKUqqv._adb-tls-connect._tcp`) vừa rớt kết nối ADB.
+  - **Pha 1.5 (`v83-revz-probe`, nhánh `exp/reversed-z` @ `35ec103`, đã đo thực tế trên OPPO Find X8 tại `android/out/re/revz_probe_v83.log`):**
+    - `runtime/native.c`: `fix_viewinfo_proj` tại `0x700064a498` (5 guard words, mặc định tắt sau `LARECOMP_REVZ_PROBE=1`) cài đặt sạch (`56 fixes`, **0** guard mismatch; `BAT 34.8→34.9 °C`, `SKIN 36.1→37.1 °C`; đã trả ngay về `v82` `1054063261b6012aa1874b90af367da4` sau đo).
+    - **Tổng hợp 120 khung (`frames 153..273`, `88` entry depth, `22` entry sampler):**
+      - `TOTALS`: `draws = 14,209` (`marked = 6,308`, `orig = 2,165`, `other = 339`, `novp = 5,397`).
+      - **Cảnh 3D chính `1600×896` (`fmt=0x34`) & target `fmt=0x32` (`800×448` / `1600×896`) & depth giảm bậc (`320×180`, `256×144`):** Toàn bộ hình học 3D chính **đều `M = cnt, O = 0`** (`b = -0.2010` và `-0.4422` khớp 100% dấu từ `0x64a498`!). Đặc biệt các pass `fmt=0x32` (800×448 / 1600×896, `fdepth=0`) cũng tiêu thụ chung ma trận `ViewInfo +0x148`.
+      - **Các ngoại lệ tìm ra nhờ probe (cần xử lý trong Pha 2):**
+        1. `vs=242a66000` (`fs=4856ba63d40c6932` / `7b65cf2864a0939f`, `166 draws`, `fmt=0x34 800×448 nc=3`, `ds=1/0/5` `GREATER`): **`O=166` (`cb3+0x0`, `b=-0.2000`)** — vẽ vào chung depth `800×448` nhưng ma trận `VP` không đi qua `0x64a498`.
+        2. `64×64` (`fmt=0x34`, `1,972 draws` của `2478f7a00`/`245f6a000`/`245f3d100`/`242542e00`, `O=1972`) và `200×112` (`242542e00`, `27 draws`, `O=27`): pass phụ/cubemap riêng (bộ target khác với `1600×896`/`800×448`).
+        3. `vs=241c45400` (`fs=de65b7d753ef6752`, `96 draws`, `1600×896 nc=1 ds=1/0/2` `LESS`, `N=96`) và `vs=24298db00` (`fs=ab83c66f86f2d591`, `105 draws`, `1600×896 nc=8 ds=1/0/3` `EQUAL`, `N=105`): pass sky/quad trên `1600×896` không mang VP 3D thông thường.
+        4. **Pass `fdepth=1` (`gl_FragDepth`) & shadow maps:** `242401b00` (`800×448`, `400×224`) và `242530f00` (`200×112`, `100×56`) với `ds=1/1/8` (`ALWAYS`) ghi `gl_FragDepth` vào `fmt=0x34`; `242900000`/`242901000`/`242901e00` ghi `gl_FragDepth` (`b=-0.5000`) vào `fmt=0x32`; shadow map `fmt=0x32 896×896` (`clamp=1`, `ds=1/1/2`, `N=4,662`) tách biệt hoàn toàn (`shdw=1`).
+      - **Tập shader sample depth (`22` entry duy nhất):** `0` `sampler2DShadow` trên `0x34` (chỉ shadow `0x32 896×896` dùng `shdw=1`). Chỉ có **3 Compute Shader** (`242410100`, `242410400`, `242410700`) và **9 Fragment Shader** (`dc3319ce46bd00ac`, `0c672b44543e6d71`, `0687f5dae8c5af45`, `d44a2043b939a05f`, `9d6cd9902ace324a`, `e3726562d6267f37`, `fe2af74db736e61b`, `c5954fa604f5e656`, `4aaf92234cacc933`) sample `fmt=0x34` (`shdw=0`, `img=0`).
 
 - **Lỗi A: thu hẹp về race phía CPU (2026-12-02).**
   - `race1` (v82, `SYNC_LAG=0 + VK_ASYNC=0 + SYNC_ALL=1`, 0 skipped):
