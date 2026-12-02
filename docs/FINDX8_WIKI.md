@@ -615,33 +615,33 @@ Người dùng chơi 8 phút (video `android/out/pr5test/userrec1/all.mp4`, log 
   - Cờ: `LARECOMP_NEAR_DIVE` (1,50; `0` tắt), `LARECOMP_NEAR_DIVE_LO/HI` (3,5/4,0), `LARECOMP_NEAR_DIVE_VY` (8). `LARECOMP_NEAR_LOG=1` in thêm `vy` và `fall` mỗi camera. Mọi cờ chẩn đoán (`FULL_SYNC`, `DRAWSIG_*`, `PASSDUMP_*`, `SKIP_VS`, `FRAME_STAMP`, `LOG_FRAMEDRAWS`) mặc định tắt.
   - Chưa kiểm trên máy (cần 1 lần chơi để xác nhận bằng mắt).
 
-- **Reversed-Z, Pha 1: RE và thiết kế (nhánh `exp/reversed-z`, chưa có code).**
-  - **RE `main.bin` (TOTK 1.4.3), sead::PerspectiveProjection:**
-    - vtable ở `0x39023e0`. Hook near cũ ở `0x628c20` chỉ ghi near/far/fovy (`+0x98/+0x9c/+0xa0`) rồi bật cờ dirty `+0x08`. Ma trận được dựng lười sau đó.
-    - `doUpdateMatrix` @ **`0x27d5438`** (slot 11) dựng **ma trận CPU kiểu GL [-1,1]**: `[0x28] = −(f+n)/(f−n)`, `[0x2c] = −2fn/(f−n)`, hàng 3 = `(0,0,−1,0)`.
-    - `doUpdateDeviceMatrix` @ **`0x27d524c`** (slot 12) chép ma trận CPU sang **ma trận device**, xoay theo posture (switch 1..5), rồi **`hàng2' = devZScale·hàng2 + devZOffset·hàng3`**, với `devZScale` = `[this+0x90]`, `devZOffset` = `[this+0x94]`.
-    - ⇒ sead **đã tách sẵn** ma trận CPU (culling) và ma trận gửi GPU. Đặt `devZScale = −0,5`, `devZOffset = +0,5` (hoặc ghi đè hàng 2 trong hook `0x27d524c` bằng giá trị tính chính xác từ n, f) cho ra đúng `P22 = n/(f−n)`, `P23 = fn/(f−n)` (Reversed-Z [1,0]) **chỉ trên ma trận device**.
-    - Đồng nhất thức đã kiểm bằng đại số: `f(w−n)/((f−n)w) = 1 − n(f−w)/((f−n)w)`, tức `d_std ≡ 1 − d_rev`.
-    - **Chưa xác nhận:** (a) UBO camera (VP, invP) lấy từ ma trận device hay ma trận CPU; (b) có chỗ nào CPU tự nhân MVP từ ma trận device không. Cần thêm RE ở chỗ gọi `getDeviceProjectionMatrix` (chưa tìm được offset của mDeviceMatrix), hoặc 1 lượt probe chỉ ghi log.
-  - **Vấn đề thiết kế phát hiện thêm:**
-    1. Ma trận device thuộc **từng camera**, không thuộc depth target. Camera chính vẽ vào cả `0x34` lẫn các depth khác: pass nửa độ phân giải `800x448/d32` (guest D16 được nâng thành D32F) và có thể pass linear-depth. Camera phối cảnh khác (IBL cubemap, model 3D trong menu) cũng là PerspectiveProjection. ⇒ Chỉ đảo ma trận của **camera chính** (object `x20` ở `0x628c20`), và `is_revz` phải gắn cho **mọi depth target mà camera đó vẽ vào**, không riêng `0x34`.
-    2. VS nhân VP (ma trận device đảo) **phải bỏ** bước remap `(z+w)/2`; nếu giữ, phép cộng lại triệt tiêu và mất hết độ chính xác. VS tự xuất z (quad toàn màn hình, z hằng) cần `(w−z)/2`. VS skybox (`z = w`) cần z = 0. ⇒ Translator phải phân loại VS. Có sẵn `analyze_vs_fullscreen_ndc` cho quad; skybox nhận ra được nhờ mẫu `gl_Position.z` gán từ cùng thanh ghi với `.w`.
-    3. FS ghi `gl_FragDepth` vào target `is_revz` phải ghi `1 − d`. Cần 1 bit key, **chỉ cho FS có ghi depth** (ít).
-  - **Quét dump shader có sẵn** (`android/out/caro/glsl`: 254 FS của cảnh "caro", **không có VS**, chưa đại diện toàn game):
-    - 11 FS ghi `gl_FragDepth`, phần lớn là pass "material id làm depth" vào D16 screen-sized (0x32), không phải 0x34.
-    - 7 FS dùng `sampler2DArrayShadow` (shadow cascade dạng array). **Không có** `sampler2DShadow` 2D trên depth chính.
-    - Số VS tự xuất clip z phải đếm lúc chạy, vì dump không có VS.
-  - **Đề xuất cơ chế đọc `1 − d`, gọn nhất: "companion" chuẩn hoá ở tầng descriptor, không đụng translator.**
-    - Khi một texture `is_revz` được bind để **sample** mà nội dung đổi kể từ lần chuyển đổi trước, chạy 1 pass toàn màn hình `d_std = 1 − d_rev` vào một ảnh đi kèm (R32F/D32F), rồi bind ảnh đó thay cho texture gốc.
-    - Dùng lại cơ chế theo dõi "đã ghi từ lần đọc trước" (snapshot/fbcopy) đang có.
-    - Không sinh biến thể shader nên không phình AOT. Chi phí ≈ 1 pass copy cho mỗi lần depth đổi rồi được đọc, cỡ 2 lần copy depth game vốn làm mỗi khung.
-    - Sampler so sánh (nếu có) tự đúng, vì ảnh đi kèm là depth chuẩn.
-    - Đặt sau `LARECOMP_REVZ=1`, mặc định tắt.
-  - **Pha 2 đề xuất (cần duyệt):**
-    - (0) 1 lượt **probe chỉ ghi log**: đọc `devZScale`/`devZOffset` của camera chính, so `c3` trong UBO với ma trận CPU và ma trận device để chốt câu (a). Kèm census VS/FS vẽ vào các depth của camera chính.
-    - (1) Hook `0x27d524c` cho camera chính.
-    - (2) Translator: bit "VP-reversed" cho VS và "flip FragDepth" cho FS.
-    - (3) exec.c: đảo clear, compare, dấu bias trên các target `is_revz`, cộng ảnh đi kèm khi sample.
+- **Reversed-Z, Pha 1 → 1.5: RE tĩnh `main.bin` & Thiết kế zero-cost (nhánh `exp/reversed-z`).**
+  - **RE `main.bin` (TOTK 1.4.3), `sead::PerspectiveProjection` (ghi nhận từ `2413c2b`):**
+    - vtable ở `0x39023e0`. Hook near cũ ở `0x628c20` chỉ ghi near/far/fovy (`+0x98/+0x9c/+0xa0`) rồi bật cờ dirty `+0x08`.
+    - `doUpdateMatrix` @ **`0x27d5438`** (slot 11) dựng ma trận GL `[-1,1]` ở `[+0x0c]` (`[0x28] = −(f+n)/(f−n)`, `[0x2c] = −2fn/(f−n)`, hàng 3 = `(0,0,−1,0)`).
+    - `doUpdateDeviceMatrix` @ **`0x27d524c`** (slot 12) chép ma trận CPU sang `mDeviceMatrix` (`+0x4c`) rồi nhân `devZScale` (`+0x90`) / `devZOffset` (`+0x94`).
+  - **Phát hiện RE quyết định trên luồng camera 3D chính (`main.bin`, cập nhật 2026-12-02):**
+    - **Sửa lại giả thuyết `+0x90/+0x94`:** Quét toàn bộ `0x0..0x2bc0000` cho thấy `getDeviceProjectionMatrix` (`0x27d5014`) chỉ có **6 caller** (`0x10ac750`, `0x1ef3994`, `0x27bf468`, `0x27bfea0`, `0x27c26b8`, `0x2b78124` — PrimitiveRenderer/UI/helper) và chỉ có 1 chỗ đọc inline `+0x4c..+0x7c` (`0x2903a00`, biến stack cục bộ).
+    - Luồng camera cảnh 3D chính (`0x628c20` → `0x684f8c`/`0x63e108` → **`ViewInfo::set` @ `main+0x649ed0`** → `0x63e3c8`) cập nhật `sead::Projection` tại `0x64a0ec..0x64a104`, **sau đó bỏ qua hoàn toàn `+0x4c` (`mDeviceMatrix`)** và chép **`[x20 + 0x0c]` (`mMatrix`, GL `[-1,1]`)** sang **`[x19 + 0x148]` (`P`)** tại `0x64a170..0x64a1d8`!
+    - `invP` (`[x19 + 0x188..0x1c7]`) được tính trực tiếp từ `[x20 + 0x0c]` tại `0x64a1ec..0x64a494`. 8 góc frustum & 6 mặt phẳng culling CPU (`0x64a498..0x64ae64`) được tính từ `near/far/fovy/aspect` (`[x19 + 0x1c8..0x1d4]`), **không** đọc từ `P`.
+    - **Vị trí hook chuẩn xác:** **`main+0x64a498`** (`0xbd400fe0` `ldr s0, [sp, #0xc]`), kèm 5 guard word (`0x64a48c`, `0x64a494`, `0x64a49c`, `0x64a4a8`, `0x64a4ac`). Trong ma trận row-major `P` (`+0x148`): `P22` ở `[x19 + 0x170]`, `P23` ở `[x19 + 0x174]`, `P32 = -1.0f` ở `[x19 + 0x180]`, `P33 = 0.0f` ở `[x19 + 0x184]`. Sửa **chỉ `P22/P23` ngay tại `0x64a498`** giữ nguyên 100% `invP`, `cNearFar`, và frustum culling CPU ở Standard-Z.
+  - **Xác nhận GLSL (`android/out/caro/glsl/`):**
+    - `fs_0c672b44543e6d71_vs242401b00.glsl` (pass linear-depth) đọc `d = texture(t0, uv).r` và tính theo công thức Standard-Z `1.0 - d * cb3[0][3]`.
+    - `fs_1bff0339d2f50424_vs24251fc00.glsl` (VS 3D thế giới) nhân tọa độ với `VP` row-major ở `cb3[0..3]` rồi xuất `(z + w) * 0.5`.
+    - ⇒ Kiến trúc Reversed-Z **0,00 ms GPU / 0 MB VRAM**: đảo trực tiếp `1.0 - texel` inline trong translator khi sample texture đánh dấu `is_revz` (thay cho đề xuất pass copy ảnh đi kèm vốn tốn băng thông/nhiệt).
+  - **Pha 1.5 (đang làm):** Probe `LARECOMP_REVZ_PROBE=1` (mặc định tắt, đánh dấu vô hình `P23 *= 1.005f` sau khi `invP` đã chốt) để kiểm kê 100% VS/FS vẽ vào depth `0x34` / depth kích thước màn hình và mọi FS/CS sample depth trước khi bật Reversed-Z hoàn chỉnh (`LARECOMP_REVZ=1`).
+
+- **Lỗi A: thu hẹp về race phía CPU (2026-12-02).**
+  - `race1` (v82, `SYNC_LAG=0 + VK_ASYNC=0 + SYNC_ALL=1`, 0 skipped):
+    - Dò video cả 3 đoạn **không thấy khung nào có vật bị đặt sai chỗ hay mặt phẳng khổng lồ**. Chỉ còn bọt nước, mưa, vòng sóng.
+    - Cái giá: fps trung bình 26,1 (115/248 cửa sổ dưới 25 fps).
+  - `skipnear1` (v82, `SKIP_VS=24251fc00:242a66000`, sync mặc định):
+    - Người dùng thấy cảnh rơi đỡ hẳn. Nhưng video vẫn có Lỗi A: khung **3890** và **3896** vẽ mesh rễ cây treo trong phòng nước Room of Awakening **lệch vị trí/biến dạng** đúng 1 khung; khung **4072** có một "que" tối chéo màn hình.
+    - ⇒ 2 shader bị SKIP_VS không phải nguồn Lỗi A. c4 của `24251fc00` trong `ds2` đều hợp lệ (5369 draw, bán kính 0,2–76,7 m ổn định).
+  - ⇒ Lỗi A = **mesh vẽ bằng ma trận/dữ liệu của khung khác trong 1 khung**. Mất khi CPU đồng bộ chặt, nặng hơn khi render thread chậm (`sync1`).
+    - Nghi: sync lag cho `nvnSyncWait` trả về sớm 1 khung. Game tưởng GPU xong nên ghi đè buffer ma trận/cbuf của khung trước, trong khi render thread (async) hoặc GPU chưa đọc xong.
+  - Đang bisect: lượt `lag0` chỉ có `SYNC_LAG=0`.
+  - Ghi chú công cụ: `rec_loop.sh` từng chạy vòng lặp tạo ~5000 file rỗng khi app đóng. Đã sửa: phần nào kết thúc dưới 5 s thì dừng vòng lặp.
 
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
