@@ -496,7 +496,9 @@ Người dùng chơi 8 phút (video `android/out/pr5test/userrec1/all.mp4`, log 
   - Số draw của pass 800x448/3f gần như không đổi (194 so với 195). Nhưng shadow/depth 896x896 tăng từ 386k lên 430k đỉnh **đúng ở khung 2730** và giữ nguyên sau đó ⇒ **có mesh mới vừa được stream vào, và lần vẽ đầu tiên của nó sai**.
   - Cùng loại lỗi với ghi chú v78 trong `vcache_lookup`: "đảo xa bị dẹt thành vệt 4 khung" do vertex cache dùng bản cũ của buffer mà game ghi lại (LOD stream vào bộ nhớ pool tái sử dụng).
   - Upstream cũng có vertex cache này nên cũng nháy.
-  - **Tiếp theo:** `LARECOMP_VK_VCACHE=0` (vertex đọc thẳng từ heap).
+  - **`LARECOMP_VK_VCACHE=0` (`pr5test/vc1`): VẪN NHÁY** (người dùng xác nhận). fps vẫn 30,5; log không còn dòng `vertex cache:` nên cache đúng là đã tắt. ⇒ Không phải vertex cache.
+  - Các nghi phạm còn lại: hằng số biến đổi (cbuf/UBO, ma trận) của mesh mới trong khung đầu tiên, hoặc dữ liệu do compute/GPU ghi (instance, indirect) mà draw đọc. Hai đường UBO direct/BDA đã bị loại bởi test `MALI_BDA_HEAP=0`.
+  - Hướng tiếp: ghi tóm tắt từng draw của pass 800x448 mỗi khung (địa chỉ VS, instance, hash nội dung cbuf), rồi so khung lỗi (tìm từ video qua stamp) với khung kề.
 
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
