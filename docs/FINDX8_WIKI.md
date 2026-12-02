@@ -511,6 +511,9 @@ Người dùng chơi 8 phút (video `android/out/pr5test/userrec1/all.mp4`, log 
     - Các vật còn lại trong cùng danh sách ở (775, 1686, 1264) bán kính 9,4 và (243, 1471, 1567) bán kính 1,9.
     - ⇒ Nhiều khả năng đây là LOD/culling particle của chính game, chưa chắc là thứ người dùng thấy.
   - Hướng tiếp: `LARECOMP_SKIP_VS=24251fc00:242a66000` (bỏ hẳn 2 shader này). Nếu đảo xa vẫn nháy thì loại 2 không phải nguồn.
+  - **Kết quả `SKIP_VS` (`pr5test/skip1`, người dùng xem bằng mắt):** vẫn nháy nhẹ, khó nhận ra; chủ yếu là **thứ tự độ sâu (z) của vật ở xa chớp chớp**. ⇒ 3 particle kia không phải nguồn.
+  - Manh mối mới trong log cùng lượt: `fix_near_plane` (`runtime/native.c`) trả near **khác nhau cho 2 lần gọi trong cùng khung**: `0.90 m` (cam_dist 10,0) rồi `0.25 m` (cam_dist 5,3) cách nhau ~2 ms, lặp mỗi khung. Nếu 2 camera này là các pass có độ sâu được so với nhau (vd. pass nửa độ phân giải 800x448 và depth chính), near lệch nhau sẽ làm phép thử độ sâu sai ở xa. Lúc nhảy, cam_dist cũng đi qua dải 5–7,5 m nên near trượt liên tục.
+  - A/B tiếp: `LARECOMP_NEAR_MIN=0` (tắt hẳn fix, near Switch 0,10 m) + `LARECOMP_NEAR_LOG=1`.
 
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
