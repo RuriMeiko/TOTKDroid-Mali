@@ -596,6 +596,11 @@ Người dùng chơi 8 phút (video `android/out/pr5test/userrec1/all.mp4`, log 
     - Shader nào tuyến tính hoá depth bằng invP thì tự đúng. Shader nào dùng hằng near/far thì sai. ⇒ Ước lượng **hàng chục shader / hàng trăm biến thể material**. Rất rủi ro.
 - **Lượt chốt Lỗi B (`pr5test/nearcut1`, v81nc):** `NEAR_SKY=1.5, NEAR_CUT_LO=3.5, NEAR_CUT_HI=4.0, NEAR_LOG=1`. Không quay video.
 
+  - **Kết quả `nearcut1`: "ít nháy cực kì, gần như ổn định"** (người dùng xem bằng mắt).
+    - `NEAR_LOG` xác nhận camera rơi (`cut 1`, cam_dist 4–5 m) nhận **near 1,50 m** (4712 lần gọi trong cutscene ra 1,50, 260 lần ra 0,10).
+    - ⇒ **Lỗi B là độ chính xác depth ở xa trong cảnh rơi**, do tầng cutscene của `fix_near_plane` không bao giờ chạm tới camera rơi (ngưỡng cứng 5,5 m). Không cần Reversed-Z.
+  - Hướng sửa gọn đề xuất: đổi mặc định cho riêng nhánh cutscene sang `NEAR_CUT_LO=3.5`, `NEAR_CUT_HI=4.0`, near đích 1,5 m (một biến riêng, ví dụ `LARECOMP_NEAR_CUT`). Giữ nguyên tầng sky lúc đi bộ (0,9 m, 5–7,5 m), để không đổi hành vi ngoài cảnh rơi.
+
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
 2. **Cập nhật `docs/FINDX8_WIKI.md` NGAY SAU mỗi đợt sửa code hoặc thí nghiệm A/B** (kể cả khi thất bại/revert: ghi rõ file/địa chỉ, số đo trước/sau, Pros/Cons, lý do bỏ).
