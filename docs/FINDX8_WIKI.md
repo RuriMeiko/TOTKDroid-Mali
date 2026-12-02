@@ -489,6 +489,14 @@ Người dùng chơi 8 phút (video `android/out/pr5test/userrec1/all.mp4`, log 
   - Video f=2602: một mảng vách đá tối đè lên mây ở góc dưới phải trong 1 khung. Đó là khung chuyển cảnh: pass 800x448 đổi từ màu `3f` sang chỉ depth `d32` trong 3 khung, pass mây 1600x896/3f tăng từ 220 lên 1172 draw, shadow 896x896 giảm từ 600k xuống 400k đỉnh.
   - ⇒ Loại trừ race CPU↔GPU (CPU ghi đè dữ liệu khi GPU đang đọc). Nghi phía GPU: depth hoặc thứ tự vẽ của LOD xa, hoặc pass depth-only 800x448 được dùng khi chuyển cảnh.
   - Depth D24S8 là định dạng gốc trên Mali, không phải đổi định dạng.
+- **Dump từng pass quanh cú nhảy (`LARECOMP_PASSDUMP_WH=800x448:1600x896`, `LARECOMP_PASSDUMP_N`, trigger `<LARECOMP_DEBUG_DIR>/pdump_now`; `android/out/pr5test/pd3`).**
+  - Khoảng 21 pass mỗi khung, ~5 s mỗi khung (0,2 fps). Phải giữ nút thì game mới nhận input.
+  - Bắt được khung lỗi **f=2730**: một **khối đa giác lớn, phẳng màu** (trông như mesh LOD núi hoặc đảo ở xa) chiếm nửa dưới màn hình, lòi qua mây, kèm một dải tối ngang ở đáy.
+  - Khối này đã có từ **pass 006 (1000x448 thật, tức RT 800x448/3f nửa độ phân giải)**, và có cả ở pass cảnh chính 020 lẫn ảnh cuối 026.
+  - Số draw của pass 800x448/3f gần như không đổi (194 so với 195). Nhưng shadow/depth 896x896 tăng từ 386k lên 430k đỉnh **đúng ở khung 2730** và giữ nguyên sau đó ⇒ **có mesh mới vừa được stream vào, và lần vẽ đầu tiên của nó sai**.
+  - Cùng loại lỗi với ghi chú v78 trong `vcache_lookup`: "đảo xa bị dẹt thành vệt 4 khung" do vertex cache dùng bản cũ của buffer mà game ghi lại (LOD stream vào bộ nhớ pool tái sử dụng).
+  - Upstream cũng có vertex cache này nên cũng nháy.
+  - **Tiếp theo:** `LARECOMP_VK_VCACHE=0` (vertex đọc thẳng từ heap).
 
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.

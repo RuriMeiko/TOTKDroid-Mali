@@ -3568,6 +3568,37 @@ static void vk_end_pass_at(int line);
 static void save_texture_raw(TexBackend *b, const char *path);
 static TexBackend *pass_dump_b;  // (debug frame) the color target the open pass draws into
 static uint32_t pass_dump_layer = ~0u;  // (a depth-only pass: its depth target's layer, dumped as red)
+// (diagnosis) LARECOMP_PASSDUMP_WH=<w>x<h>[:<w>x<h>...] with LARECOMP_DEBUG_DIR: once <dir>/pdump_now appears (checked
+// every 30 frames), the next LARECOMP_PASSDUMP_N (default 90) frames save each such pass's first color target and its
+// depth as <dir>/pd_<frame>_<pass>_<w>x<h>_{c,d}.png at the pass's end - no draw log, unlike a debug frame
+static TexBackend *pd_b[2];
+static uint32_t pd_layer;
+static int pd_no;
+static uint64_t pd_until, pd_frame = ~0ull;
+static bool pd_match(uint32_t w, uint32_t h) {
+    static const char *e = (const char *)1;
+    if (e == (const char *)1) e = getenv("LARECOMP_PASSDUMP_WH");
+    if (!e || !getenv("LARECOMP_DEBUG_DIR")) return false;
+    uint64_t f = renderer_present_count();
+    if (f % 30 == 0 && f != pd_frame && pd_until <= f) {
+        char path[1024];
+        snprintf(path, sizeof path, "%s/pdump_now", getenv("LARECOMP_DEBUG_DIR"));
+        if (remove(path) == 0) {
+            const char *n = getenv("LARECOMP_PASSDUMP_N");
+            pd_until = f + 1 + (n ? (uint64_t)atol(n) : 90);
+            LOG("[pd] dumping frames %llu..%llu\n", (unsigned long long)f + 1, (unsigned long long)pd_until - 1);
+        }
+    }
+    if (f != pd_frame) pd_frame = f, pd_no = 0;
+    if (!pd_until || f >= pd_until) return false;
+    for (const char *q = e; q && *q;) {
+        unsigned mw = 0, mh = 0;
+        if (sscanf(q, "%ux%u", &mw, &mh) == 2 && mw == w && mh == h) return true;
+        q = strpbrk(q, ",:");
+        if (q) q++;
+    }
+    return false;
+}
 void vk_end_pass(void) { vk_end_pass_at(0); }
 #define vk_end_pass() vk_end_pass_at(__LINE__)
 static void vk_end_pass_at(int line) {
@@ -3643,6 +3674,21 @@ static void vk_end_pass_at(int line) {
         static int raw = -1;
         if (raw < 0) raw = getenv("LARECOMP_DEBUG_RAW_PASSES") != NULL;
         if (raw && pass_dump_layer == ~0u) save_texture_raw(b, path);
+    }
+    if (pd_b[0] || pd_b[1]) {
+        int no = pd_no++;
+        for (int k = 0; k < 2; k++) {
+            TexBackend *b = pd_b[k];
+            pd_b[k] = NULL;
+            if (!b) continue;
+            char path[1024];
+            snprintf(path, sizeof path, "%s/pd_%llu_%03d_%ux%u_%c.png", getenv("LARECOMP_DEBUG_DIR"), (unsigned long long)pd_frame,
+                     no, b->width, b->height, k ? 'd' : 'c');
+            extern uint32_t vk_dump_depth_layer;
+            if (k) vk_dump_depth_layer = pd_layer;
+            renderer_save_texture_tex(b, path);
+            vk_dump_depth_layer = ~0u;
+        }
     }
 }
 
@@ -4324,6 +4370,14 @@ static void begin_pass(void) {
         pass_dump_b = st.rt.ncolor && st.rt.color[i] ? st.rt.color[i]->backend : NULL;
     }
     pass_dump_layer = ~0u;
+    pd_b[0] = pd_b[1] = NULL;
+    {   const NvnTexture *t0 = st.rt.ncolor && st.rt.color[0] ? st.rt.color[0] : st.rt.depth;
+        if (t0 && pd_match(t0->width, t0->height)) {
+            pd_b[0] = st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->backend : NULL;
+            pd_b[1] = st.rt.depth ? st.rt.depth->backend : NULL;
+            pd_layer = st.rt.has_dview && (st.rt.dview.setmask & 2) ? st.rt.dview.min_layer : 0;
+        }
+    }
     if (g_debug_frame && !pass_dump_b && st.rt.depth && st.rt.depth->backend) {  // depth only (shadow maps)
         pass_dump_b = st.rt.depth->backend;
         pass_dump_layer = st.rt.has_dview && (st.rt.dview.setmask & 2) ? st.rt.dview.min_layer : 0;
