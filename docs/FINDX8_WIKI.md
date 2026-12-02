@@ -488,7 +488,7 @@ Người dùng chơi 8 phút (video `android/out/pr5test/userrec1/all.mp4`, log 
   - Người dùng: nháy mạnh lúc vừa nhảy khỏi đảo, lúc rơi ít hơn; đa số là vật ở xa bị sai thứ tự trước/sau ("z-index").
   - Video f=2602: một mảng vách đá tối đè lên mây ở góc dưới phải trong 1 khung. Đó là khung chuyển cảnh: pass 800x448 đổi từ màu `3f` sang chỉ depth `d32` trong 3 khung, pass mây 1600x896/3f tăng từ 220 lên 1172 draw, shadow 896x896 giảm từ 600k xuống 400k đỉnh.
   - ⇒ Loại trừ race CPU↔GPU (CPU ghi đè dữ liệu khi GPU đang đọc). Nghi phía GPU: depth hoặc thứ tự vẽ của LOD xa, hoặc pass depth-only 800x448 được dùng khi chuyển cảnh.
-  - Depth D24S8 là định dạng gốc trên Mali, không phải đổi định dạng.
+  - ~~Depth D24S8 là định dạng gốc trên Mali~~ **Sai, đính chính 2026-12-02:** depth của các pass chính 1600x896 là guest `0x34` (DEPTH32F) → `VK_FORMAT_D32_SFLOAT` (`textures.c` case `0x34`; `android/out/depth_probe.log`: 14/14 draw 1600x896 có `d0x34`), khớp mục 13 ở trên. D24S8 (`0x35`, `LARECOMP_VK_D24`) không dính tới depth chính.
 - **Dump từng pass quanh cú nhảy (`LARECOMP_PASSDUMP_WH=800x448:1600x896`, `LARECOMP_PASSDUMP_N`, trigger `<LARECOMP_DEBUG_DIR>/pdump_now`; `android/out/pr5test/pd3`).**
   - Khoảng 21 pass mỗi khung, ~5 s mỗi khung (0,2 fps). Phải giữ nút thì game mới nhận input.
   - Bắt được khung lỗi **f=2730**: một **khối đa giác lớn, phẳng màu** (trông như mesh LOD núi hoặc đảo ở xa) chiếm nửa dưới màn hình, lòi qua mây, kèm một dải tối ngang ở đáy.
@@ -525,8 +525,22 @@ Người dùng chơi 8 phút (video `android/out/pr5test/userrec1/all.mp4`, log 
     - Từ lúc nhảy (khung ~3450 trở đi): near **0,10**.
     - ⇒ Camera vẽ cảnh rơi là camera cách Link 4–5 m. Camera 12 m được 0,90 m chỉ là camera phụ.
     - ⇒ Trong cảnh rơi, `skip1`, `near0` và `nsky15` đều vẽ với **cùng near 0,10**. Câu "`NEAR_MIN=0` nháy nhiều hơn" chỉ là khác biệt do 3 particle được vẽ lại hoặc do cảm nhận, **không chứng minh** được nguyên nhân là độ chính xác độ sâu. Lượt `NEAR_CUT` sẽ là phép thử thật đầu tiên.
-  - **Lý thuyết độ chính xác:** depth chính là D24S8 cả trên Switch lẫn Mali. Giới hạn thật nằm ở z clip-space mà VS của game tính bằng fp32: z ≈ w − 2n, nên sai số ~ulp(w)/w ≈ 2⁻²³, như nhau trên cả hai máy. Phép `(z+w)/2` của mình chỉ thêm ≤ 1 ulp. ⇒ Theo lý thuyết, độ chính xác ngang Switch. Nếu Mali còn kém hơn thì chỉ có thể do phần cứng nội suy hoặc lưu D24. A/B rẻ để kiểm: `LARECOMP_VK_D24=0` (D32S8).
-  - **Đổi quy ước độ sâu sang chuẩn Mali** (người dùng hỏi): game dùng độ sâu kiểu GL [-1,1]. Mali-G925 r49p1 không có `VK_EXT_depth_clip_control`, nên đổi trong shader `z' = (z+w)/2` đã là cách chuẩn duy nhất. Sai số làm tròn của bước này cỡ 1 bậc D24, không phải nguồn chính. Muốn tăng độ chính xác thật thì phải dùng reversed-Z + D32F: viết lại phép chiếu của game, đảo mọi phép so độ sâu và giá trị clear, đảo cả mọi shader đọc depth (SSAO, sương mù, …). Việc rất lớn và rủi ro, để sau nếu near không đủ.
+  - **Lý thuyết độ chính xác:** depth chính là D32F (`0x34`) cả trên Switch lẫn Mali (câu cũ ghi D24S8 là sai). Giới hạn thật nằm ở z clip-space mà VS của game tính bằng fp32: z ≈ w − 2n, nên sai số ~ulp(w)/w ≈ 2⁻²³, như nhau trên cả hai máy. Phép `(z+w)/2` của mình chỉ thêm ≤ 1 ulp. ⇒ Theo lý thuyết, độ chính xác ngang Switch. `LARECOMP_VK_D24=0` không đụng tới depth chính.
+  - **Đổi quy ước độ sâu sang chuẩn Mali** (người dùng hỏi): game dùng độ sâu kiểu GL [-1,1]. Mali-G925 r49p1 không có `VK_EXT_depth_clip_control`, nên đổi trong shader `z' = (z+w)/2` đã là cách chuẩn duy nhất. Sai số làm tròn của bước này cỡ 1 ulp fp32, không phải nguồn chính. Muốn tăng độ chính xác thật thì phải dùng reversed-Z + D32F: viết lại phép chiếu của game, đảo mọi phép so độ sâu và giá trị clear, đảo cả mọi shader đọc depth (SSAO, sương mù, …). Việc rất lớn và rủi ro, để sau nếu near không đủ.
+
+- **Tách 2 lỗi (theo yêu cầu người dùng 2026-12-02).** Lỗi A: hỏng hình trong 1 khung (mất nước, mây cắt ngang, khối đa giác pd3 f=2730, khung sai màu wt4). Lỗi B: z-fighting đảo xa. Không gộp chung nữa.
+- **Bước 1: đọc lại pd3 f=2730, không mở game.** Công cụ: `scratchpad/depth2730*.png`, `color2730.png`.
+  - **Giới hạn dữ liệu:** PNG depth của PASSDUMP chỉ có 8 bit (kênh R). Toàn bộ cảnh xa đều ra 255, mỗi ảnh chỉ có 1–6 mức. Không thể thấy một vật ở xa có nằm trong depth hay không.
+  - **Khối đa giác:**
+    - Không có trong color của pass 000–005: chỉ có vùng Link thay đổi, pass 004 thay đổi toàn màn hình nhưng không có hình khối.
+    - Xuất hiện lần đầu ở **color pass 006** (1000x448, chỉ kênh R, trông như depth tuyến tính nửa độ phân giải; giá trị trong vùng khối tụt từ ~33 xuống ~17, tức "gần hơn"). Sau đó mang sang pass 015, 020 và 026.
+    - Depth pass 006 (8 bit): **không thấy** khối. Nhưng với 8 bit thì không phân biệt được, nên **chưa kết luận được** khối có nằm trong depth hay chỉ ở color.
+  - **Dải tối ngang ở đáy màn hình (khung 2730):**
+    - **Có trong depth.** Không có ở depth pass 002/003 (pass 004 không có depth). Xuất hiện từ **depth pass 005** và mọi depth attachment sau đó: 006, 007, 012, 015, 017, 019, 021, 022, 026. Chiếm 63% của 7% đáy ảnh, giá trị 254 (gần camera hơn cảnh).
+    - Khung 2728/2729: 0%.
+    - ⇒ Một mesh thật được raster vào depth chính trong pass 005, dạng tam giác kéo dài bẹt phủ ngang màn hình. Hợp với giả thuyết vertex/ma trận rác ở khung đầu của mesh mới tải.
+  - **Định dạng depth chính:** D32F (xem đính chính ở trên).
+  - Cần thêm (lần sau mở game): dump depth dạng float thô (32 bit) cho PASSDUMP thì mới trả lời được câu hỏi khối đa giác có trong depth không.
 
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
