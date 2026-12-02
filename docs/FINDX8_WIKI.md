@@ -514,6 +514,9 @@ Người dùng chơi 8 phút (video `android/out/pr5test/userrec1/all.mp4`, log 
   - **Kết quả `SKIP_VS` (`pr5test/skip1`, người dùng xem bằng mắt):** vẫn nháy nhẹ, khó nhận ra; chủ yếu là **thứ tự độ sâu (z) của vật ở xa chớp chớp**. ⇒ 3 particle kia không phải nguồn.
   - Manh mối mới trong log cùng lượt: `fix_near_plane` (`runtime/native.c`) trả near **khác nhau cho 2 lần gọi trong cùng khung**: `0.90 m` (cam_dist 10,0) rồi `0.25 m` (cam_dist 5,3) cách nhau ~2 ms, lặp mỗi khung. Nếu 2 camera này là các pass có độ sâu được so với nhau (vd. pass nửa độ phân giải 800x448 và depth chính), near lệch nhau sẽ làm phép thử độ sâu sai ở xa. Lúc nhảy, cam_dist cũng đi qua dải 5–7,5 m nên near trượt liên tục.
   - A/B tiếp: `LARECOMP_NEAR_MIN=0` (tắt hẳn fix, near Switch 0,10 m) + `LARECOMP_NEAR_LOG=1`.
+  - **Kết quả `NEAR_MIN=0` (`pr5test/near0`):** nháy **nhiều hơn** (người dùng xem bằng mắt). ⇒ Lệch near giữa 2 camera không phải nguyên nhân. Nháy là **thiếu độ chính xác độ sâu ở xa** (z-fighting lung linh khi camera di chuyển), và near càng lớn càng đỡ.
+  - `NEAR_LOG` cho thấy có 2 camera thế giới chạy song song: `…4e74f8` và `…4daa50`, cùng vị trí nhưng khác điểm nhìn. Lúc rơi, camera `…4e74f8` có cam_dist chỉ **4–5 m**, dưới `NEAR_SKY_LO=5`, nên v81 chỉ cho nó near 0,22–0,25 m; camera kia có cam_dist 12 m nên được 0,90 m. ⇒ Tầng "sky" của `fix_near_plane` gần như không chạm tới camera chính khi rơi tự do.
+  - A/B tiếp: near lớn đồng đều lúc rơi (`LARECOMP_NEAR_SKY=1.5,LARECOMP_NEAR_SKY_LO=3.5,LARECOMP_NEAR_SKY_HI=4.0`). Chỉ để thử, vì đi bộ cũng sẽ bị near 1,5 m. Nếu đỡ hẳn thì làm điều kiện riêng cho lúc rơi (trạng thái rơi/độ cao) thay vì dựa vào cam_dist.
 
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
