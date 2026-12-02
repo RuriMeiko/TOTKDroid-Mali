@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <pthread.h>
@@ -675,12 +676,51 @@ static int fix_game_fxaa(Cpu *c) {  // strb w9, [x0, #0x18c]
 //           LARECOMP_NEAR_SKY_LO=<m> (default 5.00), LARECOMP_NEAR_SKY_HI=<m> (default 7.50),
 //           LARECOMP_NEAR_CUT_LO=<m> (default 5.50), LARECOMP_NEAR_CUT_HI=<m> (default 8.50): the cam_dist ramp
 //           inside cutscenes (the Room of Awakening sky dive counts as one, camera only 4-5 m from Link).
+// Falling (v82): the sky dive's camera sits only 4-5 m from Link, below both ramps above, and drew the islands far
+// below with a 0.10 m near plane - their depth fought (2026-12-02: near 1.5 m there, "almost no flicker"). A camera
+// dropping faster than LARECOMP_NEAR_DIVE_VY m/s (default 8; released once it slows under 3 m/s for 0.5 s) gets
+// LARECOMP_NEAR_DIVE=<m> (default 1.50) over cam_dist LARECOMP_NEAR_DIVE_LO..HI (3.5..4.0 m), in cutscenes and in
+// play; a fall that runs into a cutscene keeps it until that cutscene ends. Its height alone can't tell: the Room of
+// Awakening and the Great Sky Island's ground sit at y 1650-2400.
 bool rt_in_cutscene(void);   // nvn/objects.c
 bool widescreen_talk(void);  // hle/widescreen.c
 bool widescreen_in_scope(void);
+// (per camera: its height a call before, for the falling speed)
+static struct { uint64_t cam; float y, vy; uint64_t t_ns, slow_since; bool falling; } dive_cam[4];
+static bool near_camera_falling(uint64_t cam, float y, float vy_on) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    int k = -1, oldest = 0;
+    for (int i = 0; i < 4; i++) {
+        if (dive_cam[i].cam == cam) { k = i; break; }
+        if (dive_cam[i].t_ns < dive_cam[oldest].t_ns) oldest = i;
+    }
+    if (k < 0) {
+        k = oldest;
+        dive_cam[k].cam = cam, dive_cam[k].y = y, dive_cam[k].vy = 0, dive_cam[k].t_ns = now;
+        dive_cam[k].slow_since = 0, dive_cam[k].falling = false;
+        return false;
+    }
+    double dt = (double)(now - dive_cam[k].t_ns) * 1e-9;
+    if (dt >= 0.010) {  // (several calls a frame: the speed over at least 10 ms)
+        float v = (float)((y - dive_cam[k].y) / dt);
+        if (dt > 0.5 || !isfinite(v) || fabsf(v) > 500.0f) v = 0.0f;  // (a pause, a teleport, a load)
+        dive_cam[k].vy = dive_cam[k].vy * 0.6f + v * 0.4f;
+        dive_cam[k].y = y, dive_cam[k].t_ns = now;
+        float vy = dive_cam[k].vy;
+        if (vy < -vy_on) dive_cam[k].falling = true, dive_cam[k].slow_since = 0;
+        else if (dive_cam[k].falling && vy > -3.0f) {
+            if (!dive_cam[k].slow_since) dive_cam[k].slow_since = now;
+            else if (now - dive_cam[k].slow_since > 500000000ull) dive_cam[k].falling = false;
+        } else dive_cam[k].slow_since = 0;
+    }
+    return dive_cam[k].falling;
+}
 static int fix_near_plane_impl(Cpu *c) {
     static float near_far = -1.0f, near_zoom = -1.0f, near_scope = -1.0f, near_sky = -1.0f;
     static float dist_lo = -1.0f, dist_hi = -1.0f, sky_lo = -1.0f, sky_hi = -1.0f, cut_lo = -1.0f, cut_hi = -1.0f;
+    static float near_dive = -1.0f, dive_lo, dive_hi, dive_vy;
     if (near_far < 0.0f) {
         const char *e = getenv("LARECOMP_NEAR_MIN");
         near_far = e ? (float)atof(e) : 0.22f;
@@ -708,13 +748,22 @@ static int fix_near_plane_impl(Cpu *c) {
         const char *chi = getenv("LARECOMP_NEAR_CUT_HI");
         cut_hi = chi ? (float)atof(chi) : 8.50f;
         if (cut_hi <= cut_lo) cut_hi = cut_lo + 0.01f;
+        const char *ed = getenv("LARECOMP_NEAR_DIVE");
+        near_dive = ed ? (float)atof(ed) : 1.50f;
+        const char *edl = getenv("LARECOMP_NEAR_DIVE_LO");
+        dive_lo = edl ? (float)atof(edl) : 3.50f;
+        const char *edh = getenv("LARECOMP_NEAR_DIVE_HI");
+        dive_hi = edh ? (float)atof(edh) : 4.00f;
+        if (dive_hi <= dive_lo) dive_hi = dive_lo + 0.01f;
+        const char *edv = getenv("LARECOMP_NEAR_DIVE_VY");
+        dive_vy = edv ? (float)atof(edv) : 8.0f;
     }
     if (near_far <= 0.0f) return 0;
     float near_v, far_v, fovy;
     memcpy(&near_v, (const void *)(uintptr_t)(c->x[19] + 0x134), 4);
     memcpy(&far_v, (const void *)(uintptr_t)(c->x[19] + 0x138), 4);
     memcpy(&fovy, (const void *)(uintptr_t)(c->x[19] + 0x13c), 4);
-    float near_cap = fmaxf(fmaxf(near_scope, near_zoom), near_sky);
+    float near_cap = fmaxf(fmaxf(fmaxf(near_scope, near_zoom), near_sky), near_dive);
     // Guard: only touch 3D world cameras (far >= 1000 m, standard near ~0.1 m, valid perspective fovy)
     if (!(far_v >= 1000.0f && near_v >= 0.04f && near_v < near_cap && fovy > 0.05f && fovy < 2.5f)) return 0;
     if (widescreen_talk()) return 0;  // keep Switch 0.10 m near plane in dialogue
@@ -739,7 +788,22 @@ static int fix_near_plane_impl(Cpu *c) {
         float dx = pos[0] - at[0], dy = pos[1] - at[1], dz = pos[2] - at[2];
         cam_dist = sqrtf(dx * dx + dy * dy + dz * dz);
         if (!isfinite(cam_dist) || cam_dist <= 0.05f || cam_dist > 500.0f) return 0;
-        if (in_cut) {
+        // Falling: one ramp for cutscenes and play alike
+        // (the Room of Awakening dive goes on as a cutscene whose camera stops dropping - y stays ~1965 for 30 s while
+        // the islands rush up: a fall that ran into a cutscene keeps it for as long as that cutscene lasts)
+        static bool dive_latch;
+        bool falling = far_v >= 10000.0f && near_camera_falling(cam, pos[1], dive_vy);
+        if (falling) dive_latch = true;
+        else if (!in_cut) dive_latch = false;
+        float dive_t = -1.0f;
+        if (near_dive > 0.0f && (falling || (in_cut && dive_latch)) && cam_dist > dive_lo) {
+            float td = (cam_dist >= dive_hi) ? 1.0f : (cam_dist - dive_lo) / (dive_hi - dive_lo);
+            td = td * td * (3.0f - 2.0f * td);
+            dive_t = near_v + (near_dive - near_v) * td;
+        }
+        if (in_cut && dive_t > 0.0f) {
+            target = dive_t;
+        } else if (in_cut) {
             // Wide aerial/dive cutscenes (e.g. Opening Sky Dive): suppress distant island Z-fighting safely
             if (cam_dist < cut_lo || far_v < 10000.0f || near_sky <= near_far) return 0;
             float tk = (cam_dist >= cut_hi) ? 1.0f : (cam_dist - cut_lo) / (cut_hi - cut_lo);
@@ -763,6 +827,7 @@ static int fix_near_plane_impl(Cpu *c) {
                 float starget = target + (near_sky - target) * ts;
                 if (starget > target) target = starget;
             }
+            if (dive_t > target) target = dive_t;
         }
     }
     if (near_v >= target - 0.005f) return 0;
@@ -809,9 +874,12 @@ static int fix_near_plane(Cpu *c) {  // ldr s0, [x19, #0x134]
     static uint64_t lcam;
     if (fabsf(out - lo) > 0.01f || fabsf(cam_dist - ld) > 0.10f || cam != lcam) {
         lo = out, ld = cam_dist, lcam = cam;
-        LOG("[near] %.2f -> %.2f cam %llx dist %.2f pos %.1f %.1f %.1f at %.1f %.1f %.1f fovy %.1f cut %d scope %d talk %d\n",
+        float vy = 0.0f;
+        int fall = 0;
+        for (int i = 0; i < 4; i++) if (dive_cam[i].cam == cam) vy = dive_cam[i].vy, fall = dive_cam[i].falling;
+        LOG("[near] %.2f -> %.2f cam %llx dist %.2f pos %.1f %.1f %.1f at %.1f %.1f %.1f fovy %.1f cut %d scope %d talk %d vy %.1f fall %d\n",
             near_v, out, (unsigned long long)cam, cam_dist, pos[0], pos[1], pos[2], at[0], at[1], at[2],
-            fovy * 57.29578f, rt_in_cutscene(), widescreen_in_scope(), widescreen_talk());
+            fovy * 57.29578f, rt_in_cutscene(), widescreen_in_scope(), widescreen_talk(), vy, fall);
     }
     return r;
 }

@@ -601,6 +601,20 @@ Người dùng chơi 8 phút (video `android/out/pr5test/userrec1/all.mp4`, log 
     - ⇒ **Lỗi B là độ chính xác depth ở xa trong cảnh rơi**, do tầng cutscene của `fix_near_plane` không bao giờ chạm tới camera rơi (ngưỡng cứng 5,5 m). Không cần Reversed-Z.
   - Hướng sửa gọn đề xuất: đổi mặc định cho riêng nhánh cutscene sang `NEAR_CUT_LO=3.5`, `NEAR_CUT_HI=4.0`, near đích 1,5 m (một biến riêng, ví dụ `LARECOMP_NEAR_CUT`). Giữ nguyên tầng sky lúc đi bộ (0,9 m, 5–7,5 m), để không đổi hành vi ngoài cảnh rơi.
 
+- **v82 (bản chơi, 2026-12-02): near plane riêng cho lúc rơi** (`runtime/native.c` `fix_near_plane`). Build `android/out/libmain-v82.so`, MD5 `1054063261b6012aa1874b90af367da4`. Đã cài hotlib, thay v81.
+  - Camera nào **rơi nhanh hơn 8 m/s** được near **1,50 m**, dốc mượt theo cam_dist 3,5 → 4,0 m. Áp cho cả chơi thường lẫn cutscene.
+    - Tốc độ là vy của từng camera, lọc EMA, đo trên khoảng ≥ 10 ms.
+    - Thôi rơi khi chậm lại dưới 3 m/s trong 0,5 s. Bỏ qua bước nhảy > 500 m/s và khoảng nghỉ > 0,5 s (teleport, load).
+  - **Chốt (latch):** cú rơi chạy vào cutscene thì giữ trạng thái rơi tới hết cutscene đó. Cutscene rơi của Room of Awakening giữ camera ở y ≈ 1965 suốt ~30 s nên tốc độ về 0.
+  - **Không dùng ngưỡng độ cao `cam_pos.y > 500`** (đề xuất của người dùng). Log `nearcut1` cho thấy Room of Awakening ở y ≈ 2335–2400 và mặt đất Great Sky Island ở y ≈ 1655. Ngưỡng đó sẽ áp 1,5 m cả khi đi bộ trong phòng.
+  - Mô phỏng trên log `nearcut1` (camera rơi `…d30f8`):
+    - Đi bộ trong phòng: không bật.
+    - Từ lúc nhảy (14:34:20) qua hết cutscene rơi tới lúc tiếp đất (14:35:20): bật.
+    - Sau tiếp đất: tắt.
+  - Mặt đất / không rơi: giữ nguyên hành vi v81 (cutscene `5,5 → 8,5 m` lên 0,90 m, đi bộ 0,22 m, zoom, scope).
+  - Cờ: `LARECOMP_NEAR_DIVE` (1,50; `0` tắt), `LARECOMP_NEAR_DIVE_LO/HI` (3,5/4,0), `LARECOMP_NEAR_DIVE_VY` (8). `LARECOMP_NEAR_LOG=1` in thêm `vy` và `fall` mỗi camera. Mọi cờ chẩn đoán (`FULL_SYNC`, `DRAWSIG_*`, `PASSDUMP_*`, `SKIP_VS`, `FRAME_STAMP`, `LOG_FRAMEDRAWS`) mặc định tắt.
+  - Chưa kiểm trên máy (cần 1 lần chơi để xác nhận bằng mắt).
+
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
 2. **Cập nhật `docs/FINDX8_WIKI.md` NGAY SAU mỗi đợt sửa code hoặc thí nghiệm A/B** (kể cả khi thất bại/revert: ghi rõ file/địa chỉ, số đo trước/sau, Pros/Cons, lý do bỏ).
