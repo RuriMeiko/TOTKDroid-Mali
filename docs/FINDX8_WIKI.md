@@ -499,6 +499,12 @@ Người dùng chơi 8 phút (video `android/out/pr5test/userrec1/all.mp4`, log 
   - **`LARECOMP_VK_VCACHE=0` (`pr5test/vc1`): VẪN NHÁY** (người dùng xác nhận). fps vẫn 30,5; log không còn dòng `vertex cache:` nên cache đúng là đã tắt. ⇒ Không phải vertex cache.
   - Các nghi phạm còn lại: hằng số biến đổi (cbuf/UBO, ma trận) của mesh mới trong khung đầu tiên, hoặc dữ liệu do compute/GPU ghi (instance, indirect) mà draw đọc. Hai đường UBO direct/BDA đã bị loại bởi test `MALI_BDA_HEAP=0`.
   - Hướng tiếp: ghi tóm tắt từng draw của pass 800x448 mỗi khung (địa chỉ VS, instance, hash nội dung cbuf), rồi so khung lỗi (tìm từ video qua stamp) với khung kề.
+- **Chữ ký từng draw (`LARECOMP_DRAWSIG_WH=800x448` + `LARECOMP_DEBUG_DIR` → `drawsig.txt`; `pr5test/ds1`).** Ghi được 232k draw, game vẫn 30 fps.
+  - Người dùng thấy "đảo xa nháy nháy lúc nhảy xuống". Máy dò video không bắt được (vùng đổi nhỏ, khoảng 1,2k px).
+  - Ở f=2593–2603, game tự đổi số draw của cặp shader `vs=…24251fc00` / `…242a66000` (cùng 1 draw `…242542e00`) theo nhịp **11 → 8 → 11 → 11 → 8 → 11 → 11 → 8 → 10 → 8 → 10 → 8**, rồi ổn định ở 8.
+  - ⇒ Có một loại nháy **do chính game quyết định không vẽ** 3 vật trong từng khung lẻ. Đây không phải lỗi "cùng draw mà kết quả sai".
+  - Nghi: phản hồi hiển thị từ GPU mà game đọc lại (query hoặc buffer kết quả culling do compute ghi) bị trễ hoặc cũ trong emulator, nên quyết định LOD/culling lật qua lật lại; fps càng thấp thì càng nặng. `SAMPLES_PASSED` trả "thấy" nên nếu có thì là đường khác.
+  - Hướng tiếp: xác định 3 vật đó (dump riêng các draw của 2 shader này) và tìm vùng nhớ GPU→CPU mà game dùng để quyết định.
 
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.

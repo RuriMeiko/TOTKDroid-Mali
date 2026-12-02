@@ -14640,6 +14640,67 @@ static void fd_note(int kind, uint64_t n) {  // (0: a draw sent, 1: issued with 
     if (kind == 0) fd_tab[i].sub++;
     else fd_tab[i].iss++, fd_tab[i].v += n;
 }
+// (diagnosis) LARECOMP_DRAWSIG_WH=<w>x<h>[:<w>x<h>...] with LARECOMP_DEBUG_DIR: every draw into a target of that size,
+// one line in <dir>/drawsig.txt - frame, pass counter, shaders, CmdRec words, and per bound vertex-stage cbuf / vertex
+// stream / storage buffer its address, size and an FNV hash of its first 512 bytes as the CPU sees them now (to tell a
+// draw whose data differs in a bad frame from one whose data is the same)
+static uint64_t ds_hash(uint64_t addr, uint64_t size) {
+    if (!addr) return 0;
+    const uint8_t *p = (const uint8_t *)(uintptr_t)addr;
+    uint64_t n = size < 512 ? size : 512, h = 1469598103934665603ull;
+    for (uint64_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+static void drawsig(Prog *pr, CmdRec *r, bool indexed) {
+    static int on = -1;
+    static FILE *fp;
+    static const char *wh;
+    if (on < 0) {
+        wh = getenv("LARECOMP_DRAWSIG_WH");
+        on = wh && getenv("LARECOMP_DEBUG_DIR");
+        if (on) {
+            char path[1024];
+            snprintf(path, sizeof path, "%s/drawsig.txt", getenv("LARECOMP_DEBUG_DIR"));
+            fp = fopen(path, "w");
+            if (!fp) on = 0;
+            LOG("[drawsig] %s: %s\n", path, fp ? "writing" : "failed");
+        }
+    }
+    if (!on) return;
+    const NvnTexture *t0 = st.rt.ncolor && st.rt.color[0] ? st.rt.color[0] : st.rt.depth;
+    if (!t0) return;
+    bool m = false;
+    for (const char *q = wh; q && *q && !m;) {
+        unsigned mw = 0, mh = 0;
+        if (sscanf(q, "%ux%u", &mw, &mh) == 2 && mw == t0->width && mh == t0->height) m = true;
+        q = strpbrk(q, ",:");
+        if (q) q++;
+    }
+    if (!m) return;
+    static uint64_t last_f = ~0ull;
+    uint64_t f = renderer_present_count();
+    if (f != last_f) { if (last_f != ~0ull) fflush(fp); last_f = f; }
+    fprintf(fp, "%llu %llu %c vs=%llx fs=%llx x=%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx", (unsigned long long)f,
+            (unsigned long long)stat_passes, indexed ? 'e' : 'a', (unsigned long long)st.program->stages[0].code_addr,
+            (unsigned long long)st.program->stages[1].code_addr, (unsigned long long)r->x[0], (unsigned long long)r->x[1],
+            (unsigned long long)r->x[2], (unsigned long long)r->x[3], (unsigned long long)r->x[4], (unsigned long long)r->x[5],
+            (unsigned long long)r->x[6], (unsigned long long)r->x[7]);
+    for (int c = 3; c < 18; c++) {
+        if (!((pr->vi->cbuf_mask >> c) & 1)) continue;
+        Range u = st.ubuf[0][c - 3];
+        fprintf(fp, " c%d=%llx/%u/%016llx", c, (unsigned long long)u.addr, (unsigned)u.size,
+                (unsigned long long)ds_hash(u.addr, u.size));
+    }
+    for (int s = 0; s < 16; s++)
+        if ((pr->vi->attr_mask || s < 2) && st.vbuf[s].addr && s < 4)
+            fprintf(fp, " v%d=%llx/%llu/%016llx", s, (unsigned long long)st.vbuf[s].addr, (unsigned long long)st.vbuf[s].size,
+                    (unsigned long long)ds_hash(st.vbuf[s].addr, st.vbuf[s].size));
+    for (int k = 0; k < 4; k++)
+        if (st.sbuf[0][k].addr)
+            fprintf(fp, " s%d=%llx/%llu/%016llx", k, (unsigned long long)st.sbuf[0][k].addr,
+                    (unsigned long long)st.sbuf[0][k].size, (unsigned long long)ds_hash(st.sbuf[0][k].addr, st.sbuf[0][k].size));
+    fputc('\n', fp);
+}
 static void draw_(CmdRec *r, bool indexed) {
     fd_note(0, 0);
     if (prof) prof_tp_ = SDL_GetTicksNS();
@@ -14969,6 +15030,7 @@ static void draw_(CmdRec *r, bool indexed) {
         extern void widescreen_scene_ubo(const float *u, uint64_t size);  // (the camera's view-projection)
         if (st.ubuf[0][5].addr) widescreen_scene_ubo((const float *)(uintptr_t)st.ubuf[0][5].addr, st.ubuf[0][5].size);
     }
+    drawsig(pr, r, indexed);
     if (g_debug_frame) debug_draw(pr, r, indexed);
     rec_draw(pr);
     if (keep_screen_on() && st.rt.ncolor && st.rt.color[0] && !(st.color_state[0] & 1) && (st.channel_mask & 0xF) == 0xF &&
