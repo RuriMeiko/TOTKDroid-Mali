@@ -187,6 +187,7 @@ typedef struct TexBackend {
     uint32_t cw_lv, cw_l0, cw_l1, cw_x0, cw_y0, cw_x1, cw_y1;
     uint16_t view_slots[4];  // tracked view_tab slots for O(1) views_forget (textures.c)
     uint8_t view_count;      // 0..4 exact slots; >4 means overflow (fall back to full scan)
+    bool is_revz;            // Reversed-Z [1,0] depth convention active (exec.c, LARECOMP_REVZ=1)
 } TexBackend;
 
 VkFormat vk_view_format(NvnTexture *t, VkFormat vf);  // the format a view asking for vf gets (textures.c)

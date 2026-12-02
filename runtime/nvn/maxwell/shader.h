@@ -54,6 +54,9 @@ typedef struct {
                               // keys hash as before)
     uint16_t fb_fetch_mask;   // fragment (Vulkan GLSL): bit i = tex slot i (0..15) is read via subpassLoad
     uint8_t fb_fetch_att[16]; // color attachment index (0..7) for each slot set in fb_fetch_mask
+    uint8_t revz_vs;          // vertex (Vulkan GLSL): 0 standard, 1 direct rev-Z (skip (z+w)/2), 2 flip ((w-z)/2)
+    bool revz_frag;           // fragment (Vulkan GLSL): flip gl_FragDepth and gl_FragCoord.z reads (1 - d)
+    uint32_t revz_read_mask;  // fragment/compute (Vulkan GLSL): bit i = invert sampled depth tex slot i (1 - t)
 } ShaderKey;
 
 typedef struct {
@@ -75,6 +78,7 @@ typedef struct {
     uint32_t attr_mask;     // vertex: input attributes; fragment: input varyings
     uint32_t out_mask;      // vertex: output varyings; fragment: render targets written
     bool writes_depth, uses_discard, writes_point_size;
+    bool writes_pos_w, reads_frag_z;
     bool writes_layer;      // vertex: stores the layer or viewport index (attr 0x64 / 0x68) - dropped: a layered draw lands in one slice
     bool uses_gmem;         // global memory access: bind the guest heap at GMEM_BUFFER_INDEX
     bool uses_gmem_map;     // (GLSL compute only) gmem loads look their address up in GMap (uniform, binding

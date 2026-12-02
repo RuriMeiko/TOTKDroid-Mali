@@ -324,6 +324,12 @@ static void attr_load(Ctx *c, int dst, uint32_t addr, const char *idx) {
             } else if (comp < 2) {  // guest pixel units: the render target may be allocated larger
                 c->uses_rscale = true;
                 sprintf(e, "as_type<uint>((in.pos[%d] - rscale[0][%d]) / rscale[0][%d])", comp, comp + 2, comp);
+            } else if (comp == 2) {
+                c->info->reads_frag_z = true;
+                if (c->glsl && c->key && c->key->revz_frag)
+                    strcpy(e, "as_type<uint>(1.0f - in.pos[2])");
+                else
+                    strcpy(e, "as_type<uint>(in.pos[2])");
             } else {
                 sprintf(e, "as_type<uint>(in.pos[%d])", comp);
             }
@@ -372,6 +378,7 @@ static void attr_store(Ctx *c, int src, uint32_t addr) {
         return;
     }
     if (addr >= 0x70 && addr < 0x80) {
+        if (addr == 0x7c) c->info->writes_pos_w = true;
         sp(&c->body, "    out.pos[%d] = as_type<float>(%s);\n", (addr >> 2) & 3, v);
     } else if (addr >= 0x80 && addr < 0x280) {
         int a = (addr - 0x80) >> 4;
@@ -588,7 +595,13 @@ static const char *tex_type_name(int t) {
 // Write texture results: component mask selects which of r,g,b,a go to consecutive registers.
 static void write_tex_result(Ctx *c, int slot, const char *call, uint32_t mask, int d0, int d1, bool texs, bool f16) {
     sp(&c->body, "    { float4 t = %s;\n", call);
-    (void)slot;
+    if (c->glsl && c->key && slot >= 0 && slot < 32 && (c->key->revz_read_mask & (1u << slot)) &&
+        !c->info->tex[slot].shadow) {
+        if (strncmp(call, "textureGather(", 14) == 0)
+            sp(&c->body, "      t = vec4(1.0f) - t;\n");
+        else
+            sp(&c->body, "      t.rgb = vec3(1.0f) - t.rgb;\n");
+    }
     if (f16) {
         // TEXS/TLDS .F16: components (in mask order) packed as half pairs into d0 (lo, hi) and d1 (lo, hi)
         int comps[4], n = 0;
@@ -3558,7 +3571,14 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     if (stage == STAGE_VERTEX) {
         if (key && key->flip_y) sp(&s, "  gl_Position.y = -gl_Position.y;\n");
         if (key && key->flip_x) sp(&s, "  gl_Position.x = -gl_Position.x;\n");
-        if (key && key->depth_minus_one) sp(&s, "  gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;\n");
+        if (key && key->revz_vs == 1) {
+            // Direct Reversed-Z VP already maps [near, far] -> [+w, 0]: omit (z + w) * 0.5f.
+        } else if (key && key->revz_vs == 2) {
+            if (key->depth_minus_one) sp(&s, "  gl_Position.z = (gl_Position.w - gl_Position.z) * 0.5f;\n");
+            else sp(&s, "  gl_Position.z = gl_Position.w - gl_Position.z;\n");
+        } else if (key && key->depth_minus_one) {
+            sp(&s, "  gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;\n");
+        }
     } else if (stage == STAGE_FRAGMENT) {
         int r = 0;
         for (int rt = 0; rt < 8; rt++) {
@@ -3590,8 +3610,12 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
             sp(&s, "  if (ltint[0].w > 0.0f) { vec3 g = c0.rgb; float l = dot(g, vec3(0.299f, 0.587f, 0.114f));\n"
                    "    c0.rgb = mix(g, ltint[0].rgb * pow(l, ltint[1].w) + ltint[1].rgb * l, ltint[0].w); }\n");
         if (c->omap_depth) {
-            if (c->reg_used[r + 1]) sp(&s, "  gl_FragDepth = as_f(r%d);\n", r + 1);
-            else sp(&s, "  gl_FragDepth = gl_FragCoord.z;\n");
+            if (c->reg_used[r + 1]) {
+                if (key && key->revz_frag) sp(&s, "  gl_FragDepth = 1.0f - as_f(r%d);\n", r + 1);
+                else sp(&s, "  gl_FragDepth = as_f(r%d);\n", r + 1);
+            } else {
+                sp(&s, "  gl_FragDepth = gl_FragCoord.z;\n");
+            }
         }
     }
     sp(&s, "}\n");

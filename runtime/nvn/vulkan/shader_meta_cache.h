@@ -26,7 +26,7 @@
 #define MW_META_LOGIC   1u
 
 // A new ShaderKey / ShaderInfo / ShaderTexture field must be hashed (key) or stored (file) below first.
-_Static_assert(sizeof(bool) == 1 && sizeof(ShaderKey) == 72, "ShaderKey changed: update mw_stage_key");
+_Static_assert(sizeof(bool) == 1 && sizeof(ShaderKey) == 76, "ShaderKey changed: update mw_stage_key");
 _Static_assert(sizeof(ShaderTexture) == 20, "ShaderTexture changed: update MwMetaTex");
 _Static_assert(sizeof(ShaderInfo) == 1672, "ShaderInfo changed: update MwMetaHdr / mw_meta_store / mw_meta_load");
 
@@ -83,6 +83,8 @@ enum {
     MW_BF_USES_TINT         = 1u << 8,
     MW_BF_USES_RSCALE       = 1u << 9,
     MW_BF_VS_USES_VID       = 1u << 10,
+    MW_BF_WRITES_POS_W      = 1u << 11,
+    MW_BF_READS_FRAG_Z      = 1u << 12,
 };
 
 typedef struct {
@@ -194,6 +196,10 @@ static inline bool mw_stage_key(const uint8_t *blob, uint64_t cmax, size_t const
     mw_mix_u32(&h1, &h2, key->vs_out_mask);
     mw_mix_u32(&h1, &h2, key->fb_fetch_mask);
     mw_mix_bytes(&h1, &h2, key->fb_fetch_att, sizeof key->fb_fetch_att);
+    if (key->revz_vs || key->revz_frag || key->revz_read_mask) {
+        mw_mix_u32(&h1, &h2, ((uint32_t)key->revz_vs) | (key->revz_frag ? 0x100u : 0u));
+        mw_mix_u32(&h1, &h2, key->revz_read_mask);
+    }
 
     mw_mix_bytes(&h1, &h2, sph, 0x50);
     mw_mix_u64(&h1, &h2, (uint64_t)end);
@@ -270,7 +276,9 @@ static inline bool mw_meta_store(const char *dir, uint64_t h1, uint64_t h2, int 
                      (si->gmem_bda ? MW_BF_GMEM_BDA : 0u) |
                      (si->uses_tint ? MW_BF_USES_TINT : 0u) |
                      (si->uses_rscale ? MW_BF_USES_RSCALE : 0u) |
-                     (vs_uses_vid ? MW_BF_VS_USES_VID : 0u);
+                     (vs_uses_vid ? MW_BF_VS_USES_VID : 0u) |
+                     (si->writes_pos_w ? MW_BF_WRITES_POS_W : 0u) |
+                     (si->reads_frag_z ? MW_BF_READS_FRAG_Z : 0u);
     hdr.fs_gather = fs_gather;
     hdr.local_mem = si->local_mem;
     hdr.num_insts = si->num_insts;
@@ -373,6 +381,8 @@ static inline ShaderInfo *mw_meta_load(const char *dir, uint64_t want_h1, uint64
     si->gmem_bda = (hdr.bool_flags & MW_BF_GMEM_BDA) != 0;
     si->uses_tint = (hdr.bool_flags & MW_BF_USES_TINT) != 0;
     si->uses_rscale = (hdr.bool_flags & MW_BF_USES_RSCALE) != 0;
+    si->writes_pos_w = (hdr.bool_flags & MW_BF_WRITES_POS_W) != 0;
+    si->reads_frag_z = (hdr.bool_flags & MW_BF_READS_FRAG_Z) != 0;
     si->local_mem = hdr.local_mem;
     si->num_insts = hdr.num_insts;
     si->fb_fetch_cand_mask = (uint16_t)hdr.fb_fetch_cand_mask;

@@ -717,7 +717,23 @@ static bool near_camera_falling(uint64_t cam, float y, float vy_on) {
     }
     return dive_cam[k].falling;
 }
+static bool totk_revz_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_REVZ");
+        on = e && atoi(e) != 0;
+    }
+    return on != 0;
+}
 static int fix_near_plane_impl(Cpu *c) {
+    if (totk_revz_on()) {
+        static int keep = -1;
+        if (keep < 0) {
+            const char *e = getenv("LARECOMP_REVZ_KEEP_NEAR");
+            keep = e && atoi(e) != 0;
+        }
+        if (!keep) return 0;
+    }
     static float near_far = -1.0f, near_zoom = -1.0f, near_scope = -1.0f, near_sky = -1.0f;
     static float dist_lo = -1.0f, dist_hi = -1.0f, sky_lo = -1.0f, sky_hi = -1.0f, cut_lo = -1.0f, cut_hi = -1.0f;
     static float near_dive = -1.0f, dive_lo, dive_hi, dive_vy;
@@ -1287,14 +1303,30 @@ bool rt_totk_dyn_ubo_ring_safe(uint64_t addr, uint64_t size) {
     return true;
 }
 
-// Reversed-Z Phase 1.5 probe (LARECOMP_REVZ_PROBE=1, default off): marks main-scene P23 at ViewInfo::set (0x64a498)
-// AFTER invP (+0x188) is already computed from [x20+0x0c], using an invisible 0.5% delta so exec.c can census whether
-// 100% of world 3D depth draws consume VP from ViewInfo +0x148. Zero overhead and zero writes when env is unset.
+// Reversed-Z [1, 0] + Phase 1.5 probe on ViewInfo::set (main+0x64a498, AFTER invP at +0x188 is computed from [x20+0x0c]):
+// When LARECOMP_REVZ=1, overwrites ONLY P22/P23 (+0x170/+0x174) with dn/(df-dn) and (df*dn)/(df-dn), keeping invP,
+// cNearFar, and CPU frustum culling 100% Standard-Z. Active P23s are published atomically for exec.c.
 static uint64_t g_revz_probe_pairs[4];
 static uint32_t g_revz_probe_next;
+static uint32_t g_revz_p23_bits[4];
+static uint32_t g_revz_p23_next;
 RT_ON_RESET(totk_revz_probe_reset) {
-    for (int i = 0; i < 4; i++) __atomic_store_n(&g_revz_probe_pairs[i], 0, __ATOMIC_RELAXED);
+    for (int i = 0; i < 4; i++) {
+        __atomic_store_n(&g_revz_probe_pairs[i], 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_revz_p23_bits[i], 0, __ATOMIC_RELAXED);
+    }
     __atomic_store_n(&g_revz_probe_next, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_revz_p23_next, 0, __ATOMIC_RELAXED);
+}
+int rt_totk_revz_active_p23s(float *out, int max_n) {
+    int n = 0;
+    for (int i = 0; i < 4 && n < max_n; i++) {
+        uint32_t b = __atomic_load_n(&g_revz_p23_bits[i], __ATOMIC_ACQUIRE);
+        if (!b) continue;
+        memcpy(&out[n], &b, 4);
+        n++;
+    }
+    return n;
 }
 int rt_totk_revz_probe_marks(float *orig_out, float *marked_out, int max_n) {
     int n = 0;
@@ -1310,11 +1342,14 @@ int rt_totk_revz_probe_marks(float *orig_out, float *marked_out, int max_n) {
 }
 static int fix_viewinfo_proj(Cpu *c) {
     static int probe_on = -1;
-    if (probe_on < 0) {
-        const char *e = getenv("LARECOMP_REVZ_PROBE");
-        probe_on = e && atoi(e) != 0;
+    bool revz = totk_revz_on();
+    if (!revz) {
+        if (probe_on < 0) {
+            const char *e = getenv("LARECOMP_REVZ_PROBE");
+            probe_on = e && atoi(e) != 0;
+        }
+        if (!probe_on) return 0;
     }
-    if (!probe_on) return 0;
     uint64_t view = c->x[19];
     if (!view || !rt_in_guest(view + 0x148, 0x90)) return 0;
     float p22 = 0.0f, p23 = 0.0f, p32 = 0.0f, p33 = 0.0f, near_v = 0.0f, far_v = 0.0f;
@@ -1325,6 +1360,33 @@ static int fix_viewinfo_proj(Cpu *c) {
     memcpy(&near_v, (const void *)(uintptr_t)(view + 0x1c8), 4);
     memcpy(&far_v, (const void *)(uintptr_t)(view + 0x1cc), 4);
     if (!(fabsf(p32 + 1.0f) < 1e-4f && fabsf(p33) < 1e-4f)) return 0;
+    if (revz) {
+        if (far_v >= 1000.0f && near_v > 0.005f && near_v < 20.0f) {
+            double dn = (double)near_v, df = (double)far_v;
+            float rev_p22 = (float)(dn / (df - dn));
+            float rev_p23 = (float)((df * dn) / (df - dn));
+            memcpy((void *)(uintptr_t)(view + 0x170), &rev_p22, 4);
+            memcpy((void *)(uintptr_t)(view + 0x174), &rev_p23, 4);
+            uint32_t rb = 0;
+            memcpy(&rb, &rev_p23, 4);
+            if (rb) {
+                bool present = false;
+                for (int i = 0; i < 4; i++)
+                    if (__atomic_load_n(&g_revz_p23_bits[i], __ATOMIC_RELAXED) == rb) { present = true; break; }
+                if (!present) {
+                    uint32_t slot = __atomic_fetch_add(&g_revz_p23_next, 1u, __ATOMIC_RELAXED) & 3u;
+                    __atomic_store_n(&g_revz_p23_bits[slot], rb, __ATOMIC_RELEASE);
+                }
+            }
+            static bool logged_revz;
+            if (!logged_revz) {
+                logged_revz = true;
+                LOG("[revz] ViewInfo::set active (near=%.4f far=%.1f P22=%.7f P23=%.7f)\n",
+                    near_v, far_v, rev_p22, rev_p23);
+            }
+        }
+        return 0;
+    }
     {
         static pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
         static struct { uint64_t view; int near_mm, far_i; } seen[32];
@@ -1598,5 +1660,6 @@ void native_call(Cpu *c, uint64_t addr) { (void)c; (void)addr; }
 void native_thread_end(void) {}
 uint64_t native_ticks(void) { return 0; }
 bool rt_totk_dyn_ubo_ring_safe(uint64_t addr, uint64_t size) { (void)addr; (void)size; return false; }
+int rt_totk_revz_active_p23s(float *o, int n) { (void)o; (void)n; return 0; }
 int rt_totk_revz_probe_marks(float *o, float *m, int n) { (void)o; (void)m; (void)n; return 0; }
 #endif

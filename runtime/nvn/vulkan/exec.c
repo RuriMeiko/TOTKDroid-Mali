@@ -2855,6 +2855,13 @@ static struct {
     uint64_t copy_row_stride, copy_image_stride;
 } st;
 
+#define REVZ_TEX_DECLARED 1
+static bool revz_on(void);
+static bool revz_tex_is_revz(NvnTexture *t);
+static VkCompareOp revz_compare_op(VkCompareOp op);
+
+// Inside begin_pass coalesced clear: replace extern with call to static forward decl
+// Handled cleanly below
 static uint64_t det_key(void) {  // (a pass's targets, views and first fragment shader: det_tab)
     if ((!det_with_fbfetch_on() && vk_fb_fetch_on()) || !det_on()) return 0;  // (input attachment bindings must stay compatible)
     uint64_t h = 1469598103934665603ull;
@@ -4215,7 +4222,14 @@ static void begin_pass(void) {
                     bool sz = has_s && st.rt.depth && renderer_format_has_stencil(st.rt.depth->format) && q->x[2] != 0 &&
                               (q->x[2] & 0xFF) == 0xFF && !(done >> 9 & 1);
                     if (q->x[0] != 0 && !dz) break;  // (a depth clear it can't take: left to vkCmdClearAttachments, and the rest)
-                    if (dz) { da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; da.clearValue.depthStencil.depth = q->f[0]; done |= 1u << 8; asp |= 1; }
+                    if (dz) {
+                        float dval = q->f[0];
+                        if (revz_tex_is_revz(st.rt.depth)) dval = 1.0f - dval;
+                        da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                        da.clearValue.depthStencil.depth = dval;
+                        done |= 1u << 8;
+                        asp |= 1;
+                    }
                     if (sz) { sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; sa.clearValue.depthStencil.stencil = (uint32_t)q->x[1]; done |= 1u << 9; asp |= 2; }
                     if (!asp) break;
                 } else break;
@@ -4696,6 +4710,7 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
     VkRect2D rect = scissor_rect();
     if (!rect.extent.width || !rect.extent.height) return;
     if (index >= 0 && (index >= (int)pass_ncolor || pass_color[index] == VK_FORMAT_UNDEFINED)) return;
+    if (depth && revz_tex_is_revz(st.rt.depth)) dval = 1.0f - dval;
     bool simple = (index < 0 || (mask & 0xF) == 0xF) && (!stencil || (smask & 0xFF) == 0xFF);
     if (simple) {
         VkClearAttachment a[2];
@@ -5428,6 +5443,10 @@ static uint64_t prog_cache_hash(const NvnProgram *np, const ShaderKey *vkey, con
         h ^= fkey->fb_fetch_mask | 0xF0000u; h *= 0x100000001B3ull;
         for (int i = 0; i < 16; i++)
             if (fkey->fb_fetch_mask & (1u << i)) { h ^= fkey->fb_fetch_att[i]; h *= 0x100000001B3ull; }
+    }
+    if (fkey->revz_frag || fkey->revz_read_mask) {
+        h ^= (uint64_t)(fkey->revz_frag ? 0xA500000000ull : 0ull) ^ fkey->revz_read_mask;
+        h *= 0x100000001B3ull;
     }
 #ifdef __ANDROID__
     if (fkey->no_ds_write) { h ^= 0xE1; h *= 0x100000001B3ull; }  // (keys without it hash as before)
@@ -6274,6 +6293,7 @@ static void aot_prec_index_insert(uint64_t kh, uint32_t idx) {  // aot_lock held
 
 static void aot_prog_record(const Prog *p) {
     if (!p || !p->prog_key_hash || !p->vs_spv_hash || !p->fs_spv_hash || !p->vi || !p->fi) return;
+    if (p->vkey.revz_vs || p->fkey.revz_frag || p->fkey.revz_read_mask) return;
     if (!aot_on()) return;
     pthread_mutex_lock(&aot_lock);
     if (!aot_precs) aot_precs = calloc(AOT_PROG_CAP, sizeof *aot_precs);
@@ -6304,6 +6324,7 @@ static void aot_prog_record(const Prog *p) {
 
 static bool aot_try_adopt_prog(Prog *p) {
     if (!aot_on()) return false;
+    if (p->vkey.revz_vs || p->fkey.revz_frag || p->fkey.revz_read_mask) return false;
     // Skip adoption if diagnostic/override flags need raw GLSL text
     if (getenv("LARECOMP_DUMP_FS") || getenv("LARECOMP_SHADER_SUBST") || getenv("LARECOMP_SAVE_MSL")) return false;
     uint64_t kh = aot_prog_key_hash(p);
@@ -8427,10 +8448,47 @@ static bool alias_make(NvnTexture *src, NvnTexture *dst, TexBackend *s, TexBacke
     s = src->backend;
     if (src == dst) return true;  // (copied back onto itself)
     if (naliases == (int)(sizeof aliases / sizeof aliases[0])) return false;
+    if (revz_on() && src->format == 0x34 && dst->format == 0x34) d->is_revz = s->is_revz;
     aliases[naliases++] = (CopyAlias){src, dst, s->image, d->image, false};
     vk_view_gen++;
     stat_alias_made++;
     return true;
+}
+
+static uint64_t revz_stat_targets, revz_stat_vs_direct, revz_stat_vs_flip, revz_stat_fs_draws, revz_stat_cs_dispatches;
+
+static bool revz_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_REVZ");
+        on = e && atoi(e) != 0;
+    }
+    return on != 0;
+}
+
+static bool revz_tex_is_revz(NvnTexture *t) {
+    if (!revz_on() || !t || t->format != 0x34) return false;
+    NvnTexture *at = alias_read(t);
+    TexBackend *b = at->backend;
+    if (!b) return false;
+    if (b->is_revz) return true;
+    if (at->width >= 640 && at->height >= 360) {
+        b->is_revz = true;
+        revz_stat_targets++;
+        LOG("[revz] target %p %ux%u fmt=0x34 latched is_revz=1\n", (void *)at, at->width, at->height);
+        return true;
+    }
+    return false;
+}
+
+static VkCompareOp revz_compare_op(VkCompareOp op) {
+    switch (op) {
+    case VK_COMPARE_OP_LESS: return VK_COMPARE_OP_GREATER;
+    case VK_COMPARE_OP_LESS_OR_EQUAL: return VK_COMPARE_OP_GREATER_OR_EQUAL;
+    case VK_COMPARE_OP_GREATER: return VK_COMPARE_OP_LESS;
+    case VK_COMPARE_OP_GREATER_OR_EQUAL: return VK_COMPARE_OP_LESS_OR_EQUAL;
+    default: return op;
+    }
 }
 
 // textures.c: t is being freed - an alias source hands its contents over first
@@ -14277,8 +14335,59 @@ static CsProg *compute_program(NvnProgram *np) {
     return cp;
 }
 
+static CsProg *compute_program_with_revz(NvnProgram *np, uint32_t revz_mask) {
+    if (!revz_mask) return compute_program(np);
+    NvnShaderStage *ss = &np->stages[5];
+    if (!ss->code_addr) return NULL;
+    uint64_t slot_key = ss->code_addr ^ (((uint64_t)revz_mask | (1ull << 32)) * 0x9E3779B97F4A7C15ull) ^ (1ull << 63);
+    VkObjectEntry *entry = vk_object_slot(&compute_cache, slot_key);
+    if (entry->object) return entry->object;
+    CsProg *cp = calloc(1, sizeof *cp);
+    cp->code_addr = ss->code_addr;
+    entry->object = cp;
+    for (int i = 0; i < 3; i++) {
+        cp->local[i] = ss->control ? *(const uint32_t *)(ss->control + 0x748 + 4 * i) : 1;
+        if (!cp->local[i]) cp->local[i] = 1;
+    }
+#ifdef __ANDROID__
+    MwTransCfg cfg;
+    trans_cfg_get(&cfg);
+    trans_cfg_apply(&cfg);
+#endif
+    ShaderKey k = {0};
+    k.glsl = 1;
+    k.revz_read_mask = revz_mask;
+#ifdef __ANDROID__
+    {   extern bool vk_driver_is_qualcomm(void);
+        k.gmem_linear_lookup = vk_driver_is_qualcomm();
+    }
+#endif
+    cp->si = maxwell_translate((const uint8_t *)(uintptr_t)(ss->code_addr + ss->code_skip),
+                               (ss->const_offset ? ss->const_offset : 0x10000) - ss->code_skip, STAGE_COMPUTE, &k);
+    cp->p.vi = cp->si;
+    if (!cp->si->msl) {
+        LOG("[compute] revz translate failed (mask %#x): %s (code %llx)\n",
+            revz_mask, cp->si->error, (unsigned long long)ss->code_addr);
+        atomic_store(&cp->p.state, 2);
+        return cp;
+    }
+    run_job_ex(build_compute, cp, true);
+    return cp;
+}
+
+typedef struct {
+    uint64_t code;
+    uint32_t cbuf_mask;
+    uint8_t valid, writes_w;
+    int8_t bank;
+    int16_t off;
+} RevzVsCache;
+static RevzVsCache g_revz_vs_cache[2048];
+
 // (vk_exec_reset) every compute program not still building freed, the index emptied
 static int compute_reset(void) {
+    memset(g_revz_vs_cache, 0, sizeof g_revz_vs_cache);
+    revz_stat_targets = revz_stat_vs_direct = revz_stat_vs_flip = revz_stat_fs_draws = revz_stat_cs_dispatches = 0;
     int n = 0;
     for (size_t i = 0; i < compute_cache.capacity; i++) {
         CsProg *cp = compute_cache.entries[i].object;
@@ -14448,6 +14557,59 @@ static void revz_probe_maybe_dump(uint64_t frame) {
     LOG("[revz-probe] SUMMARY END\n");
 }
 
+static bool revz_check_p23_rows(const float *r2, const float *r3, const float *p23s, int np23) {
+    float d3 = r3[0] * r3[0] + r3[1] * r3[1] + r3[2] * r3[2];
+    if (!(d3 > 1e-4f && d3 < 1e8f)) return false;
+    float a = -(r2[0] * r3[0] + r2[1] * r3[1] + r2[2] * r3[2]) / d3;
+    if (!(a > 1e-7f && a < 0.08f)) return false;
+    float rx = r2[0] + a * r3[0], ry = r2[1] + a * r3[1], rz = r2[2] + a * r3[2];
+    if (rx * rx + ry * ry + rz * rz >= 1e-4f * d3) return false;
+    float b = r2[3] + a * r3[3];
+    if (!isfinite(b)) return false;
+    for (int j = 0; j < np23; j++)
+        if (fabsf(b - p23s[j]) <= fabsf(p23s[j]) * 0.005f) return true;
+    return false;
+}
+
+static bool revz_mat_is_revz(const float *m, const float *p23s, int np23) {
+    if (revz_check_p23_rows(&m[8], &m[12], p23s, np23)) return true;
+    float cm_r2[4] = {m[2], m[6], m[10], m[14]};
+    float cm_r3[4] = {m[3], m[7], m[11], m[15]};
+    return revz_check_p23_rows(cm_r2, cm_r3, p23s, np23);
+}
+
+static bool revz_ubuf_has_revz_vp(RevzVsCache *vc, uint32_t cbuf_mask) {
+    extern int rt_totk_revz_active_p23s(float *out, int max_n);
+    float p23s[4];
+    int np23 = rt_totk_revz_active_p23s(p23s, 4);
+    if (np23 <= 0) return false;
+    if (vc && vc->bank >= 3 && vc->bank <= 11 && vc->off >= 0) {
+        const Range *hu = &st.ubuf[0][vc->bank - 3];
+        if (hu->addr && (uint64_t)vc->off + 64 <= hu->size) {
+            float m[16];
+            memcpy(m, (const uint8_t *)(uintptr_t)hu->addr + vc->off, sizeof m);
+            if (revz_mat_is_revz(m, p23s, np23)) return true;
+        }
+    }
+    if (!cbuf_mask) return false;
+    for (int k = 0; k < 9; k++) {
+        if (!((cbuf_mask >> (k + 3)) & 1)) continue;
+        const Range *u = &st.ubuf[0][k];
+        if (!u->addr || u->size < 64) continue;
+        uint32_t limit = (uint32_t)(u->size < 4096 ? u->size : 4096);
+        const uint8_t *base = (const uint8_t *)(uintptr_t)u->addr;
+        for (uint32_t off = 0; off + 64 <= limit; off += 16) {
+            float m[16];
+            memcpy(m, base + off, sizeof m);
+            if (revz_mat_is_revz(m, p23s, np23)) {
+                if (vc) { vc->bank = (int8_t)(k + 3); vc->off = (int16_t)off; }
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     snap_reason = "compute"; snapshots_invalidate(NULL);
     if (!st.program || !gx || !gy || !gz) return;
@@ -14469,6 +14631,21 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     if (cp && (menu_close_wait_active() || wait_cs)) wait_built_job(&cp->p.state, NULL, cp, cp->code_addr);
     else if (cp) wait_built_budget(&cp->p.state);  // (a skipped dispatch: lighting / particles missing that frame)
     if (!cp || atomic_load(&cp->p.state) != 1) { stat_skipped++; return; }
+    if (revz_on()) {
+        uint32_t cs_rm = 0;
+        for (int i = 0; i < cp->si->ntex && i < 32; i++) {
+            if (cp->si->tex[i].shadow) continue;
+            NvnTexture *t = shader_texture_object(5, &cp->si->tex[i]);
+            if (t && revz_tex_is_revz(t)) cs_rm |= (1u << i);
+        }
+        if (cs_rm) {
+            cp = compute_program_with_revz(st.program, cs_rm);
+            if (cp && (menu_close_wait_active() || wait_cs)) wait_built_job(&cp->p.state, NULL, cp, cp->code_addr);
+            else if (cp) wait_built_budget(&cp->p.state);
+            if (!cp || atomic_load(&cp->p.state) != 1) { stat_skipped++; return; }
+            revz_stat_cs_dispatches++;
+        }
+    }
     {   extern uint64_t nvn_watch_texaddr(void);  // (and the images it stores to)
         uint64_t wa = nvn_watch_texaddr();
         for (int i = 0; wa && i < cp->si->ntex; i++) {
@@ -14993,6 +15170,27 @@ static void draw_(CmdRec *r, bool indexed) {
         urg = kurg;
     }
     keep |= menu_close_wait_active();
+    bool rt_revz = revz_on() && st.rt.depth && revz_tex_is_revz(st.rt.depth);
+    RevzVsCache *revz_vc = NULL;
+    if (revz_on()) {
+        uint64_t vs_code_addr = st.program->stages[0].code_addr;
+        if (vs_code_addr) {
+            revz_vc = &g_revz_vs_cache[(vs_code_addr ^ (vs_code_addr >> 11)) & 2047];
+            if (revz_vc->code != vs_code_addr) {
+                memset(revz_vc, 0, sizeof *revz_vc);
+                revz_vc->code = vs_code_addr;
+                revz_vc->bank = -1;
+            }
+            if (rt_revz) {
+                if (revz_vc->valid) {
+                    if (revz_vc->writes_w == 0) vkey.revz_vs = 2;
+                    else vkey.revz_vs = revz_ubuf_has_revz_vp(revz_vc, revz_vc->cbuf_mask) ? 1 : 2;
+                } else {
+                    vkey.revz_vs = 1;
+                }
+            }
+        }
+    }
     Prog *pr = get_program(st.program, &vkey, &fkey, (keep || urg) && urgent_builds_on());  // (after keep: a waited-on program's jobs go first)
     if (pr && keep) wait_built_job(&pr->state, &pr->urgent, pr, pr->code[1]);
     else if (pr) wait_built_budget(&pr->state);
@@ -15140,6 +15338,61 @@ static void draw_(CmdRec *r, bool indexed) {
             frag_h[ti] = h;
             uint32_t tic = (uint32_t)(h & 0xFFFFF);
             frag_e[ti] = (h && tpool_ent && tic < tpool_cnt) ? (NvnTexEntry *)&tpool_ent[tic] : NULL;
+        }
+    }
+    if (revz_on()) {
+        if (revz_vc && pr->vi) {
+            revz_vc->cbuf_mask = pr->vi->cbuf_mask;
+            revz_vc->writes_w = pr->vi->writes_pos_w ? 1 : 0;
+            revz_vc->valid = 1;
+        }
+        if (!rt_revz && st.rt.depth && st.rt.depth->format == 0x34 && st.rt.depth->width >= 200 &&
+            revz_vc && revz_vc->writes_w && revz_ubuf_has_revz_vp(revz_vc, revz_vc->cbuf_mask)) {
+            NvnTexture *at = alias_read(st.rt.depth);
+            TexBackend *db = at->backend;
+            if (db && !db->is_revz) {
+                db->is_revz = true;
+                revz_stat_targets++;
+                LOG("[revz] target %p %ux%u fmt=0x34 dynamic is_revz=1 (vs=%llx)\n",
+                    (void *)at, at->width, at->height, (unsigned long long)revz_vc->code);
+            }
+            rt_revz = true;
+        }
+        uint8_t want_vs = 0;
+        if (rt_revz) {
+            if (pr->vi && !pr->vi->writes_pos_w) want_vs = 2;
+            else want_vs = (revz_vc && revz_ubuf_has_revz_vp(revz_vc, revz_vc->cbuf_mask)) ? 1 : 2;
+        }
+        bool want_rf = rt_revz && pr->fi && (pr->fi->writes_depth || pr->fi->reads_frag_z);
+        uint32_t want_rm = 0;
+        for (int ti = 0; ti < fntex && ti < 32; ti++) {
+            if (pr->fi->tex[ti].shadow) continue;
+            NvnTexture *t = frag_e[ti] ? frag_e[ti]->tex : NULL;
+            if (t && revz_tex_is_revz(t)) want_rm |= (1u << ti);
+        }
+        if (want_vs != pr->vkey.revz_vs || want_rf != pr->fkey.revz_frag || want_rm != pr->fkey.revz_read_mask) {
+            ShaderKey rvk = vkey, rfk = fkey;
+            rvk.revz_vs = want_vs;
+            rfk.fb_fetch_mask = pr->fkey.fb_fetch_mask;
+            memcpy(rfk.fb_fetch_att, pr->fkey.fb_fetch_att, sizeof rfk.fb_fetch_att);
+            rfk.revz_frag = want_rf;
+            rfk.revz_read_mask = want_rm;
+            Prog *rp = get_program(st.program, &rvk, &rfk, (keep || urg) && urgent_builds_on());
+            if (rp && keep) wait_built_job(&rp->state, &rp->urgent, rp, rp->code[1]);
+            else if (rp) wait_built_budget(&rp->state);
+            if (!rp || atomic_load(&rp->state) != 1) { stat_skipped++; skip_note("shader"); return; }
+            pr = rp;
+        }
+        if (want_vs == 1) revz_stat_vs_direct++;
+        else if (want_vs == 2) revz_stat_vs_flip++;
+        if (want_rf || want_rm) revz_stat_fs_draws++;
+        static bool logged_stats;
+        if (!logged_stats && revz_stat_vs_direct > 0 && renderer_present_count() >= 240) {
+            logged_stats = true;
+            LOG("[revz] stats: targets=%llu vs_direct=%llu vs_flip=%llu fs_revz=%llu cs_revz=%llu\n",
+                (unsigned long long)revz_stat_targets, (unsigned long long)revz_stat_vs_direct,
+                (unsigned long long)revz_stat_vs_flip, (unsigned long long)revz_stat_fs_draws,
+                (unsigned long long)revz_stat_cs_dispatches);
         }
     }
     {   // Widescreen: a menu's layout pane that shows a picture of the world (the blurred world behind the pause
@@ -15527,6 +15780,7 @@ static void draw_(CmdRec *r, bool indexed) {
     bool dt = st.ds[0] && !nodt && pass_depth;
     VkBool32 dw = dt && st.ds[1];
     VkCompareOp dop = dt ? compare_fn(st.ds[2]) : VK_COMPARE_OP_ALWAYS;
+    if (rt_revz) dop = revz_compare_op(dop);
     // EQUAL against a depth pre-pass written by a different vertex shader (foliage, trees) needs both shaders to land
     // on identical depths. They do since the translator stopped using unpackHalf2x16 (NVIDIA ran the half math after
     // it in fp16, differently per shader: black slashes in foliage). LARECOMP_VK_EQUAL_TOL=1 brings back the old
@@ -15535,7 +15789,7 @@ static void draw_(CmdRec *r, bool indexed) {
     static int tol = -1;
     if (tol < 0) tol = getenv("LARECOMP_VK_EQUAL_TOL") != NULL;
     bool equal_tol = dop == VK_COMPARE_OP_EQUAL && tol;
-    if (equal_tol) dop = VK_COMPARE_OP_LESS_OR_EQUAL;
+    if (equal_tol) dop = rt_revz ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_LESS_OR_EQUAL;
     bool sten = st.ds[3] && pass_stencil;
     uint32_t sface[2][7] = {{0}};  // per face: fail, pass, depth fail, compare, compare mask, write mask, reference
     if (sten) {
@@ -15826,7 +16080,8 @@ static void draw_(CmdRec *r, bool indexed) {
                 }
             }
         }
-        if (equal_tol) { f[1] -= 8; on = true; }  // (see the EQUAL comment above: a few depth ulps nearer)
+        if (rt_revz && on) { f[0] = -f[0]; f[1] = -f[1]; f[2] = -f[2]; }
+        if (equal_tol) { f[1] += rt_revz ? 8 : -8; on = true; }  // (see the EQUAL comment above: a few depth ulps nearer)
         if (g_vk.eds2 && ss_need(SS_DBE, ss.dbe == (VkBool32)on)) { ss.dbe = on; rpCmdSetDepthBiasEnable(cb, on); }
         if (ss_need(SS_DB, !memcmp(ss.db, f, sizeof f))) { memcpy(ss.db, f, sizeof f); rpCmdSetDepthBias(cb, f[1], f[2], f[0]); }
     }
@@ -15966,7 +16221,8 @@ static void draw_(CmdRec *r, bool indexed) {
         float k = widescreen_effect_stretch(g_cur_fs_hash);
         float vx = vp[0] * vp_sx + vp_ox, vw = vp[2] * vp_sx;
         if (k > 1.0f) { vx -= vw * (k - 1) / 2; vw *= k; }
-        set_viewport(vx, vp[1] * vp_sy + vp_oy, vw, vp[3] * vp_sy, zn, zf);
+        float vzn = rt_revz ? (1.0f - zf) : zn, vzf = rt_revz ? (1.0f - zn) : zf;
+        set_viewport(vx, vp[1] * vp_sy + vp_oy, vw, vp[3] * vp_sy, vzn, vzf);
         if (g_debug_frame) {
             VkRect2D sr = scissor_rect();
             LOG("[draw]   vp %.2f %.2f %.2f %.2f (stretch %.3f, fs hash %016llx) scissor %d %d %u %u | guest sc %d %d %d %d | pass %ux%u s %.4f %.4f\n",
@@ -16728,6 +16984,10 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
     dl_note("copy texture %ux%u f%#x -> %ux%u f%#x (%p -> %p)", st_->width, st_->height, st_->format, dt->width, dt->height,
             dt->format, (void *)st_, (void *)dt);
     TexBackend *s = vk_tex(st_, false), *d = vk_tex(dt, true);
+    if (revz_on() && st_->format == 0x34 && dt->format == 0x34 && d) {
+        TexBackend *sb = alias_read(st_)->backend;
+        d->is_revz = sb ? sb->is_revz : (s && s->is_revz);
+    }
     renderer_mark_gpu_owned(dt);
     if (renderer_texture_presented(dt) && st_->width == dt->width && st_->height == dt->height) renderer_texture_mark_presented(st_);
     renderer_texture_first_write(dt);
