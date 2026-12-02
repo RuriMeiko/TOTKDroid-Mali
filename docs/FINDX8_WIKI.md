@@ -585,6 +585,17 @@ Người dùng chơi 8 phút (video `android/out/pr5test/userrec1/all.mp4`, log 
   - ⇒ **Lỗi tệ hơn khi render thread chậm hơn.** Rất khớp với một race **phía CPU**: luồng game (sync lag) đi trước và ghi mesh/ma trận mới vào RAM khách, trong khi render thread hoặc GPU còn chưa đọc xong dữ liệu của khung cũ. Render thread chậm thì cửa sổ race rộng ra.
   - Bước kế đề xuất: `SYNC_LAG=0` + `VK_ASYNC=0` + `SYNC_ALL=1` cùng lúc, trên cờ mặc định (không FULL_SYNC), để game không được chạy trước GPU.
 
+- **Lỗi B (z-fighting đảo xa): rà code trước lượt chốt (2026-12-02).**
+  - `maxwell/translate.c:3492`: VS đã xuất **`invariant gl_Position; precise gl_Position;`** cho mọi shader.
+  - Đổi depth ở `translate.c:3561`, chạy cuối VS: `gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;`. `precise` phủ luôn phép này. Đây là công thức chuẩn và không có `-1`/`+1` thừa.
+  - Depth bias (`exec.c` ~15572): NVN `SetPolygonOffsetClamp(factor, units, clamp)` → `r->f = {slope, units, clamp}` → `vkCmdSetDepthBias(constant = units, clamp, slope = factor)`. **Đúng thứ tự.** Riêng dòng log `[depthbias]` in nhãn slope/clamp bị tráo (chỉ là hiển thị). Đơn vị `units` cho D32F theo Vulkan và GL/NVN như nhau (2^(e−23)). Probe cũ đo được bias của 0x34 = 0.
+  - `depthClampEnable` map thẳng từ `nvnCommandBufferSetDepthClamp`. ⇒ Không thấy lệch chuẩn NVN, nên **không có bản sửa `invariant`/`depthBias` nào để áp**.
+  - **Reversed-Z, ước lượng độ lớn:**
+    - Đảo bằng shader `(w − z)/2` **không tăng độ chính xác**. Sai số đã nằm sẵn trong `z_clip` fp32 do ma trận của game tính ra (|w − z| ≈ 2n bị triệt tiêu: sai số tuyệt đối vẫn ~2⁻²⁴, như Z thường).
+    - Muốn có lợi thật thì phải **đổi chính ma trận chiếu của game** (hook ở `main+0x628c20` đã có chỗ dựng lại P/invP/cbuf0), rồi đảo mọi phép so sánh depth (LESS↔GREATER), giá trị clear 1↔0, depth bounds, và mọi shader đọc depth 0x34. Những shader đọc depth gồm: deferred lighting (dựng lại vị trí), SSAO, sương mù/khí quyển, DOF, SSR, nước/khúc xạ, soft particle (rất nhiều material), decal, pass linear-depth nửa độ phân giải, HiZ/occlusion compute, và 2 lần copy depth mỗi khung.
+    - Shader nào tuyến tính hoá depth bằng invP thì tự đúng. Shader nào dùng hằng near/far thì sai. ⇒ Ước lượng **hàng chục shader / hàng trăm biến thể material**. Rất rủi ro.
+- **Lượt chốt Lỗi B (`pr5test/nearcut1`, v81nc):** `NEAR_SKY=1.5, NEAR_CUT_LO=3.5, NEAR_CUT_HI=4.0, NEAR_LOG=1`. Không quay video.
+
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
 2. **Cập nhật `docs/FINDX8_WIKI.md` NGAY SAU mỗi đợt sửa code hoặc thí nghiệm A/B** (kể cả khi thất bại/revert: ghi rõ file/địa chỉ, số đo trước/sau, Pros/Cons, lý do bỏ).
