@@ -576,6 +576,15 @@ Người dùng chơi 8 phút (video `android/out/pr5test/userrec1/all.mp4`, log 
       - `SYNC_LAG=0` và `VK_ASYNC=0` mới chỉ được thử **riêng lẻ**, chưa bao giờ thử cùng nhau. Có thể thêm `LARECOMP_SYNC_ALL=1` (chờ toàn bộ việc đã submit).
     - `CMD_COPY_BUFFER_TO_BUFFER` (~17583): trên Mali mặc định là `mali_gpu_buffer_copy`, copy trên GPU vào slot gres, còn RAM khách ở `dst` chỉ được cập nhật sau. Draw đọc `dst` qua `gres_vertex` thì đúng. Còn đường nào đọc thẳng RAM CPU (const cache, copy cbuf) thì dựa vào `guest_copy_invalidate`. Lượt này đã tắt hẳn GPU bufcopy để loại trừ.
 
+  - **Kết quả lượt (a)+(b) (`sync1`): Lỗi A VẪN CÒN, còn NẶNG HƠN.** 0 skipped suốt lượt.
+    - Video `sy1_01` khung 4160 (stamp f=4058) và 4970 (f=4868); `sy1_02` khung 76 (f=4985) và 103 (f=5012).
+    - Có những khung trong đó cả nền trời/biển mây bị thay bằng một mặt phẳng xanh/nâu khổng lồ. Có khung một vách tối phẳng chiếm nửa màn hình. Có khung cả bầu trời thành màu xanh ngọc phẳng.
+    - Ảnh: `sync1/flk_sy1_01.png`, `flk_sy1_02.png`.
+  - Các khung hỏng nặng nhất đều rơi vào lúc rơi tự do với fps tụt 10,8–15,9: cửa sổ khung 4872–5050, khung dài nhất 123–187 ms, compile 30–72. Lý do là barrier toàn phần cộng thêm việc copy mọi thứ bằng CPU.
+  - ⇒ **Loại trừ hazard GPU↔GPU** (barrier đầy đủ quanh mọi pass/dispatch/transfer không giúp gì), **loại trừ các cache/reuse** (vcache, BDA heap, gres, GPU bufcopy, gcopy, const memo).
+  - ⇒ **Lỗi tệ hơn khi render thread chậm hơn.** Rất khớp với một race **phía CPU**: luồng game (sync lag) đi trước và ghi mesh/ma trận mới vào RAM khách, trong khi render thread hoặc GPU còn chưa đọc xong dữ liệu của khung cũ. Render thread chậm thì cửa sổ race rộng ra.
+  - Bước kế đề xuất: `SYNC_LAG=0` + `VK_ASYNC=0` + `SYNC_ALL=1` cùng lúc, trên cờ mặc định (không FULL_SYNC), để game không được chạy trước GPU.
+
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
 2. **Cập nhật `docs/FINDX8_WIKI.md` NGAY SAU mỗi đợt sửa code hoặc thí nghiệm A/B** (kể cả khi thất bại/revert: ghi rõ file/địa chỉ, số đo trước/sau, Pros/Cons, lý do bỏ).
