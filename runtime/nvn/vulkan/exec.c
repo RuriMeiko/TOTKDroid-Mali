@@ -2896,6 +2896,15 @@ const char *renderer_stats(void) {
              (unsigned long long)stat_dispatches, (unsigned long long)stat_dchained, (unsigned long long)stat_flushes, (double)stat_wait_ns / 1e6,
              atomic_exchange(&stat_compiles, 0), (double)stat_build_wait_ns / 1e6, (unsigned long long)stat_aot_hits, (unsigned long long)stat_aot_progs, (unsigned long long)stat_aot_cs, (unsigned long long)stat_feedback_copies, (unsigned long long)stat_feedback_reads, (unsigned long long)stat_inplace_breaks, (unsigned long long)stat_store_none, (unsigned long long)stat_vrs_draws, (double)stat_upload_bytes / 1048576.0,
              (unsigned long long)stat_pipe_binds, (unsigned long long)stat_set_binds);
+    {   extern uint64_t vk_full_sync_count(void);  // (LARECOMP_FULL_SYNC: barriers since the last line)
+        static uint64_t fs_last;
+        uint64_t fs = vk_full_sync_count();
+        if (fs) {
+            size_t l = strlen(stats_text);
+            snprintf(stats_text + l, sizeof stats_text - l, ", fullsync %llu", (unsigned long long)(fs - fs_last));
+            fs_last = fs;
+        }
+    }
     stat_feedback_copies = stat_feedback_reads = stat_inplace_breaks = stat_store_none = stat_vrs_draws = stat_aot_hits = stat_aot_progs = stat_aot_cs = stat_upload_bytes = stat_build_wait_ns = stat_pipe_binds = stat_set_binds = 0;
     if (g_break_hist_n > 0) {
         LOG("[breaks] %d entries:\n", g_break_hist_n);
@@ -12849,6 +12858,7 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
     if (vc_on < 0) {
         const char *e = getenv("LARECOMP_VK_VCACHE");
         vc_on = !e || atoi(e) != 0;
+        if (!vc_on) LOG("[vk] vertex cache off (LARECOMP_VK_VCACHE=0)\n");
         if (vc_on && !pt_init()) {
             LOG("[vk] vertex cache off: no page write tracking\n");
             vc_on = 0;

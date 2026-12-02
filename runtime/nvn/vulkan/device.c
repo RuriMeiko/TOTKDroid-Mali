@@ -304,6 +304,72 @@ static VKAPI_ATTR void VKAPI_CALL eds_stencil_op(VkCommandBuffer cb, VkStencilFa
     (void)cb, (void)f, (void)a, (void)b, (void)c, (void)d;
 }
 
+// ---- LARECOMP_FULL_SYNC=1 (diagnosis, 2026-12-02: the sky-dive 1-frame wrong geometry): a full memory barrier
+// (ALL_COMMANDS -> ALL_COMMANDS, MEMORY_WRITE -> MEMORY_READ | MEMORY_WRITE, sync2) before every render pass begin,
+// and before and after every dispatch and every transfer command (copy / fill / update / blit / resolve / clear) - in
+// front of volk's pointers, so every caller gets it. Rules out any GPU-GPU hazard inside a command buffer.
+static PFN_vkCmdPipelineBarrier2 fs_barrier;
+static uint64_t fs_count;
+static inline void fs_bar(VkCommandBuffer cb) {
+    VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    fs_barrier(cb, &di);
+    fs_count++;
+}
+#define FS_WRAP_BOTH(name, params, args) \
+    static PFN_##name fs_real_##name; \
+    static VKAPI_ATTR void VKAPI_CALL fs_##name params { fs_bar(cb); fs_real_##name args; fs_bar(cb); }
+#define FS_WRAP_BEFORE(name, params, args) \
+    static PFN_##name fs_real_##name; \
+    static VKAPI_ATTR void VKAPI_CALL fs_##name params { fs_bar(cb); fs_real_##name args; }
+FS_WRAP_BOTH(vkCmdCopyBuffer, (VkCommandBuffer cb, VkBuffer s, VkBuffer d, uint32_t n, const VkBufferCopy *r), (cb, s, d, n, r))
+FS_WRAP_BOTH(vkCmdCopyBuffer2, (VkCommandBuffer cb, const VkCopyBufferInfo2 *i), (cb, i))
+FS_WRAP_BOTH(vkCmdFillBuffer, (VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkDeviceSize s, uint32_t v), (cb, b, o, s, v))
+FS_WRAP_BOTH(vkCmdUpdateBuffer, (VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkDeviceSize s, const void *p), (cb, b, o, s, p))
+FS_WRAP_BOTH(vkCmdCopyImage, (VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t n,
+             const VkImageCopy *r), (cb, s, sl, d, dl, n, r))
+FS_WRAP_BOTH(vkCmdCopyImage2, (VkCommandBuffer cb, const VkCopyImageInfo2 *i), (cb, i))
+FS_WRAP_BOTH(vkCmdCopyBufferToImage, (VkCommandBuffer cb, VkBuffer s, VkImage d, VkImageLayout dl, uint32_t n,
+             const VkBufferImageCopy *r), (cb, s, d, dl, n, r))
+FS_WRAP_BOTH(vkCmdCopyBufferToImage2, (VkCommandBuffer cb, const VkCopyBufferToImageInfo2 *i), (cb, i))
+FS_WRAP_BOTH(vkCmdCopyImageToBuffer, (VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkBuffer d, uint32_t n,
+             const VkBufferImageCopy *r), (cb, s, sl, d, n, r))
+FS_WRAP_BOTH(vkCmdCopyImageToBuffer2, (VkCommandBuffer cb, const VkCopyImageToBufferInfo2 *i), (cb, i))
+FS_WRAP_BOTH(vkCmdBlitImage, (VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t n,
+             const VkImageBlit *r, VkFilter f), (cb, s, sl, d, dl, n, r, f))
+FS_WRAP_BOTH(vkCmdBlitImage2, (VkCommandBuffer cb, const VkBlitImageInfo2 *i), (cb, i))
+FS_WRAP_BOTH(vkCmdResolveImage, (VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t n,
+             const VkImageResolve *r), (cb, s, sl, d, dl, n, r))
+FS_WRAP_BOTH(vkCmdClearColorImage, (VkCommandBuffer cb, VkImage im, VkImageLayout l, const VkClearColorValue *c, uint32_t n,
+             const VkImageSubresourceRange *r), (cb, im, l, c, n, r))
+FS_WRAP_BOTH(vkCmdClearDepthStencilImage, (VkCommandBuffer cb, VkImage im, VkImageLayout l, const VkClearDepthStencilValue *c,
+             uint32_t n, const VkImageSubresourceRange *r), (cb, im, l, c, n, r))
+FS_WRAP_BOTH(vkCmdDispatch, (VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z), (cb, x, y, z))
+FS_WRAP_BOTH(vkCmdDispatchIndirect, (VkCommandBuffer cb, VkBuffer b, VkDeviceSize o), (cb, b, o))
+FS_WRAP_BOTH(vkCmdDispatchBase, (VkCommandBuffer cb, uint32_t bx, uint32_t by, uint32_t bz, uint32_t x, uint32_t y, uint32_t z),
+             (cb, bx, by, bz, x, y, z))
+FS_WRAP_BEFORE(vkCmdBeginRenderPass, (VkCommandBuffer cb, const VkRenderPassBeginInfo *i, VkSubpassContents c), (cb, i, c))
+FS_WRAP_BEFORE(vkCmdBeginRenderPass2, (VkCommandBuffer cb, const VkRenderPassBeginInfo *i, const VkSubpassBeginInfo *s), (cb, i, s))
+FS_WRAP_BEFORE(vkCmdBeginRendering, (VkCommandBuffer cb, const VkRenderingInfo *i), (cb, i))
+#define FS_FUNCS(X) X(vkCmdCopyBuffer) X(vkCmdCopyBuffer2) X(vkCmdFillBuffer) X(vkCmdUpdateBuffer) X(vkCmdCopyImage) \
+    X(vkCmdCopyImage2) X(vkCmdCopyBufferToImage) X(vkCmdCopyBufferToImage2) X(vkCmdCopyImageToBuffer) \
+    X(vkCmdCopyImageToBuffer2) X(vkCmdBlitImage) X(vkCmdBlitImage2) X(vkCmdResolveImage) X(vkCmdClearColorImage) \
+    X(vkCmdClearDepthStencilImage) X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdDispatchBase) \
+    X(vkCmdBeginRenderPass) X(vkCmdBeginRenderPass2) X(vkCmdBeginRendering)
+uint64_t vk_full_sync_count(void) { return fs_count; }
+static void vk_full_sync_install(void) {
+    const char *e = getenv("LARECOMP_FULL_SYNC");
+    if (!e || !atoi(e) || fs_barrier || !vkCmdPipelineBarrier2) return;
+    fs_barrier = vkCmdPipelineBarrier2;
+    int n = 0;
+#define FS_SAVE(f) if (f) { fs_real_##f = f; f = fs_##f; n++; }
+    FS_FUNCS(FS_SAVE)
+#undef FS_SAVE
+    LOG("[vk] LARECOMP_FULL_SYNC: full memory barrier around %d command kinds (pass begins, dispatches, transfers)\n", n);
+}
+
 static void compat_aliases(void) {  // (after volkLoadDevice)
     if (g_vk.api < VK_API_VERSION_1_3) {
         vkCmdBeginRendering = vkCmdBeginRenderingKHR;
@@ -1064,6 +1130,7 @@ static void create_device(void) {
         g_vk.dyn_vtx_input = false;
         LOG("[vk-cap] dynamic vertex input disabled: vkCmdSetVertexInputEXT missing from driver\n");
     }
+    vk_full_sync_install();  // (LARECOMP_FULL_SYNC: diagnosis)
     vk_rp_install();  // (LARECOMP_VK_REPLAY: the draws' recording on a thread of its own - replay.h)
     LOG("[vk] Vulkan %u.%u device, %u extensions\n", VK_API_VERSION_MAJOR(g_vk.api), VK_API_VERSION_MINOR(g_vk.api), n_ext);
     LOG("[vk-cap] raster-order %d/%d/%d (use %d), local-read %d, comp-ctrl %d, astc-unorm8 %d, store-none %d, vrs %d, dyn-vtx %d, fp16 %d\n",

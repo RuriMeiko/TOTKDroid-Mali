@@ -554,6 +554,28 @@ Người dùng chơi 8 phút (video `android/out/pr5test/userrec1/all.mp4`, log 
   - Ghi chú công cụ: lượt này video quay **ngang** 2760x1256 (game toàn màn hình). Stamp nằm ở (0,0), mỗi ô 32 px → `scratchpad/stampsL.py`; bigflk3 dùng `CROP=crop=2760:1180:0:40`.
   - Bước kế (theo kế hoạch người dùng): (a) build thử chèn full `vkCmdPipelineBarrier` ALL_COMMANDS→ALL_COMMANDS (MEMORY_WRITE → MEMORY_READ|WRITE) trước mỗi begin_pass/dispatch_compute; (b) tắt đồng thời `MALI_BDA_HEAP=0` + `VK_VCACHE=0`.
 
+- **Lượt (a)+(b) gộp (`pr5test/sync1`, build `android/out/libmain-v81sync.so` MD5 `1199542fef3f4a32914bcb669b7f5a59`; cờ trong `sync1/env.txt`).**
+  - (a) **`LARECOMP_FULL_SYNC=1`** (mới, `device.c` `vk_full_sync_install`): đặt wrapper trước con trỏ volk cho 21 loại lệnh. Có full barrier sync2 (`ALL_COMMANDS→ALL_COMMANDS`, `MEMORY_WRITE → MEMORY_READ|MEMORY_WRITE`):
+    - **trước và sau** mọi copy/fill/update buffer, copy/blit/resolve/clear image và dispatch (cả các bản `*2`, `DispatchIndirect`, `DispatchBase`);
+    - **trước** mọi `BeginRenderPass(2)` và `BeginRendering`.
+    - Dòng `[vk] t=` có thêm `fullsync <n>`. Lúc chạy: ~19 600 barrier / 2 s, vẫn 30,4 fps.
+  - (b) `MALI_BDA_HEAP=0` + `VK_VCACHE=0`. Log mới xác nhận cả hai: `[main] Mali BDA heap off`, `[vk] vertex cache off (LARECOMP_VK_VCACHE=0)`.
+  - Rà thêm các đường cache/reuse khác cho vertex/index/SSBO/staging trong `exec.c`, và tắt luôn trong lượt này:
+    - `VK_NO_GRES_VTX=1`: vertex đọc từ slot GPU-resident.
+    - `VK_GPU_BUFCOPY=0` + `MALI_GPU_BUFCOPY=0`: CopyBufferToBuffer chạy trên GPU vào slot gres, còn RAM khách chỉ được cập nhật sau.
+    - `GCOPY_REUSE=0` + `GCOPY_MEMO=0`: tái dùng bản copy global memory (SSBO).
+    - `VK_CONST_MEMO=0` + `VK_PERSIST_CONST=0`: cache constant buffer.
+    - `VK_UBO_CACHE` mặc định đã tắt.
+    - Index/vertex đi qua `guest_direct`; Mali không import heap nên vốn đã copy.
+  - 0 skipped (`PIPE_WAIT_MS=100000`).
+  - Ghi chú: lúc build mình lỡ ghi đè `android/out/libmain-v81fs.so` (bản chẩn đoán frame stamp cũ, đã lỗi thời).
+  - **Rà code nghi phạm dự phòng:**
+    - `CMD_REPORT_COUNTER` (`exec.c` ~17506): CPU ghi 16 byte (giá trị + timestamp) vào đích báo cáo của game ngay lúc render thread xử lý lệnh, trước khi GPU chạy (mode 2 ghi đè timestamp sau, ở `cq_resolve`). Chỉ ghi đúng 16 byte vào buffer báo cáo. Đích không phải RAM khách thì bỏ qua. ⇒ Không thể đè lên mesh hay ma trận. Tác động duy nhất là giá trị đến sớm, có thể làm sai frame pacing hoặc dynamic resolution.
+    - `nvnQueueFenceSync` / `CMD_FENCE_SYNC`: fence được đánh dấu `signaled=1` ngay khi game gọi, gắn seq submission. `nvnSyncWait` có chờ, nhưng **sync lag mặc định cho game chạy trước 1 khung**; với `VK_ASYNC`, nó chờ render thread chứ không chờ GPU.
+      - **Nghi phạm mạnh nhất còn lại:** render thread copy RAM khách (vertex/cbuf, vì Mali không import heap) *lúc ghi lệnh*. Nếu game đã được thả qua SyncWait và luồng streaming ghi mesh/ma trận mới vào vùng đó trong khi render thread còn đang khựng (203 ms build pipeline), thì khung cũ sẽ đọc phải dữ liệu mới hoặc dở dang.
+      - `SYNC_LAG=0` và `VK_ASYNC=0` mới chỉ được thử **riêng lẻ**, chưa bao giờ thử cùng nhau. Có thể thêm `LARECOMP_SYNC_ALL=1` (chờ toàn bộ việc đã submit).
+    - `CMD_COPY_BUFFER_TO_BUFFER` (~17583): trên Mali mặc định là `mali_gpu_buffer_copy`, copy trên GPU vào slot gres, còn RAM khách ở `dst` chỉ được cập nhật sau. Draw đọc `dst` qua `gres_vertex` thì đúng. Còn đường nào đọc thẳng RAM CPU (const cache, copy cbuf) thì dựa vào `guest_copy_invalidate`. Lượt này đã tắt hẳn GPU bufcopy để loại trừ.
+
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
 2. **Cập nhật `docs/FINDX8_WIKI.md` NGAY SAU mỗi đợt sửa code hoặc thí nghiệm A/B** (kể cả khi thất bại/revert: ghi rõ file/địa chỉ, số đo trước/sau, Pros/Cons, lý do bỏ).

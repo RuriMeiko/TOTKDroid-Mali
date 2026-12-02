@@ -250,6 +250,7 @@ static void boot(const char *root) {
     static bool fallback_reserved;
     const char *ahb_mode = getenv("LARECOMP_VK_MEMFD_AHB");
     bool want_block_heap = env_flag("LARECOMP_VK_MEMFD", false) && ahb_mode && atoi(ahb_mode) == 3;
+    if (!android_want_mali_bda()) LOG("[main] Mali BDA heap off (LARECOMP_MALI_BDA_HEAP=0 or not a G925)\n");
     if (android_want_mali_bda() && !want_block_heap) {
         extern bool vk_prealloc_mali_heap(uint64_t *base_out, uint64_t *size_out);
         uint64_t hb = 0, hs = 0;
