@@ -504,7 +504,13 @@ Người dùng chơi 8 phút (video `android/out/pr5test/userrec1/all.mp4`, log 
   - Ở f=2593–2603, game tự đổi số draw của cặp shader `vs=…24251fc00` / `…242a66000` (cùng 1 draw `…242542e00`) theo nhịp **11 → 8 → 11 → 11 → 8 → 11 → 11 → 8 → 10 → 8 → 10 → 8**, rồi ổn định ở 8.
   - ⇒ Có một loại nháy **do chính game quyết định không vẽ** 3 vật trong từng khung lẻ. Đây không phải lỗi "cùng draw mà kết quả sai".
   - Nghi: phản hồi hiển thị từ GPU mà game đọc lại (query hoặc buffer kết quả culling do compute ghi) bị trễ hoặc cũ trong emulator, nên quyết định LOD/culling lật qua lật lại; fps càng thấp thì càng nặng. `SAMPLES_PASSED` trả "thấy" nên nếu có thì là đường khác.
-  - Hướng tiếp: xác định 3 vật đó (dump riêng các draw của 2 shader này) và tìm vùng nhớ GPU→CPU mà game dùng để quyết định.
+  - **`LARECOMP_DRAWSIG_VS` (`pr5test/ds2`)**:
+    - Địa chỉ shader giữ nguyên giữa các lần chạy. Có 16 khung mà số draw của chúng tụt trong 1 khung.
+    - `c3` (64 B) là view-projection dùng chung. `c4` (256 B) là dữ liệu riêng từng vật: `xyz` + bán kính.
+    - Vật bị mất trong khung lẻ: nhóm 3 vật ở khoảng (260, 1473, 1598), bán kính ~1,6 và **tăng đều mỗi khung** (1,604 → 1,617 → … → 1,69). Đó là hiệu ứng nhỏ đang lớn dần (particle/khói/mây con), vẽ vào pass trong suốt nửa độ phân giải. **Không phải đảo.**
+    - Các vật còn lại trong cùng danh sách ở (775, 1686, 1264) bán kính 9,4 và (243, 1471, 1567) bán kính 1,9.
+    - ⇒ Nhiều khả năng đây là LOD/culling particle của chính game, chưa chắc là thứ người dùng thấy.
+  - Hướng tiếp: `LARECOMP_SKIP_VS=24251fc00:242a66000` (bỏ hẳn 2 shader này). Nếu đảo xa vẫn nháy thì loại 2 không phải nguồn.
 
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.

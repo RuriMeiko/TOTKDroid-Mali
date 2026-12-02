@@ -14651,7 +14651,21 @@ static uint64_t ds_hash(uint64_t addr, uint64_t size) {
     for (uint64_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
     return h;
 }
-static void drawsig(Prog *pr, CmdRec *r, bool indexed) {
+static bool vs_listed(const char *list, uint64_t vs) {  // (hex code addresses, ':' or ',' between them)
+    for (const char *q = list; q && *q;) {
+        unsigned long long a = strtoull(q, NULL, 16);
+        if (a && a == vs) return true;
+        q = strpbrk(q, ",:");
+        if (q) q++;
+    }
+    return false;
+}
+// (diagnosis) LARECOMP_SKIP_VS=<hex>[:<hex>...]: draws with those vertex shaders (code address) are skipped - to see what
+// they draw by its absence. LARECOMP_DRAWSIG_VS=<hex>[:...]: drawsig also writes their vertex-stage cbufs' first 48 floats
+static bool drawsig(Prog *pr, CmdRec *r, bool indexed) {
+    static const char *skip = (const char *)1;
+    if (skip == (const char *)1) skip = getenv("LARECOMP_SKIP_VS");
+    if (skip && st.program && vs_listed(skip, st.program->stages[0].code_addr)) { stat_skipped++; return true; }
     static int on = -1;
     static FILE *fp;
     static const char *wh;
@@ -14666,9 +14680,9 @@ static void drawsig(Prog *pr, CmdRec *r, bool indexed) {
             LOG("[drawsig] %s: %s\n", path, fp ? "writing" : "failed");
         }
     }
-    if (!on) return;
+    if (!on) return false;
     const NvnTexture *t0 = st.rt.ncolor && st.rt.color[0] ? st.rt.color[0] : st.rt.depth;
-    if (!t0) return;
+    if (!t0) return false;
     bool m = false;
     for (const char *q = wh; q && *q && !m;) {
         unsigned mw = 0, mh = 0;
@@ -14676,7 +14690,7 @@ static void drawsig(Prog *pr, CmdRec *r, bool indexed) {
         q = strpbrk(q, ",:");
         if (q) q++;
     }
-    if (!m) return;
+    if (!m) return false;
     static uint64_t last_f = ~0ull;
     uint64_t f = renderer_present_count();
     if (f != last_f) { if (last_f != ~0ull) fflush(fp); last_f = f; }
@@ -14699,7 +14713,17 @@ static void drawsig(Prog *pr, CmdRec *r, bool indexed) {
         if (st.sbuf[0][k].addr)
             fprintf(fp, " s%d=%llx/%llu/%016llx", k, (unsigned long long)st.sbuf[0][k].addr,
                     (unsigned long long)st.sbuf[0][k].size, (unsigned long long)ds_hash(st.sbuf[0][k].addr, st.sbuf[0][k].size));
+    static const char *dvs = (const char *)1;
+    if (dvs == (const char *)1) dvs = getenv("LARECOMP_DRAWSIG_VS");
+    if (dvs && vs_listed(dvs, st.program->stages[0].code_addr))
+        for (int c = 3; c < 18; c++) {
+            if (!((pr->vi->cbuf_mask >> c) & 1) || !st.ubuf[0][c - 3].addr) continue;
+            const float *u = (const float *)(uintptr_t)st.ubuf[0][c - 3].addr;
+            fprintf(fp, " |c%d", c);
+            for (int k = 0; k < 48 && k * 4 < (int)st.ubuf[0][c - 3].size; k++) fprintf(fp, " %.6g", u[k]);
+        }
     fputc('\n', fp);
+    return false;
 }
 static void draw_(CmdRec *r, bool indexed) {
     fd_note(0, 0);
@@ -15030,7 +15054,7 @@ static void draw_(CmdRec *r, bool indexed) {
         extern void widescreen_scene_ubo(const float *u, uint64_t size);  // (the camera's view-projection)
         if (st.ubuf[0][5].addr) widescreen_scene_ubo((const float *)(uintptr_t)st.ubuf[0][5].addr, st.ubuf[0][5].size);
     }
-    drawsig(pr, r, indexed);
+    if (drawsig(pr, r, indexed)) return;
     if (g_debug_frame) debug_draw(pr, r, indexed);
     rec_draw(pr);
     if (keep_screen_on() && st.rt.ncolor && st.rt.color[0] && !(st.color_state[0] & 1) && (st.channel_mask & 0xF) == 0xF &&
