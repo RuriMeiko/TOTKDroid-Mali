@@ -615,6 +615,14 @@ Người dùng chơi 8 phút (video `android/out/pr5test/userrec1/all.mp4`, log 
   - Cờ: `LARECOMP_NEAR_DIVE` (1,50; `0` tắt), `LARECOMP_NEAR_DIVE_LO/HI` (3,5/4,0), `LARECOMP_NEAR_DIVE_VY` (8). `LARECOMP_NEAR_LOG=1` in thêm `vy` và `fall` mỗi camera. Mọi cờ chẩn đoán (`FULL_SYNC`, `DRAWSIG_*`, `PASSDUMP_*`, `SKIP_VS`, `FRAME_STAMP`, `LOG_FRAMEDRAWS`) mặc định tắt.
   - Chưa kiểm trên máy (cần 1 lần chơi để xác nhận bằng mắt).
 
+- **Reversed-Z: dừng (2026-12-02, người dùng quyết định).** Bản near v82 đã đủ ổn định. Chi phí ước lượng (~600 dòng, 3–5 ngày, 4–8 lượt test, thêm 0,2–0,5 ms GPU) không đáng.
+  - Kết quả RE lưu lại để dùng sau (chi tiết ở nhánh `exp/reversed-z`, commit `2413c2b`):
+    - sead::Projection: ma trận CPU ở `+0x0c`, ma trận device (GPU) ở `+0x4c`, posture `+0x8c`, **`devZScale` ở `+0x90`, `devZOffset` ở `+0x94`**.
+    - Ma trận device: `hàng2' = devZScale·hàng2 + devZOffset·hàng3`.
+    - `doUpdateMatrix` @ `0x27d5438`, `doUpdateDeviceMatrix` @ `0x27d524c`, `getDeviceProjectionMatrix` @ `0x27d5014` (gọi `updateMatrixImpl` @ `0x6dfd64`). Bước cập nhật device còn được inline ở `0x98a4c`, `0xc4808`, `0x5e87c4`, `0x64a7a8`, `0x6dfe40`.
+    - ⇒ Ghi `−0,5 / +0,5` vào `+0x90/+0x94` của camera chính sẽ cho Reversed-Z [1,0] chỉ trên ma trận GPU, không đụng culling CPU.
+    - **Chưa xác nhận:** UBO camera của cảnh và invP lấy từ ma trận nào.
+
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
 2. **Cập nhật `docs/FINDX8_WIKI.md` NGAY SAU mỗi đợt sửa code hoặc thí nghiệm A/B** (kể cả khi thất bại/revert: ghi rõ file/địa chỉ, số đo trước/sau, Pros/Cons, lý do bỏ).
