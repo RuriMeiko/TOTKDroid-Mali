@@ -542,6 +542,18 @@ Người dùng chơi 8 phút (video `android/out/pr5test/userrec1/all.mp4`, log 
   - **Định dạng depth chính:** D32F (xem đính chính ở trên).
   - Cần thêm (lần sau mở game): dump depth dạng float thô (32 bit) cho PASSDUMP thì mới trả lời được câu hỏi khối đa giác có trong depth không.
 
+- **Bước 2: lượt "safe nuke" (`pr5test/nuke1`, build v81nc, cờ đầy đủ trong `nuke1/env.txt`).**
+  - Cờ: `NO_DYNAMIC_RENDERING=0`, `VK_STORE_NONE=0`, `VK_LOAD_DONT_CARE=0`, `VK_DISCARD_DONT_CARE=0`, `VK_FB_FETCH=0`, `VK_SELECTIVE_ROAA=0`, **`VK_RASTER_ORDER=0`**, `DET_WITH_FBFETCH=0`, `FEEDBACK_COPY=1`, `UBO_RING_DIRECT=0`, `VK_GCOPY_LIST=0`, `FP16_ALU=0`, `VK_D24=0`, `TEX_DYN_EVERY=1` (tắt texcalm), `SET_MEMO=0`, `VK_DYN_VTX=0`, `PIPE_WAIT_MS=100000`, `FRAME_STAMP=1`.
+  - **Lưu ý:** `VK_SELECTIVE_ROAA=0` **không** tắt ROAA, mà bật ROAA cho mọi pipeline có color (`exec.c:6047`). Cờ tắt hẳn là `LARECOMP_VK_RASTER_ORDER=0`; log xác nhận `raster-order … (use 0)`.
+  - Log: **0 skipped** suốt lượt chạy, 30,5 fps lúc đứng yên.
+  - **Kết quả: Lỗi A VẪN CÒN.**
+    - Video khung 3674 (stamp **f=3264**), ~2,5 s sau khi nhảy: một mặt phẳng xanh lá khổng lồ đè lên mây ở góc trái dưới trong đúng 1 khung. Cùng kiểu với khối đa giác pd3 f=2730.
+    - Ảnh: `nuke1/jump/f3264_bad_vs_next.png`, `strip_3674.png`.
+    - Cửa sổ thống kê chứa f=3264 (khung 3259–3303): khung dài nhất **203 ms**, compile 74→200 pipeline (chờ 414 ms), 0 skipped, upload 355 MB. Khung hỏng rơi đúng lúc đang tải vùng mới và build pipeline dồn dập.
+  - ⇒ Cụm tối ưu Mali (tile/render pass/ROAA/FB fetch/UBO ring/FP16/memo/dyn vertex/texcalm) **không phải nguồn** của Lỗi A. Không cần binary search.
+  - Ghi chú công cụ: lượt này video quay **ngang** 2760x1256 (game toàn màn hình). Stamp nằm ở (0,0), mỗi ô 32 px → `scratchpad/stampsL.py`; bigflk3 dùng `CROP=crop=2760:1180:0:40`.
+  - Bước kế (theo kế hoạch người dùng): (a) build thử chèn full `vkCmdPipelineBarrier` ALL_COMMANDS→ALL_COMMANDS (MEMORY_WRITE → MEMORY_READ|WRITE) trước mỗi begin_pass/dispatch_compute; (b) tắt đồng thời `MALI_BDA_HEAP=0` + `VK_VCACHE=0`.
+
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
 2. **Cập nhật `docs/FINDX8_WIKI.md` NGAY SAU mỗi đợt sửa code hoặc thí nghiệm A/B** (kể cả khi thất bại/revert: ghi rõ file/địa chỉ, số đo trước/sau, Pros/Cons, lý do bỏ).
