@@ -672,13 +672,15 @@ static int fix_game_fxaa(Cpu *c) {  // strb w9, [x0, #0x18c]
 // Switches: LARECOMP_NEAR_MIN=<m> (0: off, default 0.22), LARECOMP_NEAR_ZOOM=<m> (default 0.40),
 //           LARECOMP_NEAR_SCOPE=<m> (default 1.20), LARECOMP_NEAR_SKY=<m> (default 0.90),
 //           LARECOMP_NEAR_DIST_LO=<m> (default 2.40), LARECOMP_NEAR_DIST_HI=<m> (default 3.80),
-//           LARECOMP_NEAR_SKY_LO=<m> (default 5.00), LARECOMP_NEAR_SKY_HI=<m> (default 7.50).
+//           LARECOMP_NEAR_SKY_LO=<m> (default 5.00), LARECOMP_NEAR_SKY_HI=<m> (default 7.50),
+//           LARECOMP_NEAR_CUT_LO=<m> (default 5.50), LARECOMP_NEAR_CUT_HI=<m> (default 8.50): the cam_dist ramp
+//           inside cutscenes (the Room of Awakening sky dive counts as one, camera only 4-5 m from Link).
 bool rt_in_cutscene(void);   // nvn/objects.c
 bool widescreen_talk(void);  // hle/widescreen.c
 bool widescreen_in_scope(void);
 static int fix_near_plane_impl(Cpu *c) {
     static float near_far = -1.0f, near_zoom = -1.0f, near_scope = -1.0f, near_sky = -1.0f;
-    static float dist_lo = -1.0f, dist_hi = -1.0f, sky_lo = -1.0f, sky_hi = -1.0f;
+    static float dist_lo = -1.0f, dist_hi = -1.0f, sky_lo = -1.0f, sky_hi = -1.0f, cut_lo = -1.0f, cut_hi = -1.0f;
     if (near_far < 0.0f) {
         const char *e = getenv("LARECOMP_NEAR_MIN");
         near_far = e ? (float)atof(e) : 0.22f;
@@ -701,6 +703,11 @@ static int fix_near_plane_impl(Cpu *c) {
         const char *khi = getenv("LARECOMP_NEAR_SKY_HI");
         sky_hi = khi ? (float)atof(khi) : 7.50f;
         if (sky_hi < sky_lo) sky_hi = sky_lo;
+        const char *clo = getenv("LARECOMP_NEAR_CUT_LO");
+        cut_lo = clo ? (float)atof(clo) : 5.50f;
+        const char *chi = getenv("LARECOMP_NEAR_CUT_HI");
+        cut_hi = chi ? (float)atof(chi) : 8.50f;
+        if (cut_hi <= cut_lo) cut_hi = cut_lo + 0.01f;
     }
     if (near_far <= 0.0f) return 0;
     float near_v, far_v, fovy;
@@ -734,8 +741,8 @@ static int fix_near_plane_impl(Cpu *c) {
         if (!isfinite(cam_dist) || cam_dist <= 0.05f || cam_dist > 500.0f) return 0;
         if (in_cut) {
             // Wide aerial/dive cutscenes (e.g. Opening Sky Dive): suppress distant island Z-fighting safely
-            if (cam_dist < 5.50f || far_v < 10000.0f || near_sky <= near_far) return 0;
-            float tk = (cam_dist >= 8.50f) ? 1.0f : (cam_dist - 5.50f) / 3.0f;
+            if (cam_dist < cut_lo || far_v < 10000.0f || near_sky <= near_far) return 0;
+            float tk = (cam_dist >= cut_hi) ? 1.0f : (cam_dist - cut_lo) / (cut_hi - cut_lo);
             tk = tk * tk * (3.0f - 2.0f * tk);
             target = near_v + (near_sky - near_v) * tk;
         } else {
