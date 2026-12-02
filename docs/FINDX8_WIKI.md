@@ -623,6 +623,18 @@ Người dùng chơi 8 phút (video `android/out/pr5test/userrec1/all.mp4`, log 
     - ⇒ Ghi `−0,5 / +0,5` vào `+0x90/+0x94` của camera chính sẽ cho Reversed-Z [1,0] chỉ trên ma trận GPU, không đụng culling CPU.
     - **Chưa xác nhận:** UBO camera của cảnh và invP lấy từ ma trận nào.
 
+- **Lỗi A: thu hẹp về race phía CPU (2026-12-02).**
+  - `race1` (v82, `SYNC_LAG=0 + VK_ASYNC=0 + SYNC_ALL=1`, 0 skipped):
+    - Dò video cả 3 đoạn **không thấy khung nào có vật bị đặt sai chỗ hay mặt phẳng khổng lồ**. Chỉ còn bọt nước, mưa, vòng sóng.
+    - Cái giá: fps trung bình 26,1 (115/248 cửa sổ dưới 25 fps).
+  - `skipnear1` (v82, `SKIP_VS=24251fc00:242a66000`, sync mặc định):
+    - Người dùng thấy cảnh rơi đỡ hẳn. Nhưng video vẫn có Lỗi A: khung **3890** và **3896** vẽ mesh rễ cây treo trong phòng nước Room of Awakening **lệch vị trí/biến dạng** đúng 1 khung; khung **4072** có một "que" tối chéo màn hình.
+    - ⇒ 2 shader bị SKIP_VS không phải nguồn Lỗi A. c4 của `24251fc00` trong `ds2` đều hợp lệ (5369 draw, bán kính 0,2–76,7 m ổn định).
+  - ⇒ Lỗi A = **mesh vẽ bằng ma trận/dữ liệu của khung khác trong 1 khung**. Mất khi CPU đồng bộ chặt, nặng hơn khi render thread chậm (`sync1`).
+    - Nghi: sync lag cho `nvnSyncWait` trả về sớm 1 khung. Game tưởng GPU xong nên ghi đè buffer ma trận/cbuf của khung trước, trong khi render thread (async) hoặc GPU chưa đọc xong.
+  - Đang bisect: lượt `lag0` chỉ có `SYNC_LAG=0`.
+  - Ghi chú công cụ: `rec_loop.sh` từng chạy vòng lặp tạo ~5000 file rỗng khi app đóng. Đã sửa: phần nào kết thúc dưới 5 s thì dừng vòng lặp.
+
 ### Quy tắc Bắt buộc cho Agent (`AGENTS.md` / `CLAUDE.md`)
 1. **Đọc `docs/FINDX8_WIKI.md` TRƯỚC khi dò mã nguồn hay thử tối ưu mới** để không lặp lại các hướng đã bác bỏ trong Mục C.
 2. **Cập nhật `docs/FINDX8_WIKI.md` NGAY SAU mỗi đợt sửa code hoặc thí nghiệm A/B** (kể cả khi thất bại/revert: ghi rõ file/địa chỉ, số đo trước/sau, Pros/Cons, lý do bỏ).
