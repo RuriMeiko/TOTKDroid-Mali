@@ -123,6 +123,8 @@ typedef struct {
     uint8_t extra[];
 } CmdRec;
 
+// Private trailer on an async copy of a vertex uniform bind. The guest record stays intact.
+enum { NVN_MODEL_SLOT = 4, NVN_MODEL_BLOCK_BYTES = 256 };
 enum {
     CMD_END = 0, CMD_JUMP, CMD_CALL,
     CMD_BIND_PROGRAM, CMD_BIND_BLEND, CMD_BIND_CHANNEL_MASK, CMD_BIND_COLOR, CMD_BIND_DEPTH_STENCIL,
@@ -151,6 +153,12 @@ void backend_execute(uint64_t handle);            // run a recorded command list
 void backend_present(NvnTexture *tex);            // show a texture in the window
 void backend_texture_destroyed(NvnTexture *tex);
 void backend_pool_written(uint64_t addr, uint64_t size);
+void backend_pool_finalize(uint64_t addr, uint64_t size);
+void backend_pool_invalidated(uint64_t addr, uint64_t size);
+
+// Game-thread input samples and the TOTK world clock use the same present index.
+float rt_world_step_for_trace(void);
+float input_replay_world_step(uint64_t frame);
 
 // Active NVN memory pool flag/range queries (runtime/nvn/objects.c)
 uint32_t nvn_pool_flags_at(uint64_t addr, uint64_t size);

@@ -1851,17 +1851,19 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         uint64_t mode_ns = 0;
         if (fm == 1) mode_ns = 29000000ull;  // ~13% headroom at cool tl==0 to avoid P4/P7 DVFS underclocking (tl>=2 relaxes to 33.3 ms)
         else if (fm == 3) mode_ns = 50000000ull;
-        else if (fm == 4) {
+        else if (game_30 && (fm == 0 || fm == 2 || fm == 4 || fm == 5)) {
+            mode_ns = 31000000ull;  // game itself is locked to 30 fps (cutscene / map / inventory / dialogue / Game Over)
+        } else if (fm == 4) {
             int bfps = vk_between_fps();
-            if (game_30) mode_ns = 31000000ull;  // game itself is locked to 30 fps (cutscene / Game Over / menu)
-            else if (bfps >= 40) mode_ns = 22500000ull;  // ~9% headroom inside 24.64 ms (121.74 Hz / 3)
+            if (bfps >= 40) mode_ns = 22500000ull;  // ~9% headroom inside 24.64 ms (121.74 Hz / 3)
             else mode_ns = 1000000000ull / (uint64_t)(bfps > 0 ? bfps : 30);
         }
 #ifndef LARECOMP_NO_FFMPEG
         // The 30 fps opener has ~32.9 ms per frame even when gameplay targets
-        // 40 fps. Give its decoder/render work 30 ms, leaving presentation slack.
+        // 40/60 fps. Give its decoder/render work 30 ms, leaving presentation slack.
         extern bool movie_showing_opening(void);
-        if (fm == 4 && mode_ns == 22500000ull && movie_showing_opening() && !getenv("LARECOMP_MOVIE_FPS"))
+        if ((fm == 0 || fm == 2 || fm == 4 || fm == 5) && !game_30 && mode_ns < 30000000ull &&
+            movie_showing_opening() && !getenv("LARECOMP_MOVIE_FPS"))
             mode_ns = 30000000ull;
 #endif
         if (target_ns < mode_ns) target_ns = mode_ns;

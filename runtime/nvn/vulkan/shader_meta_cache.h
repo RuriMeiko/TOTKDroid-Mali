@@ -20,13 +20,13 @@
 #include "../maxwell/shader.h"
 
 #define MW_META_MAGIC   "TOTKSMT1"
-#define MW_META_VERSION 2u  // the file layout
+#define MW_META_VERSION 3u  // the file layout
 // Bump when exec.c derives the stored per-program values differently (vs_uses_vid, fs_gather), or the translator
 // reads something new that the key doesn't cover; the build id (translate.c, shader.h, this file, shaders.c) covers the rest.
 #define MW_META_LOGIC   1u
 
 // A new ShaderKey / ShaderInfo / ShaderTexture field must be hashed (key) or stored (file) below first.
-_Static_assert(sizeof(bool) == 1 && sizeof(ShaderKey) == 76, "ShaderKey changed: update mw_stage_key");
+_Static_assert(sizeof(bool) == 1 && sizeof(ShaderKey) == 72, "ShaderKey changed: update mw_stage_key");
 _Static_assert(sizeof(ShaderTexture) == 20, "ShaderTexture changed: update MwMetaTex");
 _Static_assert(sizeof(ShaderInfo) == 1672, "ShaderInfo changed: update MwMetaHdr / mw_meta_store / mw_meta_load");
 
@@ -59,6 +59,7 @@ enum {
     MW_TF_FAST_MINMAX     = 1u << 12,
     MW_TF_CB_WINDOW       = 1u << 13,
     MW_TF_VK_OPT          = 1u << 14,  // (shaders.c: another SPIR-V hash)
+    MW_TF_GROUPED_FRAGMENT_DISPATCH = 1u << 26,
     MW_TF_GMEM_CHUNKS     = 1u << 15,  // (the heap in blocks: maxwell_gmem_chunk_shift in bits 16-20)
 };
 enum {
@@ -116,7 +117,7 @@ typedef struct {
     uint32_t bindless_cbuf;
     uint32_t bindless_offset;
     uint8_t type;
-    uint8_t flags;  // 1 shadow, 2 is_array, 4 is_image, 8 bindless
+    uint8_t flags;  // 1 shadow, 2 is_array, 4 is_image, 8 bindless, 16 sampled
     uint8_t pad[2];
 } MwMetaTex;
 _Static_assert(sizeof(MwMetaTex) == 16, "MwMetaTex must stay 16 bytes without padding");
@@ -196,10 +197,6 @@ static inline bool mw_stage_key(const uint8_t *blob, uint64_t cmax, size_t const
     mw_mix_u32(&h1, &h2, key->vs_out_mask);
     mw_mix_u32(&h1, &h2, key->fb_fetch_mask);
     mw_mix_bytes(&h1, &h2, key->fb_fetch_att, sizeof key->fb_fetch_att);
-    if (key->revz_vs || key->revz_frag || key->revz_read_mask) {
-        mw_mix_u32(&h1, &h2, ((uint32_t)key->revz_vs) | (key->revz_frag ? 0x100u : 0u));
-        mw_mix_u32(&h1, &h2, key->revz_read_mask);
-    }
 
     mw_mix_bytes(&h1, &h2, sph, 0x50);
     mw_mix_u64(&h1, &h2, (uint64_t)end);
@@ -293,7 +290,7 @@ static inline bool mw_meta_store(const char *dir, uint64_t h1, uint64_t h2, int 
         tex[i].bindless_offset = st->bindless_offset;
         tex[i].type = st->type;
         tex[i].flags = (uint8_t)((st->shadow ? 1u : 0u) | (st->is_array ? 2u : 0u) | (st->is_image ? 4u : 0u) |
-                                 (st->bindless ? 8u : 0u));
+                                 (st->bindless ? 8u : 0u) | (st->sampled ? 16u : 0u));
     }
     hdr.payload_hash = mw_meta_payload_hash(&hdr, tex, hdr.ntex);
 
@@ -368,6 +365,7 @@ static inline ShaderInfo *mw_meta_load(const char *dir, uint64_t want_h1, uint64
         si->tex[i].is_array = (tex[i].flags & 2u) != 0;
         si->tex[i].is_image = (tex[i].flags & 4u) != 0;
         si->tex[i].bindless = (tex[i].flags & 8u) != 0;
+        si->tex[i].sampled = (tex[i].flags & 16u) != 0;
     }
     si->attr_mask = hdr.attr_mask;
     si->out_mask = hdr.out_mask;

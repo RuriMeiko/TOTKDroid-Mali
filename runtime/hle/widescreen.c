@@ -151,11 +151,20 @@ bool widescreen_in_menu(void) {
 static uint64_t minimap_frame;
 void widescreen_minimap_seen(void) {
     extern uint64_t renderer_present_count(void);
-    minimap_frame = renderer_present_count();
+    __atomic_store_n(&minimap_frame, renderer_present_count(), __ATOMIC_RELEASE);
 }
-static bool minimap_on(void) {
+static bool hud_seen_recently(const uint64_t *frame) {
     extern uint64_t renderer_present_count(void);
-    return minimap_frame && renderer_present_count() - minimap_frame <= 3;
+    uint64_t seen = __atomic_load_n(frame, __ATOMIC_ACQUIRE);
+    uint64_t now = renderer_present_count();
+    return seen && now >= seen && now - seen <= 3;
+}
+static bool minimap_on(void) { return hud_seen_recently(&minimap_frame); }
+
+static uint64_t hearts_frame;
+void widescreen_hearts_seen(void) {
+    extern uint64_t renderer_present_count(void);
+    __atomic_store_n(&hearts_frame, renderer_present_count(), __ATOMIC_RELEASE);
 }
 
 // Playing in the world: not the title or a loading screen, no menu of the game's up (pause, map) - the touch controls'
@@ -196,9 +205,14 @@ float widescreen_hud_top(float x, float y) {
     if (x < HUD_TOP_X || y > HUD_TOP_Y || !touch_hud_top() || !widescreen_world_play() || !minimap_on()) return 0;
     return HUD_TOP_DY;
 }
+float widescreen_hud_shift_143(float x);
 float widescreen_hud_top_x(float x, float y) {
-    if (widescreen_hud_top(x, y) == 0 || !widescreen_in_scope() || g_wide <= 1.001f) return 0;
-    return 960.0f * (g_wide - 1.0f) * 0.55f;
+    if (g_wide <= 1.001f || x < HUD_TOP_X || y > HUD_TOP_Y ||
+        !minimap_on() || !widescreen_world_play()) return 0;
+    extern bool touch_hud_top(void);
+    if (touch_hud_top() && widescreen_in_scope()) return 960.0f * (g_wide - 1.0f) * 0.55f;
+    // The clock, forecast caps, individual icons and their scissor share the minimap's anchor.
+    return widescreen_hud_shift_143(x);
 }
 
 // A talk's box is on screen (in the world): the touch controls give way to it (ui/touch_controls.mm)
@@ -229,7 +243,9 @@ float widescreen_hud_shift(float x) {
 float widescreen_hud_shift_143(float x) {
     static int on = -1;
     if (on < 0) on = !ENV("LARECOMP_TOTK_HUD_EDGES") || atoi(ENV("LARECOMP_TOTK_HUD_EDGES")) != 0;
-    if (!on || g_wide <= 1.001f || !widescreen_world_play()) return 0;
+    if (!on || g_wide <= 1.001f) return 0;
+    // Before the map unlocks the gameplay heart anchors the HUD. Touch controls use their own mode detection.
+    if (!widescreen_world_play() && !(hud_seen_recently(&hearts_frame) && in_world() && !widescreen_in_menu())) return 0;
     // (a step, not 1.8.2's blend: a lone piece in a blend - the yellow heart after two rows of red ones in the 100% save
     // - moved part of the way and stood apart from its row. The middle ones - prompts, the location name - stay)
     if ((x < 0 ? -x : x) < 200.0f) return 0;

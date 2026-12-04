@@ -22,11 +22,16 @@
 #include <time.h>
 
 #include "../nvn.h"
+#include "../nvn_pool_table.h"
 #include "../../platform.h"
 #include "../../rt.h"
+#include "../../settings.h"
 #include "../../kernel.h"
 #include "vk_fpenv.h"
 #include "watchdog.h"
+
+#define NVN_MODEL_DEDUP_TAG 0x4D4F44454C444544ull
+static void snap_buf_put(uint8_t *b);
 
 enum { REQ_EXEC, REQ_PRESENT, REQ_FENCE, REQ_TEXREG };
 typedef struct { int type; uint64_t a; void *p; uint64_t id; } Req;
@@ -106,7 +111,7 @@ static void *render_main(void *arg) {
         if (r.type == REQ_TEXREG) nvn_texreg_apply(r.p);
         else {
             vk_tl(r.type == REQ_EXEC ? "render: list start" : r.type == REQ_PRESENT ? "render: present start" : "render: fence", r.id, 0);
-            if (r.type == REQ_EXEC) { vk_execute_now(r.a); free(r.p); }  // (r.p: the list copy, vk_async_execute)
+            if (r.type == REQ_EXEC) { vk_execute_now(r.a); snap_buf_put(r.p); }  // (r.p: the list copy, vk_async_execute)
             else if (r.type == REQ_PRESENT) {
                 extern uint64_t g_frame_grid_ns;  // (device.c: VK_GOOGLE_display_timing)
                 g_frame_grid_ns = r.a;
@@ -121,8 +126,13 @@ static void *render_main(void *arg) {
         if (r.type == REQ_PRESENT) {
             __atomic_store_n(&last_frame_work, frame_work, __ATOMIC_RELAXED);
             extern void plat_render_work(uint64_t work_ns, uint64_t target_ns);
+            extern bool rt_in_cutscene(void);
+            extern int g_present_interval;
+            int fm = __atomic_load_n(&g_settings.fps_mode, __ATOMIC_RELAXED);
+            bool game_30 = rt_in_cutscene() || __atomic_load_n(&g_present_interval, __ATOMIC_RELAXED) >= 2;
+            uint64_t rtarget = game_30 ? 31000000ull : fm == 1 ? 29000000ull : fm == 3 ? 50000000ull : 16666667ull;
             __atomic_store_n(&last_frame_cpu, frame_cpu, __ATOMIC_RELAXED);
-            plat_render_work(frame_cpu, 16666667ull);  // (ADPF: clocks for 60 fps on this thread too)
+            plat_render_work(frame_cpu, rtarget);  // (ADPF: clocks for the active pace on this thread too)
             extern void plat_render_follow_clock(void);
             plat_render_follow_clock();  // (on the cores clocked higher now: platform/android.c)
             frame_work = frame_cpu = 0;
@@ -266,7 +276,105 @@ static void mark_fences(uint64_t p, uint64_t id, int depth) {
 // thread: ~0.15 ms a frame of TOTK's).
 // (deep: a call deeper than 8 was copied as a record, its lists' fences not noted - the copy is walked for them, as
 // mark_fences does; from BOTWRecomp b6c0499)
-typedef struct { uint8_t *b; size_t n, cap; uint64_t *f; size_t nf, capf; bool deep; } Snap;
+typedef struct {
+    uint8_t *b; size_t n, cap;
+    uint64_t *f; size_t nf, capf;
+    bool deep;
+    bool has_last_model;
+    uint64_t last_model_addr;
+    uint8_t last_model_data[NVN_MODEL_BLOCK_BYTES];
+} Snap;
+
+// Reuse idle list allocations after the render thread consumes their contents (upstream ffac1d3).
+// Enabled by default (LARECOMP_LIST_COPY_POOL=0 to opt out); up to 8 buffers <= 2 MiB (<= 16 MiB total).
+#define SNAP_HDR 16  // (the buffer's capacity, before its data)
+static pthread_mutex_t snap_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *snap_pool[8];
+static int snap_npool;
+static _Thread_local size_t snap_hint = 0x10000;
+static size_t snap_cap(const uint8_t *b) { return *(const size_t *)(b - SNAP_HDR); }
+static bool snap_pool_on(void) {
+    static _Thread_local int enabled = -1;
+    if (enabled < 0) enabled = env_flag("LARECOMP_LIST_COPY_POOL", true);
+    return enabled;
+}
+static uint8_t *snap_buf_grow(uint8_t *b, size_t want) {
+    uint8_t *h = realloc(b ? b - SNAP_HDR : NULL, SNAP_HDR + want);
+    if (!h) FATAL("vk: out of memory for a command list copy\n");
+    *(size_t *)h = want;
+    return h + SNAP_HDR;
+}
+static uint8_t *snap_buf_get(size_t want) {
+    uint8_t *b = NULL;
+    if (snap_pool_on()) {
+        pthread_mutex_lock(&snap_pool_lock);
+        int best = -1;
+        size_t best_cap = SIZE_MAX;
+        for (int i = 0; i < snap_npool; i++) {
+            size_t c = snap_cap(snap_pool[i]);
+            if (c >= want && c < best_cap) { best = i; best_cap = c; }
+        }
+        if (best >= 0) {
+            b = snap_pool[best];
+            snap_pool[best] = snap_pool[--snap_npool];
+        }
+        pthread_mutex_unlock(&snap_pool_lock);
+    }
+    return b ? b : snap_buf_grow(NULL, want);
+}
+static void snap_buf_put(uint8_t *b) {  // (the render thread, a list run)
+    if (!b) return;
+    if (snap_pool_on()) {
+        pthread_mutex_lock(&snap_pool_lock);
+        if (snap_npool < 8 && snap_cap(b) <= 2u * 1024u * 1024u) { snap_pool[snap_npool++] = b; b = NULL; }
+        pthread_mutex_unlock(&snap_pool_lock);
+    }
+    if (b) free(b - SNAP_HDR);
+}
+// The submitting thread owns the last stable CPU version of TOTK's per-object transform.
+static const void *model_block_at_submit(const CmdRec *r) {
+    if (r->op != CMD_BIND_UNIFORM_BUFFERS || r->x[0] != 0 || r->x[1] > NVN_MODEL_SLOT ||
+        r->x[2] <= NVN_MODEL_SLOT - r->x[1]) return NULL;
+    if (r->x[2] > 18 - r->x[1] || r->size != sizeof *r + r->x[2] * 16 || g_game_version != 143)
+        return NULL;
+    static _Thread_local int enabled = -1;
+    if (enabled < 0) enabled = env_flag("LARECOMP_MODEL_SNAPSHOT", true);
+    if (!enabled) return NULL;
+    uint64_t range[2];
+    memcpy(range, r->extra + (NVN_MODEL_SLOT - r->x[1]) * sizeof range, sizeof range);
+    if (range[1] != NVN_MODEL_BLOCK_BYTES || range[0] < HEAP_BASE ||
+        (range[0] & (NVN_MODEL_BLOCK_BYTES - 1)) || range[0] - HEAP_BASE > UINT32_MAX) return NULL;
+    uint64_t heap = kernel_heap_size();
+    if (range[0] - HEAP_BASE + NVN_MODEL_BLOCK_BYTES > heap) return NULL;
+    // A nonzero range result is valid for all of its subranges. Mixed or partially covered
+    // regions return zero, so resolve the individual page there, exactly as for small pools.
+    uint64_t page = range[0] & ~4095ull;
+    typedef struct { uint64_t base; uint32_t gen, flags; } PoolMemo;
+    static _Thread_local PoolMemo regions[64], pages[64];
+    static _Thread_local int use_regions = -1;
+    if (use_regions < 0) use_regions = env_flag("LARECOMP_MODEL_POOL_REGION", true);
+    uint32_t gen = nvn_pool_table_generation();
+    uint32_t flags = 0;
+    if (use_regions) {
+        const uint64_t span = 256u * 1024u;
+        uint64_t base = page & ~(span - 1);
+        PoolMemo *entry = &regions[(base / span) & 63];
+        if (entry->base != base || entry->gen != gen) {
+            flags = nvn_pool_flags_at_gen(base, span, &gen);
+            *entry = (PoolMemo){base, gen, flags};
+        } else flags = entry->flags;
+    }
+    if (!flags) {
+        PoolMemo *entry = &pages[(page >> 12) & 63];
+        if (entry->base != page || entry->gen != gen) {
+            flags = nvn_pool_flags_at_gen(page, 4096, &gen);
+            *entry = (PoolMemo){page, gen, flags};
+        } else flags = entry->flags;
+    }
+    unsigned access = flags & NVN_POOL_FLAG_CPU_MASK;
+    if (access != NVN_POOL_FLAG_CPU_CACHED && access != NVN_POOL_FLAG_CPU_UNCACHED) return NULL;
+    return (const void *)(uintptr_t)range[0];
+}
 static void snap_add(Snap *s, uint64_t p, int depth) {
     for (int guard = 0; guard < 10000000; guard++) {
         const CmdRec *r = (const CmdRec *)(uintptr_t)p;
@@ -277,7 +385,7 @@ static void snap_add(Snap *s, uint64_t p, int depth) {
             const uint64_t *h = (const uint64_t *)r->extra;
             for (uint64_t i = 0; i < r->x[0]; i++) snap_add(s, h[i], depth + 1);
         } else {
-            if (r->op == CMD_CALL) s->deep = true;
+            if (r->op == CMD_CALL) { s->deep = true; s->has_last_model = false; }
             if (r->op == CMD_FENCE_SYNC && r->x[1]) {
                 if (s->nf == s->capf) {
                     s->capf = s->capf ? s->capf * 2 : 16;
@@ -286,23 +394,78 @@ static void snap_add(Snap *s, uint64_t p, int depth) {
                 }
                 s->f[s->nf++] = r->x[1];
             }
-            if (s->n + r->size > s->cap) {
-                s->cap = (s->n + r->size) * 2 > 0x10000 ? (s->n + r->size) * 2 : 0x10000;
-                s->b = realloc(s->b, s->cap);
-                if (!s->b) FATAL("vk: out of memory for a command list copy\n");
+            if (s->has_last_model) {
+                if (r->op == CMD_UPDATE_UNIFORM_BUFFER && r->x[3]) {
+                    uint64_t dst = r->x[0] + r->x[2], sz = r->x[3];
+                    if (dst < s->last_model_addr + NVN_MODEL_BLOCK_BYTES && s->last_model_addr < dst + sz)
+                        s->has_last_model = false;
+                } else if (r->op == CMD_COPY_BUFFER_TO_BUFFER && r->x[2]) {
+                    uint64_t dst = r->x[1], sz = r->x[2];
+                    if (dst < s->last_model_addr + NVN_MODEL_BLOCK_BYTES && s->last_model_addr < dst + sz)
+                        s->has_last_model = false;
+                } else if (r->op == CMD_DISPATCH || r->op == CMD_DISPATCH_INDIRECT ||
+                           r->op == CMD_CLEAR_BUFFER || r->op == CMD_COPY_TEXTURE_TO_BUFFER) {
+                    s->has_last_model = false;
+                }
+            }
+            bool touches_model = (r->op == CMD_BIND_UNIFORM_BUFFERS && r->x[0] == 0 &&
+                                  r->x[1] <= NVN_MODEL_SLOT && r->x[2] > NVN_MODEL_SLOT - r->x[1]);
+            const void *model = touches_model ? model_block_at_submit(r) : NULL;
+            bool dedup = false;
+            if (model) {
+                uint64_t model_addr = (uint64_t)(uintptr_t)model;
+                static _Thread_local int dedup_on = -1;
+                if (dedup_on < 0) dedup_on = env_flag("LARECOMP_MODEL_SNAPSHOT_DEDUP", true);
+                if (dedup_on && s->has_last_model && s->last_model_addr == model_addr &&
+                    memcmp(model, s->last_model_data, NVN_MODEL_BLOCK_BYTES) == 0) {
+                    dedup = true;
+                } else {
+                    s->has_last_model = true;
+                    s->last_model_addr = model_addr;
+                    memcpy(s->last_model_data, model, NVN_MODEL_BLOCK_BYTES);
+                }
+            } else if (touches_model) {
+                s->has_last_model = false;
+            }
+            bool attach_model = model && !dedup;
+            size_t size = r->size + (attach_model ? NVN_MODEL_BLOCK_BYTES : 0);
+            if (s->n + size > s->cap) {
+                s->cap = (s->n + size) * 2 > 0x10000 ? (s->n + size) * 2 : 0x10000;
+                s->b = snap_buf_grow(s->b, s->cap);
             }
             memcpy(s->b + s->n, r, r->size);
-            s->n += r->size;
+            CmdRec *copy_rec = (CmdRec *)(s->b + s->n);
+            if (attach_model) {
+                memcpy(s->b + s->n + r->size, model, NVN_MODEL_BLOCK_BYTES);
+                copy_rec->size = (uint32_t)size;
+                copy_rec->x[6] = 0;
+            } else if (dedup) {
+                copy_rec->x[6] = NVN_MODEL_DEDUP_TAG;
+            } else if (touches_model) {
+                copy_rec->x[6] = 0;
+            }
+            s->n += size;
         }
         p += r->size;
     }
 }
 static uint8_t *snap_list(uint64_t handle, Snap *fences) {
     Snap s = {0};
+    bool pooled = snap_pool_on();
+    if (pooled) {
+        s.b = snap_buf_get(snap_hint);
+        s.cap = snap_cap(s.b);
+    }
     snap_add(&s, handle, 0);
     fences->f = s.f, fences->nf = s.nf, fences->deep = s.deep;
-    s.b = realloc(s.b, s.n + sizeof(CmdRec));
-    if (!s.b) FATAL("vk: out of memory for a command list copy\n");
+    size_t used = s.n + sizeof(CmdRec);
+    if (!pooled || used > s.cap) s.b = snap_buf_grow(s.b, used);
+    if (pooled) {
+        size_t next_hint = used + used / 4;
+        if (next_hint < 0x10000) next_hint = 0x10000;
+        if (next_hint > 2u * 1024u * 1024u) next_hint = 2u * 1024u * 1024u;
+        snap_hint = next_hint;
+    }
     memset(s.b + s.n, 0, sizeof(CmdRec));  // CMD_END
     ((CmdRec *)(s.b + s.n))->size = sizeof(CmdRec);
     return s.b;

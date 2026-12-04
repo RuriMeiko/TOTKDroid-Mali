@@ -415,6 +415,8 @@ static int32_t clamp_axis(int32_t v) { return v > 32767 ? 32767 : v < -32767 ? -
 typedef struct {
     uint64_t ms, game_ms, b;
     int32_t lx, ly, rx, ry;
+    float world_step;
+    float guide[6];  // optional reference camera target and forward vector
 } InputTraceEv;
 
 static FILE *g_rec_f;
@@ -426,6 +428,57 @@ static _Atomic uint64_t g_rec_b;
 static _Atomic int32_t g_rec_lx, g_rec_ly, g_rec_rx, g_rec_ry;
 static InputTraceEv *g_rep_evs;
 static size_t g_rep_n, g_rep_cap, g_rep_idx;
+static bool g_rep_frame_clock;
+
+static pthread_mutex_t guide_lock = PTHREAD_MUTEX_INITIALIZER;
+static float guide_camera[6];
+static bool guide_enabled;
+
+void input_guide_camera(const float *eye, const float *at) {
+    if (at[0] == 0 && at[1] == 0 && at[2] == 0) return;
+    for (int i = 0; i < 3; i++)
+        if (!isfinite(eye[i]) || !isfinite(at[i])) return;
+    pthread_mutex_lock(&guide_lock);
+    memcpy(guide_camera, at, 3 * sizeof(float));
+    for (int i = 0; i < 3; i++) guide_camera[3 + i] = at[i] - eye[i];
+    pthread_mutex_unlock(&guide_lock);
+}
+
+// Steer through controller input alone. Never write the character position or the game camera.
+static void guide_sticks(const InputTraceEv *ev) {
+    const float *target = ev->guide;
+    float target_h = hypotf(target[3], target[5]);
+    if (target_h < 0.08f) return;
+    float cur[6];
+    pthread_mutex_lock(&guide_lock);
+    memcpy(cur, guide_camera, sizeof cur);
+    pthread_mutex_unlock(&guide_lock);
+    float h = hypotf(cur[3], cur[5]);
+    if (h < 0.08f) return;
+    float fx = cur[3] / h, fz = cur[5] / h;
+    float tx = target[3] / target_h, tz = target[5] / target_h;
+    float cosine = fx * tx + fz * tz, sine = fx * tz - fz * tx;
+    float dx = target[0] - cur[0], dz = target[2] - cur[2];
+    float cross = dz * fx - dx * fz, along = dx * fx + dz * fz;
+    float lx = cosine * ev->lx + sine * ev->ly, ly = cosine * ev->ly - sine * ev->lx;
+    if (hypotf(dx, dz) > 0.22f) {
+        lx += fminf(23000, fmaxf(-23000, cross * 15000));
+        ly += fminf(23000, fmaxf(-23000, along * 15000));
+    }
+    float k = fminf(1, 32767.0f / fmaxf(1, hypotf(lx, ly)));
+    script_lx = lroundf(lx * k);
+    script_ly = lroundf(ly * k);
+    float yaw = atan2f(sine, cosine);
+    float pitch = atan2f(target[4], target_h) - atan2f(cur[4], h);
+    if (fabsf(yaw) > 0.04f) script_rx = clamp_axis(ev->rx + (int)lroundf(yaw * 62000));
+    if (fabsf(pitch) > 0.04f) script_ry = clamp_axis(ev->ry + (int)lroundf(pitch * 62000));
+}
+
+float input_replay_world_step(uint64_t frame) {
+    if (!g_rep_frame_clock || !g_rep_started || frame < g_rep_start_frame) return 0;
+    uint64_t index = frame - g_rep_start_frame;
+    return index < g_rep_n ? g_rep_evs[index].world_step : 0;
+}
 
 static uint64_t trace_start_frame(void) {
     static int init;
@@ -447,7 +500,7 @@ static void trace_init_once(void) {
     if (rec && *rec) {
         g_rec_f = fopen(rec, "w");
         if (g_rec_f) {
-            fprintf(g_rec_f, "# totk_input v1\n");
+            fprintf(g_rec_f, "# totk_input v2  ms buttons lx ly rx ry world_step_seconds\n");
             fflush(g_rec_f);
             LOG("[input] record -> %s (start frame %llu)\n", rec, (unsigned long long)trace_start_frame());
         } else {
@@ -459,12 +512,17 @@ static void trace_init_once(void) {
             LOG("[input] failed to open replay file %s\n", rep);
             return;
         }
-        char line[256];
+        const char *guide = getenv("LARECOMP_INPUT_GUIDE");
+        guide_enabled = guide && atoi(guide) != 0;
+        char line[512];
         while (fgets(line, sizeof line, f)) {
             if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
             unsigned long long ms = 0, b = 0;
             int lx = 0, ly = 0, rx = 0, ry = 0;
-            if (sscanf(line, "%llu %llx %d %d %d %d", &ms, &b, &lx, &ly, &rx, &ry) != 6) continue;
+            float step = 0;
+            int used = 0;
+            if (sscanf(line, "%llu %llx %d %d %d %d %f%n", &ms, &b, &lx, &ly, &rx, &ry, &step, &used) < 6) continue;
+            if (!(step >= 1.0f / 120 && step <= 1.0f / 15)) step = 0;
             if (g_rep_n == g_rep_cap) {
                 size_t ncap = g_rep_cap ? g_rep_cap * 2 : 512;
                 InputTraceEv *p = realloc(g_rep_evs, ncap * sizeof *p);
@@ -479,7 +537,13 @@ static void trace_init_once(void) {
                 if (dt > 50) dt = 50;
                 gms = g_rep_evs[g_rep_n - 1].game_ms + dt;
             }
-            g_rep_evs[g_rep_n++] = (InputTraceEv){(uint64_t)ms, gms, (uint64_t)b, lx, ly, rx, ry};
+            g_rep_evs[g_rep_n++] = (InputTraceEv){(uint64_t)ms, gms, (uint64_t)b, lx, ly, rx, ry, step, {0}};
+            if (guide_enabled && used) {
+                float *v = g_rep_evs[g_rep_n - 1].guide;
+                bool valid = sscanf(line + used, "%f %f %f %f %f %f", v, v + 1, v + 2, v + 3, v + 4, v + 5) == 6;
+                for (int i = 0; valid && i < 6; i++) valid = isfinite(v[i]);
+                if (!valid) memset(v, 0, sizeof g_rep_evs[0].guide);
+            }
         }
         fclose(f);
         LOG("[input] replay <- %s (%zu samples, start frame %llu)\n", rep, g_rep_n,
@@ -554,6 +618,7 @@ static void trace_step_frame(uint64_t frame) {
     if (g_rep_n) {
         atomic_store_explicit(&g_replay_active, true, memory_order_relaxed);
         if (!g_rep_started) {
+            g_rep_frame_clock = frame_sync && !game_sync;
             g_rep_started = true;
             g_rep_t0_ns = now;
             g_rep_last_ns = now;
@@ -604,6 +669,7 @@ static void trace_step_frame(uint64_t frame) {
                 script_ly = ev->ly;
                 script_rx = ev->rx;
                 script_ry = ev->ry;
+                if (guide_enabled) guide_sticks(ev);
             } else {
                 script_buttons = 0;
                 script_lx = script_ly = script_rx = script_ry = 0;
@@ -649,7 +715,8 @@ static void trace_step_frame(uint64_t frame) {
         atomic_store_explicit(&g_rec_rx, rx, memory_order_relaxed);
         atomic_store_explicit(&g_rec_ry, ry, memory_order_relaxed);
         atomic_store_explicit(&g_rec_latched, true, memory_order_release);
-        fprintf(g_rec_f, "%llu %#llx %d %d %d %d\n", (unsigned long long)elapsed_ms, (unsigned long long)b, lx, ly, rx, ry);
+        fprintf(g_rec_f, "%llu %#llx %d %d %d %d %.9g\n", (unsigned long long)elapsed_ms,
+                (unsigned long long)b, lx, ly, rx, ry, rt_world_step_for_trace());
         if (++g_rec_count == 1 || (g_rec_count % 60) == 0) fflush(g_rec_f);
     }
 }

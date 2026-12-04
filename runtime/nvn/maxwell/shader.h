@@ -54,15 +54,12 @@ typedef struct {
                               // keys hash as before)
     uint16_t fb_fetch_mask;   // fragment (Vulkan GLSL): bit i = tex slot i (0..15) is read via subpassLoad
     uint8_t fb_fetch_att[16]; // color attachment index (0..7) for each slot set in fb_fetch_mask
-    uint8_t revz_vs;          // vertex (Vulkan GLSL): 0 standard, 1 direct rev-Z (skip (z+w)/2), 2 flip ((w-z)/2)
-    bool revz_frag;           // fragment (Vulkan GLSL): flip gl_FragDepth and gl_FragCoord.z reads (1 - d)
-    uint32_t revz_read_mask;  // fragment/compute (Vulkan GLSL): bit i = invert sampled depth tex slot i (1 - t)
 } ShaderKey;
 
 typedef struct {
     uint32_t handle_offset;  // byte offset of the texture handle in the bound texture cbuf
     uint8_t type;            // TEXTYPE_*
-    bool shadow, is_array, is_image, bindless;
+    bool shadow, is_array, is_image, bindless, sampled;
     uint32_t bindless_cbuf, bindless_offset;
 } ShaderTexture;
 
@@ -140,6 +137,7 @@ extern __thread bool maxwell_static_stacks;
 // (GLSL, with maxwell_static_stacks) shaders with branches as if / else / for instead of the `switch (pc)` state
 // machine when their control flow allows it (translate.c structure()). Set by the Android backend.
 extern __thread bool maxwell_structured;
+extern __thread bool maxwell_grouped_fragment_dispatch;
 extern __thread bool maxwell_struct_skips;  // (structure: forward jumps out of a region as guarded skips)
 extern __thread bool maxwell_gfind_cache;  // (gfind: the last range found first)
 // (maxwell_structured) no GLSL switch for a jump table: such a shader keeps its state machine (Qualcomm's compiler)

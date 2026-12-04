@@ -474,6 +474,25 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
                 (unsigned long long)raised_wb, (unsigned long long)raised_vamm);
             raised_wb = raised_vamm = 0;
         }
+        // Lỗi A (Find X8, 2026-12-02): with the lag, single frames drew terrain/sky geometry from wrong data (giant
+        // planes, the ground gone) while new terrain streamed in; never with the lag off (race1, lag0, async0). The big
+        // write-backs - the terrain's height tiles and mip levels drawn on the GPU into memory the CPU then reads and
+        // moves (resource defragmentation memcpy, wb_level_eligible) - land only after their submission: one frame late
+        // under the lag. LARECOMP_SYNCLAG_BIG=1: opt-in wait covering the newest frame's big write-backs (default 0:
+        // a per-frame >4 KB RT triggered g_wb_big_seq every frame in grass, serializing CPU and GPU).
+        static int big = -1;
+        if (big < 0) { const char *be = getenv("LARECOMP_SYNCLAG_BIG"); big = be ? atoi(be) != 0 : 0; }
+        static uint64_t raised_big, big_frames;
+        if (big) {
+            extern uint64_t vk_last_big_writeback_seq(void);
+            uint64_t bw = vk_last_big_writeback_seq(), t2w = target;
+            if (bw > target) target = bw < seq ? bw : seq;
+            if (target > t2w) raised_big++;
+            if (log && ++big_frames % 120 == 0) {
+                LOG("[synclag] of 120 frames: the big write-backs moved the wait %llu times\n", (unsigned long long)raised_big);
+                raised_big = 0;
+            }
+        }
         renderer_wait_seq(target);
     } else
 #endif
@@ -566,6 +585,9 @@ NVN(nvnMemoryPoolInitialize) {
 NVN(nvnMemoryPoolFinalize) {
     NvnPool *p = HOST(NvnPool, A(0));
     if (p) {
+        // Virtual pools alias physical pools whose underlying storage stays alive.
+        if (p->storage && p->size && !(p->flags & NVN_POOL_FLAG_VIRTUAL))
+            backend_pool_finalize(p->storage, p->size);
         nvn_pool_table_remove(&g_nvn_pool_table, p);
         free(p);
     }
@@ -581,7 +603,11 @@ NVN(nvnMemoryPoolFlushMappedRange) {
     if (p && p->storage && A(2) && A(1) <= UINT64_MAX - p->storage)
         backend_pool_written(p->storage + A(1), A(2));
 }
-NVN(nvnMemoryPoolInvalidateMappedRange) { (void)c; }
+NVN(nvnMemoryPoolInvalidateMappedRange) {
+    NvnPool *p = HOST(NvnPool, A(0));
+    if (p && p->storage && A(2) && A(1) <= UINT64_MAX - p->storage)
+        backend_pool_invalidated(p->storage + A(1), A(2));
+}
 NVN(nvnMemoryPoolMapVirtual) {
     // BOTW maps its whole 120 MiB virtual texture heap onto one physical pool before creating textures. GPU
     // addresses in this runtime are CPU pointers: a contiguous whole-pool alias needs no allocation or copy.
@@ -649,7 +675,11 @@ NVN(nvnBufferFlushMappedRange) {
     if (base && A(2) && A(1) <= UINT64_MAX - base)
         backend_pool_written(base + A(1), A(2));
 }
-NVN(nvnBufferInvalidateMappedRange) { (void)c; }
+NVN(nvnBufferInvalidateMappedRange) {
+    uint64_t base = G(uint64_t, A(0), 0);
+    if (base && A(2) && A(1) <= UINT64_MAX - base)
+        backend_pool_invalidated(base + A(1), A(2));
+}
 
 // ================================================================== textures
 // TextureBuilder: device@0 flags@8 target@0xC width@0x10 height@0x14 depth@0x18 levels@0x1C
@@ -1988,6 +2018,12 @@ static int realtime_on(void) {
     return on;
 }
 bool rt_realtime(void) { return realtime_on(); }  // (tools/patches.py: the equipment-switch cooldown)
+float rt_world_step_for_trace(void) {
+    uint32_t bits = atomic_load_explicit(&frame_step_bits, memory_order_relaxed);
+    float step;
+    memcpy(&step, &bits, sizeof step);
+    return realtime_on() ? step : 0;
+}
 
 // The optional rendering reductions (native.c fix_shadow_size / fix_game_fxaa / fix_far_clamp): shadow map size 0 (the
 // game's) or 288 / 256; the game's own FXAA on / off; the render far plane capped at that many metres (0: not). The
@@ -2027,14 +2063,24 @@ static void frame_step_update(uint64_t now_ns) {
     static unsigned n, next;
     double dt = last ? (double)(now_ns - last) * 1e-9 : 0;
     last = now_ns;
-    if (dt > 0.25 || dt < 0.001) { n = next = 0; return; }  // (a load, a pause: start over)
-    if (dt < 1.0 / 120) dt = 1.0 / 120;
-    if (dt > 1.0 / 15) dt = 1.0 / 15;
-    samples[next++ % 5] = dt;
-    if (n < 5) n++;
-    double sum = 0;
-    for (unsigned i = 0; i < n; i++) sum += samples[i];
-    float f = (float)(sum / n);
+    // Input is latched by backend_present immediately after this update, on the next present index.
+    extern uint64_t renderer_present_count(void);
+    float replay_step = input_replay_world_step(renderer_present_count() + 1);
+    float f = replay_step;
+    if (dt > 0.25 || dt < 0.001) {
+        n = next = 0;  // A load or pause invalidates the measured history.
+        if (f == 0) return;
+    } else {
+        if (dt < 1.0 / 120) dt = 1.0 / 120;
+        if (dt > 1.0 / 15) dt = 1.0 / 15;
+        samples[next++ % 5] = dt;
+        if (n < 5) n++;
+        if (f == 0) {
+            double sum = 0;
+            for (unsigned i = 0; i < n; i++) sum += samples[i];
+            f = (float)(sum / n);
+        }
+    }
     uint32_t b;
     memcpy(&b, &f, 4);
     atomic_store_explicit(&frame_step_bits, b, memory_order_relaxed);

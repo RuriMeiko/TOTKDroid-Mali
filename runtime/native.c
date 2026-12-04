@@ -721,7 +721,7 @@ static bool totk_revz_on(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("LARECOMP_REVZ");
-        on = e && atoi(e) != 0;
+        on = e ? atoi(e) != 0 : 1;
     }
     return on != 0;
 }
@@ -864,7 +864,9 @@ static int fix_near_plane(Cpu *c) {  // ldr s0, [x19, #0x134]
     int r = fix_near_plane_impl(c);
     static int on = -1;
     if (on < 0) { const char *e = getenv("LARECOMP_NEAR_LOG"); on = e && atoi(e) != 0; }
-    if (!on) return r;
+    static int guide = -1;
+    if (guide < 0) { const char *e = getenv("LARECOMP_INPUT_GUIDE"); guide = e && atoi(e) != 0; }
+    if (!on && !guide) return r;
     float near_v, far_v, fovy, out, cam_dist = -1.0f;
     memcpy(&near_v, (const void *)(uintptr_t)(c->x[19] + 0x134), 4);
     memcpy(&far_v, (const void *)(uintptr_t)(c->x[19] + 0x138), 4);
@@ -886,6 +888,11 @@ static int fix_near_plane(Cpu *c) {  // ldr s0, [x19, #0x134]
             }
         }
     }
+    if (guide && cam_dist > 0.1f) {
+        extern void input_guide_camera(const float *, const float *);
+        input_guide_camera(pos, at);
+    }
+    if (!on) return r;
     static float lo = -9.0f, ld = -9.0f;
     static uint64_t lcam;
     if (fabsf(out - lo) > 0.01f || fabsf(cam_dist - ld) > 0.10f || cam != lcam) {
@@ -1304,28 +1311,44 @@ bool rt_totk_dyn_ubo_ring_safe(uint64_t addr, uint64_t size) {
 }
 
 // Reversed-Z [1, 0] + Phase 1.5 probe on ViewInfo::set (main+0x64a498, AFTER invP at +0x188 is computed from [x20+0x0c]):
-// When LARECOMP_REVZ=1, overwrites ONLY P22/P23 (+0x170/+0x174) with dn/(df-dn) and (df*dn)/(df-dn), keeping invP,
-// cNearFar, and CPU frustum culling 100% Standard-Z. Active P23s are published atomically for exec.c.
+// v85/v87: the game's matrices are left alone (CPU and GPU see the standard GL projection). With LARECOMP_REVZ=1 the
+// hook validates standard perspective P22/P23 (blocking oblique-near) and tracks active views (far >= 500 m, excluding
+// 64x64 cubemap far=200) in an 8-slot frame-stamped table, expiring views unseen for >16 frames and exporting up to 4
+// sorted by far DESCENDING (so main camera 0.1..25000 is always slot 0) with an atomic generation counter.
 static uint64_t g_revz_probe_pairs[4];
 static uint32_t g_revz_probe_next;
-static uint32_t g_revz_p23_bits[4];
-static uint32_t g_revz_p23_next;
+typedef struct { uint64_t bits; float near_v, far_v; uint64_t last_frame; } RevzNfEnt;
+static pthread_mutex_t g_revz_nf_mu = PTHREAD_MUTEX_INITIALIZER;
+static RevzNfEnt g_revz_nf_tab[8];
+static uint64_t g_revz_nf_export[4];  // sorted far DESC: (near bits | far bits << 32)
+static uint64_t g_revz_nf_prune_frame;
+static uint32_t g_revz_nf_gen;
 RT_ON_RESET(totk_revz_probe_reset) {
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 4; i++)
         __atomic_store_n(&g_revz_probe_pairs[i], 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_revz_p23_bits[i], 0, __ATOMIC_RELAXED);
-    }
     __atomic_store_n(&g_revz_probe_next, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_revz_p23_next, 0, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&g_revz_nf_mu);
+    memset(g_revz_nf_tab, 0, sizeof g_revz_nf_tab);
+    memset(g_revz_nf_export, 0, sizeof g_revz_nf_export);
+    g_revz_nf_prune_frame = 0;
+    __atomic_fetch_add(&g_revz_nf_gen, 1u, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_revz_nf_mu);
 }
-int rt_totk_revz_active_p23s(float *out, int max_n) {
+uint32_t rt_totk_revz_nf_gen(void) {
+    return __atomic_load_n(&g_revz_nf_gen, __ATOMIC_ACQUIRE);
+}
+int rt_totk_revz_active_nf(float *near_out, float *far_out, int max_n) {
     int n = 0;
+    pthread_mutex_lock(&g_revz_nf_mu);
     for (int i = 0; i < 4 && n < max_n; i++) {
-        uint32_t b = __atomic_load_n(&g_revz_p23_bits[i], __ATOMIC_ACQUIRE);
+        uint64_t b = g_revz_nf_export[i];
         if (!b) continue;
-        memcpy(&out[n], &b, 4);
+        uint32_t nb = (uint32_t)b, fb = (uint32_t)(b >> 32);
+        memcpy(&near_out[n], &nb, 4);
+        memcpy(&far_out[n], &fb, 4);
         n++;
     }
+    pthread_mutex_unlock(&g_revz_nf_mu);
     return n;
 }
 int rt_totk_revz_probe_marks(float *orig_out, float *marked_out, int max_n) {
@@ -1361,28 +1384,85 @@ static int fix_viewinfo_proj(Cpu *c) {
     memcpy(&far_v, (const void *)(uintptr_t)(view + 0x1cc), 4);
     if (!(fabsf(p32 + 1.0f) < 1e-4f && fabsf(p33) < 1e-4f)) return 0;
     if (revz) {
-        if (far_v >= 1000.0f && near_v > 0.005f && near_v < 20.0f) {
-            double dn = (double)near_v, df = (double)far_v;
-            float rev_p22 = (float)(dn / (df - dn));
-            float rev_p23 = (float)((df * dn) / (df - dn));
-            memcpy((void *)(uintptr_t)(view + 0x170), &rev_p22, 4);
-            memcpy((void *)(uintptr_t)(view + 0x174), &rev_p23, 4);
-            uint32_t rb = 0;
-            memcpy(&rb, &rev_p23, 4);
-            if (rb) {
-                bool present = false;
-                for (int i = 0; i < 4; i++)
-                    if (__atomic_load_n(&g_revz_p23_bits[i], __ATOMIC_RELAXED) == rb) { present = true; break; }
-                if (!present) {
-                    uint32_t slot = __atomic_fetch_add(&g_revz_p23_next, 1u, __ATOMIC_RELAXED) & 3u;
-                    __atomic_store_n(&g_revz_p23_bits[slot], rb, __ATOMIC_RELEASE);
+        bool accepted = false;
+        if (near_v > 0.001f && far_v >= 500.0f && far_v < 1e7f && far_v > near_v * 2.0f) {
+            float exp_p22 = -(far_v + near_v) / (far_v - near_v);
+            float exp_p23 = -2.0f * far_v * near_v / (far_v - near_v);
+            if (fabsf(p22 - exp_p22) < 1e-3f && fabsf(p23 - exp_p23) < 1e-3f) {
+                accepted = true;
+                extern uint64_t renderer_present_count(void);
+                uint64_t cur = renderer_present_count();
+                uint32_t nb, fb;
+                memcpy(&nb, &near_v, 4);
+                memcpy(&fb, &far_v, 4);
+                uint64_t b = (uint64_t)nb | ((uint64_t)fb << 32);
+                bool logged = false;
+                pthread_mutex_lock(&g_revz_nf_mu);
+                int found = -1, pick = -1;
+                for (int i = 0; i < 8; i++) {
+                    if (g_revz_nf_tab[i].bits == b) { found = i; break; }
+                    if (!g_revz_nf_tab[i].bits && pick < 0) pick = i;
                 }
+                if (found >= 0) {
+                    g_revz_nf_tab[found].last_frame = cur;
+                } else {
+                    if (pick < 0) {
+                        pick = 0;
+                        for (int i = 1; i < 8; i++)
+                            if (g_revz_nf_tab[i].last_frame < g_revz_nf_tab[pick].last_frame) pick = i;
+                    }
+                    g_revz_nf_tab[pick] = (RevzNfEnt){b, near_v, far_v, cur};
+                    static int nlog;
+                    if (nlog < 16) { nlog++; logged = true; }
+                }
+                if (found < 0 || cur != g_revz_nf_prune_frame) {
+                    g_revz_nf_prune_frame = cur;
+                    RevzNfEnt live[8];
+                    int nlive = 0;
+                    for (int i = 0; i < 8; i++) {
+                        if (!g_revz_nf_tab[i].bits) continue;
+                        if (cur >= g_revz_nf_tab[i].last_frame && cur - g_revz_nf_tab[i].last_frame > 16ull) {
+                            g_revz_nf_tab[i].bits = 0;
+                            continue;
+                        }
+                        live[nlive++] = g_revz_nf_tab[i];
+                    }
+                    for (int i = 0; i < nlive; i++) {
+                        for (int j = i + 1; j < nlive; j++) {
+                            bool swap = live[j].far_v > live[i].far_v ||
+                                        (live[j].far_v == live[i].far_v && live[j].near_v < live[i].near_v) ||
+                                        (live[j].far_v == live[i].far_v && live[j].near_v == live[i].near_v &&
+                                         live[j].last_frame > live[i].last_frame);
+                            if (swap) { RevzNfEnt tmp = live[i]; live[i] = live[j]; live[j] = tmp; }
+                        }
+                    }
+                    uint64_t next_exp[4] = {0};
+                    for (int i = 0; i < nlive && i < 4; i++) next_exp[i] = live[i].bits;
+                    if (memcmp(next_exp, g_revz_nf_export, sizeof next_exp) != 0) {
+                        memcpy(g_revz_nf_export, next_exp, sizeof next_exp);
+                        __atomic_fetch_add(&g_revz_nf_gen, 1u, __ATOMIC_RELEASE);
+                    }
+                }
+                pthread_mutex_unlock(&g_revz_nf_mu);
+                if (logged)
+                    LOG("[revz] view near=%.4f far=%.1f (P22=%.7f P23=%.7f) active\n", near_v, far_v, p22, p23);
             }
-            static bool logged_revz;
-            if (!logged_revz) {
-                logged_revz = true;
-                LOG("[revz] ViewInfo::set active (near=%.4f far=%.1f P22=%.7f P23=%.7f)\n",
-                    near_v, far_v, rev_p22, rev_p23);
+        }
+        if (!accepted) {
+            static uint64_t skip_bits[8];
+            static int nskip = 0;
+            if (nskip < 8) {
+                uint32_t nb = 0, fb = 0;
+                memcpy(&nb, &near_v, 4);
+                memcpy(&fb, &far_v, 4);
+                uint64_t b = (uint64_t)nb | ((uint64_t)fb << 32);
+                bool seen = false;
+                for (int i = 0; i < nskip; i++)
+                    if (skip_bits[i] == b) { seen = true; break; }
+                if (!seen) {
+                    skip_bits[nskip++] = b;
+                    LOG("[revz] skip view near=%.4f far=%.1f (P22=%.7f P23=%.7f)\n", near_v, far_v, p22, p23);
+                }
             }
         }
         return 0;
@@ -1660,6 +1740,7 @@ void native_call(Cpu *c, uint64_t addr) { (void)c; (void)addr; }
 void native_thread_end(void) {}
 uint64_t native_ticks(void) { return 0; }
 bool rt_totk_dyn_ubo_ring_safe(uint64_t addr, uint64_t size) { (void)addr; (void)size; return false; }
-int rt_totk_revz_active_p23s(float *o, int n) { (void)o; (void)n; return 0; }
+uint32_t rt_totk_revz_nf_gen(void) { return 0; }
+int rt_totk_revz_active_nf(float *a, float *b, int n) { (void)a; (void)b; (void)n; return 0; }
 int rt_totk_revz_probe_marks(float *o, float *m, int n) { (void)o; (void)m; (void)n; return 0; }
 #endif

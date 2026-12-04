@@ -23,6 +23,7 @@ typedef struct {
 
 typedef struct {
     uint64_t offset;              // from the start of the layer
+    uint64_t storage_size;        // bytes occupied by this block-linear mip, including GOB padding
     uint32_t w, h, d;             // texel dimensions
     uint32_t wb, hb;              // in blocks
     uint32_t block_height_log2, block_depth_log2;

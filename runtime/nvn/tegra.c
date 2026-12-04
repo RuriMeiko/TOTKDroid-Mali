@@ -68,6 +68,7 @@ static uint64_t level_size(const TexLayout *t, uint32_t level, LevelLayout *out)
     uint64_t width_gobs = div_up(wb * t->fmt->bpb, 64);
     uint64_t size = width_gobs * 512 * (1u << bh) * (1u << bd) * div_up(hb, gob_rows) * div_up(d, gob_depth);
     if (out) {
+        out->storage_size = size;
         out->w = w; out->h = h; out->d = d;
         out->wb = wb; out->hb = hb;
         out->block_height_log2 = bh;

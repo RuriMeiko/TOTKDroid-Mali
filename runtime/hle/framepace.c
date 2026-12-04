@@ -232,10 +232,43 @@ void rt_vfr_update(uint64_t vfr) {
 // LARECOMP_THERMAL_AT=<n>: another status line.
 static volatile int g_thermal_hot;     // (1: capped now)
 static volatile int g_thermal_level;   // (0: cool, 1: warm proactive backoff, 2: hot cap)
+static volatile int g_smart_40_load;   // (1: stepped 60/unlocked -> 40.58 fps due to heavy scene load while cool)
 static int g_gpu_sat_req;              // (atomic latch from render thread when Mode 4 is GPU-saturated while warm)
 static double g_gpu_sat_ms, g_gpu_sat_fps;
+static int g_smart40_down_req, g_smart40_up_req;  // (atomic latches for 60 <-> 40 LTPO scene-load tiering)
+static double g_smart40_down_ms, g_smart40_down_fps, g_smart40_up_ms, g_smart40_up_fps;
 static int g_thermal_saved = -1;       // (the player's mode while capped)
 static int g_thermal_applied = -1;     // (the mode applied by the thermal cap)
+
+static bool thermal_cap_on(void) {
+    static int on = -1;
+    if (on < 0) on = !getenv("LARECOMP_THERMAL_CAP") || atoi(getenv("LARECOMP_THERMAL_CAP")) != 0;
+    return on != 0;
+}
+static bool thermal_step_on(void) {
+    static int step_mode = -1;
+    if (step_mode < 0) {
+#ifdef __ANDROID__
+        enum { THERMAL_STEP_DEF = 1 };
+#else
+        enum { THERMAL_STEP_DEF = 0 };
+#endif
+        const char *sm = getenv("LARECOMP_THERMAL_STEP");
+        step_mode = sm && *sm ? atoi(sm) != 0 : THERMAL_STEP_DEF;
+    }
+    return step_mode != 0;
+}
+static bool smart_60_on(void) {
+    static int s60 = -1;
+    if (s60 < 0) s60 = env_flag("LARECOMP_SMART_60_PACE", true);
+    return s60 != 0 && thermal_cap_on() && thermal_step_on();
+}
+static int thermal_batt_warm_dc(void) {
+    static int batt_warm_at = -1;
+    if (batt_warm_at < 0)
+        batt_warm_at = getenv("LARECOMP_THERMAL_BATT_WARM_DC") ? atoi(getenv("LARECOMP_THERMAL_BATT_WARM_DC")) : 376;
+    return batt_warm_at;
+}
 int framepace_user_fps_mode(void) {
     return g_thermal_hot && g_thermal_saved >= 0 && g_settings.fps_mode == g_thermal_applied ? g_thermal_saved : g_settings.fps_mode;
 }
@@ -285,27 +318,22 @@ static void thermal_res_sample(int thermal, float headroom) {
 }
 
 void framepace_thermal_sample(int thermal, float headroom) {
-    static int on = -1, at = -1, step_mode = -1, warm_at = -1, no30 = -1, cool_need = -1;
+    static int at = -1, warm_at = -1, no30 = -1, cool_need = -1;
     static float warm_hr = -1, hot_hr = -1;
-    if (on < 0) {
-        on = !getenv("LARECOMP_THERMAL_CAP") || atoi(getenv("LARECOMP_THERMAL_CAP")) != 0;
+    if (at < 0) {
         at = getenv("LARECOMP_THERMAL_AT") ? atoi(getenv("LARECOMP_THERMAL_AT")) : 2;
-#ifdef __ANDROID__
-        enum { THERMAL_STEP_DEF = 1 };
-#else
-        enum { THERMAL_STEP_DEF = 0 };
-#endif
-        const char *sm = getenv("LARECOMP_THERMAL_STEP");
-        step_mode = sm && *sm ? atoi(sm) != 0 : THERMAL_STEP_DEF;
         warm_at = getenv("LARECOMP_THERMAL_WARM_AT") ? atoi(getenv("LARECOMP_THERMAL_WARM_AT")) : 1;
         const char *wh = getenv("LARECOMP_THERMAL_WARM_HR");
         warm_hr = wh && *wh ? (float)atof(wh) : 0.75f;
         const char *hh = getenv("LARECOMP_THERMAL_HOT_HR");
         hot_hr = hh && *hh ? (float)atof(hh) : 0.88f;
-        no30 = getenv("LARECOMP_THERMAL_NO30") && atoi(getenv("LARECOMP_THERMAL_NO30")) != 0;
+        no30 = (getenv("LARECOMP_THERMAL_NO30") && atoi(getenv("LARECOMP_THERMAL_NO30")) != 0) ||
+               (getenv("LARECOMP_NO_THERMAL_30") && atoi(getenv("LARECOMP_NO_THERMAL_30")) != 0);
         cool_need = getenv("LARECOMP_THERMAL_COOL_N") ? atoi(getenv("LARECOMP_THERMAL_COOL_N")) : 20;
         if (cool_need < 1) cool_need = 1;
     }
+    bool on = thermal_cap_on();
+    bool step_mode = thermal_step_on();
     if (!on) { thermal_res_sample(thermal, headroom); return; }
     static uint64_t last_ns;
     static int cool;
@@ -317,6 +345,7 @@ void framepace_thermal_sample(int thermal, float headroom) {
         g_thermal_hot = 0;
         g_thermal_saved = -1;
         g_thermal_applied = -1;
+        __atomic_store_n(&g_smart_40_load, 0, __ATOMIC_RELAXED);
         cool = 0;
     }
     {   // (every 30 readings: what Android says, to tune the line - android/autotest.sh logs)
@@ -365,14 +394,14 @@ void framepace_thermal_sample(int thermal, float headroom) {
     //   level 1 (warm): headroom >= 0.75 (or status >= warm_at / batt >= 38.3 C) -> 40/45 (mode 4) + ADPF backoff
     //   level 2 (hot):  thermal >= 2 or batt >= 39.0 C or sustained Mode 4 <35 fps saturation while warm -> step down 40.6 -> 30.4 fps
     //   level 3 (survival): sustained heat >= 41.6 C or ColorOS <22 fps clamp -> 30 fps cruise
-    static int hot_streak, hot3_streak, hot_need = -1, batt_warm_at = -1, batt_hot_at = -1, batt_cool_at = -1;
+    static int hot_streak, hot3_streak, hot_need = -1, batt_hot_at = -1, batt_cool_at = -1;
     if (hot_need < 0) {
         hot_need = getenv("LARECOMP_THERMAL_HOT_N") ? atoi(getenv("LARECOMP_THERMAL_HOT_N")) : 3;
         if (hot_need < 1) hot_need = 1;
-        batt_warm_at = getenv("LARECOMP_THERMAL_BATT_WARM_DC") ? atoi(getenv("LARECOMP_THERMAL_BATT_WARM_DC")) : 376;
         batt_hot_at = getenv("LARECOMP_THERMAL_BATT_HOT_DC") ? atoi(getenv("LARECOMP_THERMAL_BATT_HOT_DC")) : 385;
         batt_cool_at = getenv("LARECOMP_THERMAL_BATT_COOL_DC") ? atoi(getenv("LARECOMP_THERMAL_BATT_COOL_DC")) : 370;
     }
+    int batt_warm_at = thermal_batt_warm_dc();
 #ifdef __ANDROID__
     int batt_dc = plat_batt_deci_c();
 #else
@@ -385,6 +414,8 @@ void framepace_thermal_sample(int thermal, float headroom) {
     bool hr_warm = have_hr && thermal >= 1 && headroom >= warm_hr;
     bool gpu_sat = __atomic_exchange_n(&g_gpu_sat_req, 0, __ATOMIC_ACQ_REL) != 0;
     bool low_fps_hot = __atomic_exchange_n(&g_low_fps_hot, 0, __ATOMIC_ACQ_REL) != 0;
+    bool smart40_down = __atomic_exchange_n(&g_smart40_down_req, 0, __ATOMIC_ACQ_REL) != 0;
+    bool smart40_up = __atomic_exchange_n(&g_smart40_up_req, 0, __ATOMIC_ACQ_REL) != 0;
     int lvl = __atomic_load_n(&g_thermal_level, __ATOMIC_RELAXED);
     bool crit3 = (thermal >= 3) || (batt_dc > 0 && batt_dc >= 416) || (have_hr && thermal >= 2 && headroom >= 0.94f) || low_fps_hot;
     hot3_streak = crit3 ? (hot3_streak < 1000 ? hot3_streak + 1 : hot3_streak) : 0;
@@ -398,12 +429,13 @@ void framepace_thermal_sample(int thermal, float headroom) {
 
     if (hot3) {
         cool = 0;
+        __atomic_store_n(&g_smart_40_load, 0, __ATOMIC_RELAXED);
         if (lvl < 3) {
             __atomic_store_n(&g_thermal_level, 3, __ATOMIC_RELAXED);
             if (!no30 && (g_settings.fps_mode == 0 || g_settings.fps_mode == 2 || g_settings.fps_mode == 4 ||
                           g_settings.fps_mode == 5)) {
                 if (!g_thermal_hot) g_thermal_saved = g_settings.fps_mode;
-                g_settings.fps_mode = 1;
+                __atomic_store_n(&g_settings.fps_mode, 1, __ATOMIC_RELAXED);
                 g_thermal_applied = 1;
                 g_thermal_hot = 1;
             }
@@ -421,12 +453,13 @@ void framepace_thermal_sample(int thermal, float headroom) {
         }
     } else if (hot2) {
         cool = 0;
+        __atomic_store_n(&g_smart_40_load, 0, __ATOMIC_RELAXED);
         if (lvl < 2) {
             __atomic_store_n(&g_thermal_level, 2, __ATOMIC_RELAXED);
             if (!no30 && (g_settings.fps_mode == 0 || g_settings.fps_mode == 2 || g_settings.fps_mode == 4 ||
                           g_settings.fps_mode == 5)) {
                 if (!g_thermal_hot) g_thermal_saved = g_settings.fps_mode;
-                g_settings.fps_mode = 1;
+                __atomic_store_n(&g_settings.fps_mode, 1, __ATOMIC_RELAXED);
                 g_thermal_applied = 1;
                 g_thermal_hot = 1;
                 if (gpu_sat)
@@ -444,14 +477,15 @@ void framepace_thermal_sample(int thermal, float headroom) {
         if (lvl == 2 && cool1 && ++cool >= cool_need) {
             cool = 0;
             __atomic_store_n(&g_thermal_level, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_smart_40_load, 0, __ATOMIC_RELAXED);
             if (g_thermal_hot && g_thermal_applied == 1) {
                 if (g_thermal_saved == 4) {
-                    g_settings.fps_mode = 4;
+                    __atomic_store_n(&g_settings.fps_mode, 4, __ATOMIC_RELAXED);
                     g_thermal_hot = 0;
                     g_thermal_saved = -1;
                     g_thermal_applied = -1;
                 } else {
-                    g_settings.fps_mode = 4;
+                    __atomic_store_n(&g_settings.fps_mode, 4, __ATOMIC_RELAXED);
                     g_thermal_applied = 4;
                 }
             }
@@ -461,28 +495,59 @@ void framepace_thermal_sample(int thermal, float headroom) {
             __atomic_store_n(&g_thermal_level, 1, __ATOMIC_RELAXED);
             if (!g_thermal_hot && (g_settings.fps_mode == 0 || g_settings.fps_mode == 2 || g_settings.fps_mode == 5)) {
                 g_thermal_saved = g_settings.fps_mode;
-                g_settings.fps_mode = 4;
+                __atomic_store_n(&g_settings.fps_mode, 4, __ATOMIC_RELAXED);
                 g_thermal_applied = 4;
                 g_thermal_hot = 1;
+                __atomic_store_n(&g_smart_40_load, 0, __ATOMIC_RELAXED);
                 LOG("[framepace] thermal step 1 (status %d, headroom %.2f): proactive 40/45 fps\n", thermal, headroom);
             } else {
+                __atomic_store_n(&g_smart_40_load, 0, __ATOMIC_RELAXED);
                 LOG("[framepace] thermal step 1 (status %d, headroom %.2f): proactive CPU/ADPF backoff\n", thermal, headroom);
             }
-        } else if (lvl == 2) {
+        } else if (lvl == 2 && !cool1) {
             cool = 0;
+        } else if (lvl == 1 && smart40_down && !g_thermal_hot && (g_settings.fps_mode == 2 || g_settings.fps_mode == 5)) {
+            g_thermal_saved = g_settings.fps_mode;
+            __atomic_store_n(&g_settings.fps_mode, 4, __ATOMIC_RELAXED);
+            g_thermal_applied = 4;
+            g_thermal_hot = 1;
+            __atomic_store_n(&g_smart_40_load, 0, __ATOMIC_RELAXED);
+            LOG("[framepace] smart 3-tier pace (warm load %.1f ms/f gpu, %.1f fps, lvl 1): 40.58 fps LTPO\n",
+                g_smart40_down_ms, g_smart40_down_fps);
         }
     } else if (lvl > 0 && cool0 && ++cool >= cool_need) {
         cool = 0;
         if (lvl == 2 && !cool1) { thermal_res_sample(thermal, headroom); return; }
         __atomic_store_n(&g_thermal_level, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_smart_40_load, 0, __ATOMIC_RELAXED);
         if (g_thermal_hot && g_thermal_saved >= 0 && g_settings.fps_mode == g_thermal_applied)
-            g_settings.fps_mode = g_thermal_saved;
+            __atomic_store_n(&g_settings.fps_mode, g_thermal_saved, __ATOMIC_RELAXED);
         g_thermal_hot = 0;
         g_thermal_saved = -1;
         g_thermal_applied = -1;
         LOG("[framepace] thermal step -> 0 cooled (status %d, headroom %.2f): full pace\n", thermal, headroom);
     } else if (lvl > 0 && !cool0) {
         cool = 0;
+    } else if (lvl == 0) {
+        if (smart40_down && !g_thermal_hot && (g_settings.fps_mode == 2 || g_settings.fps_mode == 5)) {
+            g_thermal_saved = g_settings.fps_mode;
+            __atomic_store_n(&g_settings.fps_mode, 4, __ATOMIC_RELAXED);
+            g_thermal_applied = 4;
+            g_thermal_hot = 1;
+            __atomic_store_n(&g_smart_40_load, 1, __ATOMIC_RELAXED);
+            LOG("[framepace] smart 3-tier pace (heavy scene %.1f ms/f gpu, %.1f fps): 40.58 fps LTPO\n",
+                g_smart40_down_ms, g_smart40_down_fps);
+        } else if (smart40_up && __atomic_load_n(&g_smart_40_load, __ATOMIC_RELAXED)) {
+            if (g_thermal_hot && g_thermal_applied == 4 && g_settings.fps_mode == 4 && g_thermal_saved >= 0)
+                __atomic_store_n(&g_settings.fps_mode, g_thermal_saved, __ATOMIC_RELAXED);
+            int restored = g_settings.fps_mode;
+            g_thermal_hot = 0;
+            g_thermal_saved = -1;
+            g_thermal_applied = -1;
+            __atomic_store_n(&g_smart_40_load, 0, __ATOMIC_RELAXED);
+            LOG("[framepace] smart 3-tier pace (light scene %.1f ms/f gpu, %.1f fps, cool): %s\n",
+                g_smart40_up_ms, g_smart40_up_fps, restored == 5 ? "unlocked" : "60.87 fps");
+        }
     }
     thermal_res_sample(thermal, headroom);
 }
@@ -491,15 +556,20 @@ void framepace_thermal_sample(int thermal, float headroom) {
 // BatteryManager lags behind SOC rise (30-33C bat while SOC hits 91C): if Mode 4 (40 FPS) is CPU- or
 // GPU-saturated (FPS < 35 with gpu >= 22 ms/f or frame time >= 28.5 ms) for 3 consecutive 2s windows (~6s),
 // cleanly step down to 30.43 FPS before ADPF slams X925 clocks; if already at lvl == 2 and FPS falls below 22,
-// escalate to lvl 3 survival mode (30 fps cruise + 1.0x res). LARECOMP_GPU_SAT_STEP=0: off.
+// escalate to lvl 3 survival mode (30 fps cruise + 1.0x res). Also manages Smart 3-Tier LTPO Pacing
+// (60.87 <-> 40.58 <-> 30.43 FPS) when user selects 60 FPS (fm == 2) or Unlocked (fm == 5).
+// LARECOMP_GPU_SAT_STEP=0 / LARECOMP_SMART_60_PACE=0 / LARECOMP_THERMAL_STEP=0: off.
 void framepace_gpu_sat_sample(double gpu_ms_per_frame, double fps) {
-    static int on = -1, sat_batt_dc = -1, streak, low_streak;
+    static int on = -1, sat_batt_dc = -1, streak, low_streak, load_streak, up_streak;
     if (on < 0) {
         on = !getenv("LARECOMP_GPU_SAT_STEP") || atoi(getenv("LARECOMP_GPU_SAT_STEP")) != 0;
         const char *be = getenv("LARECOMP_GPU_SAT_BATT_DC");
         sat_batt_dc = be && *be ? atoi(be) : 365;
     }
-    if (!on) return;
+    if (!on || !thermal_cap_on() || !thermal_step_on()) {
+        streak = low_streak = load_streak = up_streak = 0;
+        return;
+    }
     int fm = __atomic_load_n(&g_settings.fps_mode, __ATOMIC_RELAXED);
     int lvl = __atomic_load_n(&g_thermal_level, __ATOMIC_RELAXED);
 #ifdef __ANDROID__
@@ -517,9 +587,45 @@ void framepace_gpu_sat_sample(double gpu_ms_per_frame, double fps) {
     }
     extern bool rt_in_cutscene(void);
     extern int g_present_interval;
-    if (rt_in_cutscene() || __atomic_load_n(&g_present_interval, __ATOMIC_RELAXED) >= 2) {
-        streak = 0;
+    if (rt_in_cutscene() || __atomic_load_n(&g_present_interval, __ATOMIC_RELAXED) >= 2 ||
+        __atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) > 0) {
+        streak = load_streak = up_streak = 0;
         return;
+    }
+    if (smart_60_on()) {
+        if ((fm == 2 || fm == 5) && lvl < 2) {
+            up_streak = 0;
+            bool heavy_warm = (fps > 5.0 && fps < 45.0) && (gpu_ms_per_frame >= 15.8 || (1000.0 / fps) >= 22.5);
+            bool heavy_cool = (fps > 5.0 && fps < 43.0) && (gpu_ms_per_frame >= 15.8 || (1000.0 / fps) >= 22.5);
+            if (lvl >= 1 ? heavy_warm : heavy_cool) {
+                int need = (lvl >= 1) ? 2 : 3;
+                if (++load_streak >= need) {
+                    load_streak = 0;
+                    g_smart40_down_ms = gpu_ms_per_frame;
+                    g_smart40_down_fps = fps;
+                    __atomic_store_n(&g_smart40_down_req, 1, __ATOMIC_RELEASE);
+                }
+            } else {
+                load_streak = 0;
+            }
+        } else if (fm == 4 && lvl == 0 && __atomic_load_n(&g_smart_40_load, __ATOMIC_RELAXED) &&
+                   (batt_dc <= 0 || batt_dc < thermal_batt_warm_dc())) {
+            load_streak = 0;
+            if (gpu_ms_per_frame > 0.0 && gpu_ms_per_frame < 12.8 && fps >= 39.5) {
+                if (++up_streak >= 2) {
+                    up_streak = 0;
+                    g_smart40_up_ms = gpu_ms_per_frame;
+                    g_smart40_up_fps = fps;
+                    __atomic_store_n(&g_smart40_up_req, 1, __ATOMIC_RELEASE);
+                }
+            } else {
+                up_streak = 0;
+            }
+        } else {
+            load_streak = up_streak = 0;
+        }
+    } else {
+        load_streak = up_streak = 0;
     }
     if (fm != 4 || lvl >= 2 || (batt_dc > 0 ? batt_dc < sat_batt_dc : lvl < 1)) {
         streak = 0;

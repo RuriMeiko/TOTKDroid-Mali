@@ -394,9 +394,17 @@ static int cmp_archive(const void *a, const void *b) {
     return strcmp(((const ShaderArchive *)a)->rel, ((const ShaderArchive *)b)->rel);
 }
 
+// (one stamp per translator build, as the AOT manifests: switching between builds doesn't redo the whole pass)
+static const char *stamp_path(char *buf, size_t n, uint64_t trans_hash) {
+    snprintf(buf, n, "cache/romfs_precomp_%016llx.stamp", (unsigned long long)trans_hash);
+    return buf;
+}
+
 static bool stamp_matches(uint32_t env_flags, uint64_t trans_hash, uint64_t mw_id_hash, bool bda_on) {
     if (getenv("LARECOMP_ROMFS_PRECOMP_FORCE")) return false;
-    FILE *f = fopen(PRECOMP_STAMP_PATH, "rb");
+    char sp[96];
+    FILE *f = fopen(stamp_path(sp, sizeof sp, trans_hash), "rb");
+    if (!f) f = fopen(PRECOMP_STAMP_PATH, "rb");
     if (!f) return false;
     PrecompStamp s;
     bool ok = fread(&s, sizeof s, 1, f) == 1 &&
@@ -410,14 +418,15 @@ static bool stamp_matches(uint32_t env_flags, uint64_t trans_hash, uint64_t mw_i
 static void write_stamp(uint32_t env_flags, uint64_t trans_hash, uint64_t mw_id_hash, bool bda_on,
                         uint32_t bfsha_count, uint32_t built, uint32_t skipped, uint32_t failed) {
     mkdir("cache", 0755);
-    char tmp[128];
-    snprintf(tmp, sizeof tmp, "%s.tmp", PRECOMP_STAMP_PATH);
+    char tmp[128], sp[96];
+    stamp_path(sp, sizeof sp, trans_hash);
+    snprintf(tmp, sizeof tmp, "%s.tmp", sp);
     FILE *f = fopen(tmp, "wb");
     if (!f) return;
     PrecompStamp s = {PRECOMP_STAMP_MAGIC, PRECOMP_STAMP_VER, env_flags, bda_on ? 1u : 0u,
                       trans_hash, mw_id_hash, bfsha_count, built, skipped, failed};
     bool ok = fwrite(&s, sizeof s, 1, f) == 1 && fclose(f) == 0;
-    if (ok) { remove(PRECOMP_STAMP_PATH); rename(tmp, PRECOMP_STAMP_PATH); }
+    if (ok) { remove(sp); rename(tmp, sp); }
     else remove(tmp);
 }
 
