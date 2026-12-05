@@ -4246,7 +4246,8 @@ static void begin_pass(void) {
                            plat_power_save() ||
                            __atomic_load_n(&g_present_interval, __ATOMIC_RELAXED) >= 2 ||
                            rt_in_cutscene();
-            if (pace_30 && eff_chunk < 6500) eff_chunk = 6500;
+            long want_chunk = vk_fg_active_mult() >= 2 ? 9500 : 6500;
+            if (pace_30 && eff_chunk < want_chunk) eff_chunk = want_chunk;
         }
         long ch = eff_chunk > 0 && AB("chunk") == 1 ? 500 : eff_chunk;
         if (ch > 0 && vk_async_on() && last_submit_ns && SDL_GetTicksNS() - last_submit_ns > (uint64_t)ch * 1000 && !no_chunks_now())

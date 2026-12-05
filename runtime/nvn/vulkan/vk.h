@@ -195,6 +195,9 @@ typedef struct TexBackend {
     uint16_t view_slots[4];  // tracked view_tab slots for O(1) views_forget (textures.c)
     uint8_t view_count;      // 0..4 exact slots; >4 means overflow (fall back to full scan)
     bool is_revz;            // Reversed-Z [1,0] depth convention active (exec.c, LARECOMP_REVZ=1)
+    uint64_t *strip_hashes;     // v95c: per-GOB-row-strip hashes for incremental large BC uploads
+    uint32_t strip_hashes_cap;  // allocated capacity of strip_hashes
+    bool strip_hashes_valid;    // true when strip_hashes matches current b->image contents
 } TexBackend;
 
 VkFormat vk_view_format(NvnTexture *t, VkFormat vf);  // the format a view asking for vf gets (textures.c)

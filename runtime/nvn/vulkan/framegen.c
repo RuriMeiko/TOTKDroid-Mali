@@ -1834,7 +1834,7 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
         NpuFgStats st;
         npu_fg_get_stats(&st);
         char s[160];
-        snprintf(s, sizeof s, "generating: %zux NPU-LSFG v95b (%s %ux%u+ME, HUD-sep%s)",
+        snprintf(s, sizeof s, "generating: %zux NPU-LSFG v95c (%s %ux%u+ME, HUD-sep%s)",
                  ng + 1, st.device_name, st.grid_w, st.grid_h,
                  g_settings.upscaler == UPSCALE_NPU_SR ? "+NPU-SR-HDR" : sr_str > 0 ? "+SR" : "");
         status(s);

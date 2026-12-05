@@ -1618,7 +1618,8 @@ bool g_display_timing;
 uint64_t g_frame_grid_ns;    // (the game frame being presented: when the frame cap let it out - async.c sets it)
 static bool frame_is_game;   // (vk_present_now: the next vk_frame_end is the game's frame, not a generated one)
 static uint64_t g_gen_desired_ns;      // (a generated frame's desired present time; 0: immediate next vsync)
-static uint64_t g_fg_real_desired_ns;  // (v94: real frame's desired present time spaced cleanly after gen[0], 0 CPU sleep)
+static uint64_t g_fg_real_desired_ns;  // (v94/v95c: real frame's desired present time spaced cleanly after gen[0], 0 CPU sleep)
+static uint64_t g_fg_real_grid_ns;     // (v95c: grid timestamp paired with g_fg_real_desired_ns to commit pt.last_slot cleanly)
 static _Atomic uint64_t g_display_refresh_ns;
 uint64_t vk_display_refresh_ns(void) { return atomic_load_explicit(&g_display_refresh_ns, memory_order_relaxed); }
 
@@ -1799,8 +1800,14 @@ void vk_frame_end(const char *shot_path) {
     if (g_display_timing && frame_is_game && g_fg_real_desired_ns) {
         present_timing_feedback();
         ptime = (VkPresentTimeGOOGLE){.presentID = ++pt.id, .desiredPresentTime = g_fg_real_desired_ns};
-        pt.fg_ignore_id = pt.id;
-        pt.resync = true;
+        if (g_fg_real_grid_ns && pt.refresh) {
+            pt.last_slot = g_fg_real_desired_ns + pt.refresh / 2;
+            pt.last_g = g_fg_real_grid_ns;
+            pt.resync = false;
+        } else {
+            pt.fg_ignore_id = pt.id;
+            pt.resync = true;
+        }
         ptinfo = (VkPresentTimesInfoGOOGLE){.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1,
                                             .pTimes = &ptime};
         pi.pNext = &ptinfo;
@@ -1826,6 +1833,7 @@ void vk_frame_end(const char *shot_path) {
     frame_is_game = false;
     g_gen_desired_ns = 0;
     g_fg_real_desired_ns = 0;
+    g_fg_real_grid_ns = 0;
     uint64_t trace_start = vk_timing_trace_on() ? SDL_GetTicksNS() : 0;
 #endif
 #ifdef __ANDROID__
@@ -2108,7 +2116,7 @@ void backend_present(NvnTexture *t) {
         //    after GPU latency (now + pt.delay) so gen[0] and Final_N never collide in the past and CPU never sleeps.
         static uint64_t fg_free_slot;
         bool hw_timed = false, grid_valid = false;
-        uint64_t v0 = 0, step_r = 1, game_at = 0;
+        uint64_t v0 = 0, step_r = 1, game_at = 0, grid_lead_r = 0, grid_gg = 0;
         if (g_display_timing && g_vk.swapchain && ng && hold > 0) {
             if (!pt.refresh) vk_refresh_cycle_poll();
             if (pt.refresh) {
@@ -2119,7 +2127,26 @@ void backend_present(NvnTexture *t) {
                 step_r = (share + r / 2) / r;
                 if (step_r < 1) step_r = 1;
                 if (grid_valid) {
+                    grid_gg = gg;
                     game_at = present_slot(gg, false);
+                    // v95c: Lock gen[] spacing to the vsync-grid span (immune to EMA hold drift)
+                    // and enforce >= 1.5 refreshes (~12.3 ms @ 120 Hz) GPU runway before gen[0]
+                    // so a slightly late frame (39-45 ms) glides 3:2 instead of missing vsync into 3:1.
+                    uint64_t span_r = (pt.last_slot && game_at > pt.last_slot)
+                                          ? (game_at - pt.last_slot + r / 2) / r
+                                          : (uint64_t)(ng + 1) * step_r;
+                    if (span_r < (uint64_t)(ng + 1)) span_r = (uint64_t)(ng + 1);
+                    grid_lead_r = (span_r + (uint64_t)(ng + 1) / 2) / (uint64_t)(ng + 1);
+                    if (grid_lead_r < 1) grid_lead_r = 1;
+                    if (grid_lead_r > step_r + 1) grid_lead_r = step_r + 1;
+                    uint64_t total_lead_ns = (uint64_t)ng * grid_lead_r * r;
+                    uint64_t min_gen0 = now + r + r / 2;
+                    if (game_at < min_gen0 + total_lead_ns) {
+                        uint64_t deficit = min_gen0 + total_lead_ns - game_at;
+                        uint64_t shift_r = (deficit + r - 1) / r;
+                        if (shift_r > 2) shift_r = 2;
+                        game_at += shift_r * r;
+                    }
                 } else {
                     uint64_t min_v0 = now + (pt.delay >= r ? pt.delay : 2 * r);
                     if (pt.anchor) {
@@ -2136,6 +2163,7 @@ void backend_present(NvnTexture *t) {
             }
         }
         g_fg_real_desired_ns = 0;
+        g_fg_real_grid_ns = 0;
         for (int g = 0; g < ng; g++) {
             if (!hw_timed && g && hold > 0) plat_sleep_until_ns(last_shown + (uint64_t)(hold * 1e9));
             if (!vk_frame_begin(black)) break;
@@ -2144,8 +2172,7 @@ void backend_present(NvnTexture *t) {
             if (hw_timed && pt.refresh) {
                 uint64_t r = pt.refresh;
                 if (grid_valid) {
-                    uint64_t share = (uint64_t)(hold * 1e9);
-                    uint64_t lead = (((uint64_t)(ng - g) * share) + r / 2) / r;
+                    uint64_t lead = (uint64_t)(ng - g) * grid_lead_r;
                     if (lead < 1) lead = 1;
                     g_gen_desired_ns = game_at - lead * r - r / 2;
                 } else {
@@ -2156,8 +2183,13 @@ void backend_present(NvnTexture *t) {
             fg_gen_presented++;
             last_shown = SDL_GetTicksNS();
         }
-        if (hw_timed && !grid_valid && fg_gen_presented > 0 && pt.refresh) {
-            g_fg_real_desired_ns = v0 + (uint64_t)fg_gen_presented * step_r * pt.refresh - pt.refresh / 2;
+        if (hw_timed && fg_gen_presented > 0 && pt.refresh) {
+            if (grid_valid) {
+                g_fg_real_desired_ns = game_at - pt.refresh / 2;
+                g_fg_real_grid_ns = grid_gg;
+            } else {
+                g_fg_real_desired_ns = v0 + (uint64_t)fg_gen_presented * step_r * pt.refresh - pt.refresh / 2;
+            }
         } else if (!hw_timed && ng && hold > 0) {
             plat_sleep_until_ns(last_shown + (uint64_t)(hold * 1e9));
         }
