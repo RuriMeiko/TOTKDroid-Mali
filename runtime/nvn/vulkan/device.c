@@ -11,6 +11,7 @@
 #include "../../paths.h"
 #include "../../settings.h"
 #include "../../ui/menu.h"
+#include "render_policy.h"
 #include "vk.h"
 #include "dyn_vi.h"
 #include "replay.h"
@@ -1912,8 +1913,10 @@ void vk_present_now(NvnTexture *t);
 void backend_present(NvnTexture *t) {
     if (!vk_async_on()) {
         extern _Atomic uint64_t g_present_grid_ns;
+        vk_sync_lock();
         g_frame_grid_ns = g_present_grid_ns;
         vk_present_now(t);
+        vk_sync_unlock();
         return;
     }
     g_game_frames++;
@@ -2037,6 +2040,7 @@ void vk_present_now(NvnTexture *t) {  // (the window's half of backend_present)
 void backend_present(NvnTexture *t) {
 #endif
     g_last_presented = t;
+    vk_feedback_frame_end();
     TexBackend *b = vk_tex(t, true);
     b->presented = true;
     vk_end_pass();
@@ -2194,6 +2198,7 @@ void backend_present(NvnTexture *t) {
     total_frames++;
     g_frame_counter++;
 #ifdef __ANDROID__
+    { extern void npu_probe_on_frame(uint64_t frame); npu_probe_on_frame(total_frames); }
     vk_timing_trace_frame(total_frames);
     if (!vk_async_on()) present_game_half();  // (same place as before; LARECOMP_VK_ASYNC: on the game's thread)
 #else
@@ -2505,12 +2510,21 @@ void backend_present(NvnTexture *t) {
                 cur_fps, max_gap * 1000.0, game_level_name(), renderer_stats());
 #ifdef __ANDROID__
             extern uint64_t vk_gpu_busy_total_ns(void);
-            extern void framepace_gpu_sat_sample(double gpu_ms_per_frame, double fps);
-            static uint64_t last_gbusy;
+            extern void vk_cpu_busy_sample(uint64_t *out_ns, uint64_t *out_frames);
+            extern void framepace_gpu_sat_sample_ex(double gpu_ms_per_frame, double cpu_ms_per_frame, double fps);
+            static uint64_t last_gbusy, last_cbusy, last_cframes;
             uint64_t gtot = vk_gpu_busy_total_ns();
+            uint64_t ctot = 0, cfr = 0;
+            vk_cpu_busy_sample(&ctot, &cfr);
             uint64_t gdelta = gtot >= last_gbusy ? gtot - last_gbusy : 0;
+            uint64_t cdelta = ctot >= last_cbusy ? ctot - last_cbusy : 0;
+            uint64_t cfdelta = cfr >= last_cframes ? cfr - last_cframes : 0;
             last_gbusy = gtot;
-            if (frames > 0 && gdelta > 0) framepace_gpu_sat_sample((gdelta / 1e6) / frames, cur_fps);
+            last_cbusy = ctot;
+            last_cframes = cfr;
+            double cpu_ms = cfdelta > 0 ? ((cdelta / 1e6) / (double)cfdelta) : 0.0;
+            if (frames > 0 && gdelta > 0)
+                framepace_gpu_sat_sample_ex((gdelta / 1e6) / frames, cpu_ms, cur_fps);
 #endif
         }
         max_gap = 0;
@@ -2723,7 +2737,12 @@ void ui_window_init(void) {
                 char *eq = strchr(p, '=');
                 if (!eq || eq == p) continue;
                 *eq = 0;
-                setenv(p, eq + 1, 1);
+                // Never allow saved INI driver_env to overwrite explicit launch intent env vars (overwrite=0)!
+                if (!strcmp(p, "LARECOMP_SETTINGS") || !strncmp(p, "LARECOMP_SAVE", 13) || !strcmp(p, "LARECOMP_DATA_ROOT")) {
+                    LOG("[vk] ignoring protected isolation var in driver_env: %s\n", p);
+                    continue;
+                }
+                setenv(p, eq + 1, 0);
                 LOG("[vk] driver setting from the settings: %s=%s\n", p, eq + 1);
             }
         }
@@ -2980,16 +2999,23 @@ int ui_run(void) {
         menu_apply_window_requests(window);
 #ifdef __ANDROID__
         {   // the pipeline cache to disk now and then while it grows: an app is killed rather than exited, so
-            // quick_exit_handler never saves it (every start compiled every shader again: missing objects at first)
-            static uint64_t last;
+            // quick_exit_handler never saves it (every start compiled every shader again: missing objects at first).
+            // Defer 60-70 MB cache rewrites during active 3D world play (save on menu/title/loading/background/exit,
+            // or at most once per 5 min with >4 MiB growth) to prevent mid-flight 300ms UI-thread hitches.
+            static uint64_t last, last_probe;
             static size_t saved;
             uint64_t now = SDL_GetTicks();
-            if (g_vk.dev && now - last > 30000 && !getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) {
-                last = now;
+            if (g_vk.dev && now - last_probe > 30000 && !getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) {
+                last_probe = now;
+                extern uint64_t vk_scene_frame(void), renderer_present_count(void);
+                uint64_t sf = vk_scene_frame(), rf = renderer_present_count();
+                bool in_world_play = sf && rf >= sf && (rf - sf) < 15;
                 size_t sz = 0;
-                if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) == VK_SUCCESS && sz > saved + 65536) {
+                if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) == VK_SUCCESS &&
+                    pcache_periodic_should_save(in_world_play, now - last, sz, saved)) {
                     vk_pipeline_cache_save();
                     saved = sz;
+                    last = now;
                     LOG("[vk] pipeline cache saved (%zu KB)\n", sz >> 10);
                 }
             }

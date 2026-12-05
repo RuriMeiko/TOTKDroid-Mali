@@ -142,6 +142,7 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout);
 
 // ---- textures (textures.c)
 enum { RS_NONE = 0, RS_SCENE = 1, RS_OUT = 2 };  // render-target scale groups (textures.c)
+typedef struct { uint32_t lv, l0, l1, x0, y0, x1, y1, z0, z1; } TexCwRect;
 typedef struct TexBackend {
     VkImage image;
     VmaAllocation mem;
@@ -149,10 +150,13 @@ typedef struct TexBackend {
     VkImageViewType base_type;
     uint32_t width, height, depth, layers, levels, samples;
     VkImageAspectFlags aspect;
-    bool gpu_owned, uploaded, dynamic;
+    _Atomic bool gpu_owned;
+    bool uploaded, dynamic;
     uint64_t data_hash, sample_hash, checked_frame, full_frame;
     uint8_t skip;                 // first guest mip retained on low-RAM devices
     uint32_t wgen;  // page write tracking generation at the last upload check (textures.c)
+    uint32_t flush_seq_seen;  // vk_pool_flush_seq() observed at the last upload check (same-frame dirty recheck)
+    uint32_t view_gen;  // bumped on image creation, upload, or check_suspect change (invalidates view memo)
     uint32_t pool_gen, pool_flags;  // cached NVN pool table generation/flags (exec.c vk_pages_changed_cached)
     bool pool_valid;
     int wp_slot;    // texture write protection slot + 1 (platform/android.c plat_tex_wp_check; 0: none)
@@ -180,11 +184,12 @@ typedef struct TexBackend {
     int reg;  // slot in textures.c's live list + 1 (a reboot destroys them all)
     VkFormat fmt_twin;  // (Android) a format-listed render target (textures.c, UBWC): the one other view format allowed
     bool fmt_listed;
-    // CPU writes (WriteTexels) into it while the GPU owns it: the rectangle to send up on its next use (textures.c
-    // renderer_texels_written; under its lock). cw: 0 none, 1 the rectangle (level cw_lv, layers cw_l0..cw_l1, blocks
-    // cw_x0..cw_x1 x cw_y0..cw_y1), 2 more than one level - the whole texture from memory
-    uint8_t cw;
-    uint32_t cw_lv, cw_l0, cw_l1, cw_x0, cw_y0, cw_x1, cw_y1;
+    // CPU writes (WriteTexels) into it while the GPU owns it: exact per-write rectangles (inline 16 +
+    // dynamic overflow array) so disjoint CPU writes never force a stale full-RAM upload over GPU pixels.
+    uint8_t cw;  // 0 none, 1 exact rects (cw_rects_inline or cw_rects_dyn), 2 OOM fallback
+    uint32_t cw_nrects, cw_cap;
+    TexCwRect cw_rects_inline[16];
+    TexCwRect *cw_rects_dyn;
     uint16_t view_slots[4];  // tracked view_tab slots for O(1) views_forget (textures.c)
     uint8_t view_count;      // 0..4 exact slots; >4 means overflow (fall back to full scan)
     bool is_revz;            // Reversed-Z [1,0] depth convention active (exec.c, LARECOMP_REVZ=1)
@@ -204,6 +209,8 @@ void renderer_get_scene_scale(float *sx, float *sy);
 void renderer_set_scene_scale(float sx, float sy);
 // View of t (optionally through an NVN texture view) for rendering or sampling.
 VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool render, int want_textype);
+// Sampled view of an alternate image (e.g. feedback snapshot copy) preserving t/v format, swizzle, and subresource range.
+VkImageView vk_sampled_view_on(NvnTexture *t, TexBackend *b, const NvnTextureView *v, bool has_view, int want_textype);
 VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uint32_t lv0, uint32_t nlv, uint32_t ly0,
                           uint32_t nly, VkComponentMapping sw, VkImageAspectFlags aspect);
 VkImageView vk_dummy_view(int textype);
@@ -228,6 +235,16 @@ int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now
 int vk_pages_changed_cached(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now,
                             uint32_t *cgen, uint32_t *cflags, bool *cvalid, bool allow_cached);
 uint32_t vk_pool_flush_seq(void);
+bool vk_main_cmd_begun(void);
+bool vk_in_pass(void);
+void vk_feedback_forget_texture(NvnTexture *t);
+void vk_feedback_frame_end(void);
+void vk_sync_lock(void);
+void vk_sync_unlock(void);
+void vk_run_serialized(void (*fn)(void *), void *arg);
+void vk_tex_pool_finalize(uint64_t addr, uint64_t size);
+bool vk_tex_flush_pending_writes(NvnTexture *t);
+void renderer_flush_exclusive(void);
 
 // ---- shaders / pipelines (shaders.c)
 VkShaderModule vk_compile_glsl(const char *src, int stage, const char *name);  // NULL on failure (logged)

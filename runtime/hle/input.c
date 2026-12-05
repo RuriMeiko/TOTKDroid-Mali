@@ -132,6 +132,7 @@ static bool is_user_input_event(const SDL_Event *e) {
     case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: case SDL_EVENT_TEXT_INPUT: case SDL_EVENT_TEXT_EDITING:
     case SDL_EVENT_MOUSE_MOTION: case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP:
     case SDL_EVENT_MOUSE_WHEEL:
+    case SDL_EVENT_FINGER_DOWN: case SDL_EVENT_FINGER_UP: case SDL_EVENT_FINGER_MOTION:
     case SDL_EVENT_GAMEPAD_ADDED: case SDL_EVENT_GAMEPAD_AXIS_MOTION: case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
     case SDL_EVENT_GAMEPAD_BUTTON_UP: case SDL_EVENT_JOYSTICK_ADDED: case SDL_EVENT_JOYSTICK_AXIS_MOTION:
     case SDL_EVENT_JOYSTICK_BUTTON_DOWN: case SDL_EVENT_JOYSTICK_BUTTON_UP:
@@ -144,7 +145,7 @@ static bool is_user_input_event(const SDL_Event *e) {
 // LARECOMP_NO_USER_INPUT=1, on by default whenever LARECOMP_INPUT is set
 // (or LARECOMP_HOST_INPUT / LARECOMP_BIND_TEST; LARECOMP_NO_USER_INPUT=0 lets it through again).
 // When LARECOMP_INPUT_RECORD is active, live user input stays enabled unless LARECOMP_NO_USER_INPUT=1.
-bool input_user_blocked(const SDL_Event *e) {
+static bool input_no_user_on(void) {
     static int on = -1;
     if (on < 0) {
         const char *v = getenv("LARECOMP_NO_USER_INPUT");
@@ -152,9 +153,13 @@ bool input_user_blocked(const SDL_Event *e) {
         if (v) on = atoi(v) != 0;
         else if (rec && *rec) on = 0;
         else on = (getenv("LARECOMP_INPUT") || getenv("LARECOMP_HOST_INPUT") || getenv("LARECOMP_BIND_TEST"));
-        if (on) LOG("[input] scripted run: keyboard, mouse and controllers ignored\n");
+        if (on) LOG("[input] scripted run: keyboard, mouse, touch and controllers ignored\n");
     }
-    bool block = on || atomic_load_explicit(&g_replay_active, memory_order_relaxed);
+    return on != 0;
+}
+
+bool input_user_blocked(const SDL_Event *e) {
+    bool block = input_no_user_on() || atomic_load_explicit(&g_replay_active, memory_order_relaxed);
     if (!block) return false;
     if (test_event(e)) return false;  // (LARECOMP_HOST_INPUT type: / sdlkey: / sdlpad: - the test's own presses)
     return is_user_input_event(e);
@@ -444,6 +449,16 @@ void input_guide_camera(const float *eye, const float *at) {
     pthread_mutex_unlock(&guide_lock);
 }
 
+void input_guide_camera_clear(void) {
+    pthread_mutex_lock(&guide_lock);
+    memset(guide_camera, 0, sizeof guide_camera);
+    pthread_mutex_unlock(&guide_lock);
+}
+
+static void rec_atexit_flush(void) {
+    if (g_rec_f) fflush(g_rec_f);
+}
+
 // Steer through controller input alone. Never write the character position or the game camera.
 static void guide_sticks(const InputTraceEv *ev) {
     const float *target = ev->guide;
@@ -500,7 +515,8 @@ static void trace_init_once(void) {
     if (rec && *rec) {
         g_rec_f = fopen(rec, "w");
         if (g_rec_f) {
-            fprintf(g_rec_f, "# totk_input v2  ms buttons lx ly rx ry world_step_seconds\n");
+            atexit(rec_atexit_flush);
+            fprintf(g_rec_f, "# totk_input v2  ms buttons lx ly rx ry world_step_seconds at_x at_y at_z dir_x dir_y dir_z\n");
             fflush(g_rec_f);
             LOG("[input] record -> %s (start frame %llu)\n", rec, (unsigned long long)trace_start_frame());
         } else {
@@ -715,9 +731,28 @@ static void trace_step_frame(uint64_t frame) {
         atomic_store_explicit(&g_rec_rx, rx, memory_order_relaxed);
         atomic_store_explicit(&g_rec_ry, ry, memory_order_relaxed);
         atomic_store_explicit(&g_rec_latched, true, memory_order_release);
-        fprintf(g_rec_f, "%llu %#llx %d %d %d %d %.9g\n", (unsigned long long)elapsed_ms,
-                (unsigned long long)b, lx, ly, rx, ry, rt_world_step_for_trace());
-        if (++g_rec_count == 1 || (g_rec_count % 60) == 0) fflush(g_rec_f);
+        float gc[6];
+        pthread_mutex_lock(&guide_lock);
+        memcpy(gc, guide_camera, sizeof gc);
+        memset(guide_camera, 0, sizeof guide_camera);
+        pthread_mutex_unlock(&guide_lock);
+        if (menu) {
+            memset(gc, 0, sizeof gc);
+        } else {
+            float len = sqrtf(gc[3] * gc[3] + gc[4] * gc[4] + gc[5] * gc[5]);
+            if (len > 1e-4f && isfinite(len)) {
+                gc[3] /= len;
+                gc[4] /= len;
+                gc[5] /= len;
+                if (hypotf(gc[3], gc[5]) < 0.08f) memset(gc, 0, sizeof gc);
+            } else {
+                memset(gc, 0, sizeof gc);
+            }
+        }
+        fprintf(g_rec_f, "%llu %#llx %d %d %d %d %.9g %.3f %.3f %.3f %.5f %.5f %.5f\n",
+                (unsigned long long)elapsed_ms, (unsigned long long)b, lx, ly, rx, ry,
+                rt_world_step_for_trace(), gc[0], gc[1], gc[2], gc[3], gc[4], gc[5]);
+        if (++g_rec_count == 1 || (g_rec_count % 15) == 0) fflush(g_rec_f);
     }
 }
 
@@ -777,7 +812,7 @@ void input_frame(uint64_t frame) {
 
 // Buttons held right now (keyboard, gamepad, test script), independent of whether the game polls (movies).
 uint64_t input_buttons_now(void) {
-    bool muted = menu_input_captured() || atomic_load_explicit(&g_replay_active, memory_order_relaxed);
+    bool muted = menu_input_captured() || input_no_user_on() || atomic_load_explicit(&g_replay_active, memory_order_relaxed);
     return (muted ? 0 : key_buttons | pad_buttons | TOUCH_BUTTONS) | script_buttons;
 }
 
@@ -792,6 +827,11 @@ uint64_t input_buttons_now(void) {
 static _Atomic uint64_t latch_b;
 static _Atomic int32_t latch_lx, latch_ly, latch_rx, latch_ry;
 static void input_latch_frame(void) {  // (input_frame: once a presented frame, on the game's thread)
+    if (input_no_user_on()) {
+        latch_b = 0;
+        latch_lx = latch_ly = latch_rx = latch_ry = 0;
+        return;
+    }
     latch_b = key_buttons | pad_buttons | TOUCH_BUTTONS;
     latch_lx = key_lx + pad_lx + TOUCH_LX, latch_ly = key_ly + pad_ly + TOUCH_LY;
     latch_rx = key_rx + pad_rx + TOUCH_RX, latch_ry = key_ry + pad_ry + TOUCH_RY;
@@ -818,7 +858,7 @@ static void fill_state(Cpu *c) {
         g_watch_hi = c->x[1] - 8 - 0x98 + hi;
         LOG("[input] watching controller object %llx\n", c->x[1] - 8);
     }
-    bool menu = menu_input_captured() || atomic_load_explicit(&g_replay_active, memory_order_relaxed);  // overlay menu or replay blocks live controls
+    bool menu = menu_input_captured() || input_no_user_on() || atomic_load_explicit(&g_replay_active, memory_order_relaxed);  // overlay menu, scripted run, or replay blocks live controls
     bool latch = input_latch_on();
     bool rec_latch = !atomic_load_explicit(&g_replay_active, memory_order_relaxed) &&
                      atomic_load_explicit(&g_rec_latched, memory_order_acquire);

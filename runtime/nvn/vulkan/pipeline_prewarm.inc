@@ -403,7 +403,12 @@ static void prewarm_tick(void) {
             p->seq = vk_pending_seq();
             p->prewarmed = true;
             vk_object_slot(&pipe_cache, ph)->object = p;
-            run_job(build_pipeline, p);  // (workers idle: checked above; the gate and the watchdog as for any build)
+            if (!run_job(build_pipeline, p)) {
+                atomic_store(&pipe_oom, 1);
+                p->retry_s = g_exec_s + 5;
+                signal_build_done(&p->state, 2);
+                return;
+            }
             pr->used_s = g_exec_s;
             pr->used_seq = vk_pending_seq();
             pw_pending = p;
@@ -427,7 +432,11 @@ static void prewarm_first_draw(Pipe *pp) {
         }
     } else if (st == 2) {
         atomic_store(&pp->state, 0);
-        run_job(build_pipeline, pp);
+        if (!run_job(build_pipeline, pp)) {
+            atomic_store(&pipe_oom, 1);
+            atomic_store_explicit(&pp->retry_s, exec_now_s() + 5, memory_order_relaxed);
+            signal_build_done(&pp->state, 2);
+        }
     }
 }
 
@@ -443,10 +452,15 @@ static bool prewarm_resolve_collision(Pipe *pp, const PipeKey *k) {
     pp->k = *k;
     pp->prewarmed = false;
     pp->evicted = false;
-    pp->used_s = g_exec_s;
+    pp->used_s = exec_now_s();
     pp->seq = vk_pending_seq();
+    atomic_store_explicit(&pp->retry_s, 0, memory_order_relaxed);
     atomic_store(&pp->state, 0);
-    run_job(build_pipeline, pp);
+    if (!run_job(build_pipeline, pp)) {
+        atomic_store(&pipe_oom, 1);
+        atomic_store_explicit(&pp->retry_s, exec_now_s() + 5, memory_order_relaxed);
+        signal_build_done(&pp->state, 2);
+    }
     return true;
 }
 

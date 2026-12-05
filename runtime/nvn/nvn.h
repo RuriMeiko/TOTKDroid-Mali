@@ -19,6 +19,7 @@
 typedef struct NvnPool {
     uint64_t storage, size;
     uint32_t flags;
+    bool finalizing;  // set under g_live_lock in nvnMemoryPoolFinalize before draining backend
 } NvnPool;
 
 typedef struct NvnTexture {
@@ -30,11 +31,14 @@ typedef struct NvnTexture {
     NvnPool *pool;
     uint64_t pool_offset;
     void *backend;  // renderer-side texture
+    void *early_rgba;  // host video frame delivered before backend creation (guarded by textures.c pending_lock)
+    uint32_t early_w, early_h, early_stride;
     uint64_t debug_id;
     char label[64];
     unsigned refs;  // owners + descriptor slots + deferred releases (objects.c, g_live_lock)
     unsigned owners;  // guest objects initialized to this texture (objects.c); none left: finalized
-    bool finalized;
+    bool finalized;       // guest owners dropped (descriptor may still retain GPU image in live pool)
+    bool pool_finalized;  // owning memory pool finalized: never alias or resurrect across pool reuse
     uint64_t rt_bind_gen;
     struct NvnTexture *next, *prev, *hnext;  // (hnext: objects.c's description hash)
 } NvnTexture;

@@ -147,3 +147,29 @@ static inline uint32_t nvn_pool_table_flags_at(NvnPoolTable *t, uint64_t addr, u
     if (any_phys_overlap) return (found_phys && !conflict_phys) ? phys_flags : 0;
     return 0;
 }
+
+// Returns true and the tightest live pool interval [lo_out, hi_out) containing `addr` (false if unmapped/finalized).
+static inline bool nvn_pool_table_bounds_at(NvnPoolTable *t, uint64_t addr, uint64_t *lo_out, uint64_t *hi_out) {
+    if (!t || !addr) return false;
+    bool found = false;
+    uint64_t best_lo = 0, best_hi = UINT64_MAX;
+    pthread_rwlock_rdlock(&t->lock);
+    for (size_t i = 0; i < t->count; i++) {
+        const NvnPoolRangeEntry *e = &t->entries[i];
+        if (e->start <= addr && addr < e->end) {
+            if (!found) {
+                best_lo = e->start;
+                best_hi = e->end;
+                found = true;
+            } else {
+                if (e->start > best_lo) best_lo = e->start;
+                if (e->end < best_hi) best_hi = e->end;
+            }
+        }
+    }
+    pthread_rwlock_unlock(&t->lock);
+    if (!found || best_lo >= best_hi) return false;
+    if (lo_out) *lo_out = best_lo;
+    if (hi_out) *hi_out = best_hi;
+    return true;
+}

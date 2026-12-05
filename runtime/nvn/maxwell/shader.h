@@ -87,7 +87,7 @@ typedef struct {
     bool uses_tint;        // fragment: reads the per-draw tint (buffer 19, float4[2]) applied to color target 0
     bool uses_rscale;       // reads the resolution-scale table (fragment/compute buffer 18): float4 [0] = render
                             // target scale, [1 + i] = allocation scale of texture i
-    uint16_t fb_fetch_cand_mask;  // fragment: bit i = tex slot i (0..15) statically proven 1:1 current-pixel screen UV
+    uint16_t fb_fetch_cand_mask;  // fragment: bit i = tex slot i (0..15) statically proven 1:1 current-pixel screen UV (VS+FS)
     uint32_t local_mem;     // bytes of local memory
     uint32_t num_insts;
     char error[256];        // set when translation fails

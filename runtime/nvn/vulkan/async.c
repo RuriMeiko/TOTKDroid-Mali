@@ -33,7 +33,9 @@
 #define NVN_MODEL_DEDUP_TAG 0x4D4F44454C444544ull
 static void snap_buf_put(uint8_t *b);
 
-enum { REQ_EXEC, REQ_PRESENT, REQ_FENCE, REQ_TEXREG };
+enum { REQ_EXEC, REQ_PRESENT, REQ_FENCE, REQ_TEXREG, REQ_POOL_FINALIZE, REQ_CALL };
+typedef struct { uint64_t addr, size; } PoolFinalizeArgs;
+typedef struct { void (*fn)(void *); void *arg; } CallArgs;
 typedef struct { int type; uint64_t a; void *p; uint64_t id; } Req;
 
 #define QN 4096  // requests in flight (a frame has a few dozen)
@@ -46,36 +48,65 @@ static pthread_cond_t q_more = PTHREAD_COND_INITIALIZER, q_less = PTHREAD_COND_I
 static pthread_mutex_t p_lock = PTHREAD_MUTEX_INITIALIZER;  // producers: an id, its list's fences and its push together
 static pthread_t render_thread;
 static bool started;
-static int on = -1;
+static int on;
+static pthread_once_t async_init_once = PTHREAD_ONCE_INIT;
 
 // The game's thread may run this many frames ahead of the render thread (the translation of one frame overlaps the
 // game's work on the next; more only adds latency). LARECOMP_VK_ASYNC_AHEAD=n.
 static int ahead = 1;
 
 // The render thread's work for its last frame (requests run between two presents, ns): the frame pacer's other half
-static uint64_t frame_work, last_frame_work, frame_cpu, last_frame_cpu;
+static uint64_t frame_work, last_frame_work, frame_cpu, last_frame_cpu, frame_active_cpu;
+static uint64_t total_active_cpu;
+static uint64_t g_hitch_epoch;  // bumped on >100ms hitch so an in-flight render request doesn't bias the next normal frame
+void vk_async_note_hitch(void) { __atomic_fetch_add(&g_hitch_epoch, 1, __ATOMIC_RELEASE); }
 uint64_t vk_async_frame_work_ns(void) { return __atomic_load_n(&last_frame_work, __ATOMIC_RELAXED); }
 uint64_t vk_async_frame_cpu_ns(void) { return __atomic_load_n(&last_frame_cpu, __ATOMIC_RELAXED); }
+// Monotonic cumulative render-thread active CPU ns (read via delta in exec.c so lagging frames never double-count/drop).
+uint64_t vk_async_active_cpu_total_ns(void) { return __atomic_load_n(&total_active_cpu, __ATOMIC_RELAXED); }
 
 void kernel_blocking_begin(void);        // kernel.c: core 0 to the game's other threads while a guest thread waits here
 void kernel_blocking_end(void);
 void vk_execute_now(uint64_t handle);    // exec.c: translate and submit a command list
 void vk_present_now(NvnTexture *t);      // device.c: the window's half of backend_present
+void vk_pool_finalize_now(uint64_t addr, uint64_t size);  // exec.c: serialized physical-pool finalization
 void nvn_sync_set_seq(uint64_t guest, uint64_t seq);
 uint64_t renderer_fence_seq(void);
 
-bool vk_async_on(void) {
-    if (on < 0) {
-        const char *e = getenv("LARECOMP_VK_ASYNC");  // (on by default: =0 turns it off)
-        on = !e || atoi(e) != 0;
-        const char *a = getenv("LARECOMP_VK_ASYNC_AHEAD");
-        if (a && atoi(a) > 0) ahead = atoi(a);
-        if (on) LOG("[vk] async: command lists translated on a render thread (%d frame%s ahead)\n", ahead, ahead > 1 ? "s" : "");
+static void *render_main(void *arg);
+
+// Eager, once-only async initialization: creates the render thread once inside pthread_once so `on` and
+// `started` are immutable thereafter. Eliminates all post-entry async->sync fallbacks, texreg drift,
+// mixed plain/atomic `started` reads, and double-present races.
+static void init_async_once(void) {
+    const char *e = getenv("LARECOMP_VK_ASYNC");  // (on by default: =0 turns it off)
+    bool want = !e || atoi(e) != 0;
+    const char *a = getenv("LARECOMP_VK_ASYNC_AHEAD");
+    if (a && atoi(a) > 0) ahead = atoi(a);
+    if (!want) {
+        on = 0;
+        started = false;
+        return;
     }
-    return on;
+    if (pthread_create(&render_thread, NULL, render_main, NULL) != 0) {
+        LOG("[vk] async: pthread_create failed, falling back to synchronous execution\n");
+        on = 0;
+        started = false;
+        return;
+    }
+    started = true;
+    on = 1;
+    LOG("[vk] async: command lists translated on a render thread (%d frame%s ahead)\n", ahead, ahead > 1 ? "s" : "");
 }
 
-bool vk_async_is_render_thread(void) { return started && pthread_equal(pthread_self(), render_thread); }
+bool vk_async_on(void) {
+    pthread_once(&async_init_once, init_async_once);
+    return on != 0;
+}
+
+bool vk_async_is_render_thread(void) {
+    return vk_async_on() && pthread_equal(pthread_self(), render_thread);
+}
 
 // Thread CPU time excludes GPU fences, swapchain acquisition and time descheduled by Android.
 static uint64_t render_cpu_ns(void) {
@@ -105,11 +136,22 @@ static void *render_main(void *arg) {
         pthread_mutex_unlock(&q_lock);
         vk_wd_set(r.type == REQ_EXEC ? WD_R_TRANSLATE : r.type == REQ_PRESENT ? WD_R_PRESENT_REQ : r.type == REQ_FENCE ? WD_R_FENCE_REQ
                   : WD_R_CALL_REQ, r.id);  // (REQ_TEXREG: the texture batch, shown as a call)
-        uint64_t t0 = plat_now_ns(), cpu0 = cpu_timing ? render_cpu_ns() : 0;
+        uint64_t t0 = plat_now_ns(), cpu0 = render_cpu_ns();
+        uint64_t he0 = __atomic_load_n(&g_hitch_epoch, __ATOMIC_ACQUIRE);
         extern void vk_tl(const char *what, uint64_t a, uint64_t b);  // (exec.c: LARECOMP_FRAME_TIMELINE)
         extern void nvn_texreg_apply(void *batch);  // (objects.c)
         if (r.type == REQ_TEXREG) nvn_texreg_apply(r.p);
-        else {
+        else if (r.type == REQ_POOL_FINALIZE) {
+            extern void vk_rp_drain_at(void *ra);
+            vk_rp_drain_at(__builtin_return_address(0));
+            const PoolFinalizeArgs *fa = (const PoolFinalizeArgs *)r.p;
+            vk_pool_finalize_now(fa->addr, fa->size);
+        } else if (r.type == REQ_CALL) {
+            extern void vk_rp_drain_at(void *ra);
+            vk_rp_drain_at(__builtin_return_address(0));
+            const CallArgs *ca = (const CallArgs *)r.p;
+            ca->fn(ca->arg);
+        } else {
             vk_tl(r.type == REQ_EXEC ? "render: list start" : r.type == REQ_PRESENT ? "render: present start" : "render: fence", r.id, 0);
             if (r.type == REQ_EXEC) { vk_execute_now(r.a); snap_buf_put(r.p); }  // (r.p: the list copy, vk_async_execute)
             else if (r.type == REQ_PRESENT) {
@@ -121,7 +163,11 @@ static void *render_main(void *arg) {
             else if (r.type == REQ_FENCE) nvn_sync_set_seq(r.a, renderer_fence_seq());
         }
         uint64_t elapsed = plat_now_ns() - t0;
-        frame_cpu += cpu_timing ? render_cpu_ns() - cpu0 : elapsed;
+        uint64_t active_cpu = render_cpu_ns() - cpu0;
+        frame_active_cpu += active_cpu;
+        if (__atomic_load_n(&g_hitch_epoch, __ATOMIC_ACQUIRE) == he0)
+            __atomic_fetch_add(&total_active_cpu, active_cpu, __ATOMIC_RELAXED);
+        frame_cpu += cpu_timing ? active_cpu : elapsed;
         frame_work += elapsed;
         if (r.type == REQ_PRESENT) {
             __atomic_store_n(&last_frame_work, frame_work, __ATOMIC_RELAXED);
@@ -135,7 +181,7 @@ static void *render_main(void *arg) {
             plat_render_work(frame_cpu, rtarget);  // (ADPF: clocks for the active pace on this thread too)
             extern void plat_render_follow_clock(void);
             plat_render_follow_clock();  // (on the cores clocked higher now: platform/android.c)
-            frame_work = frame_cpu = 0;
+            frame_work = frame_cpu = frame_active_cpu = 0;
         }
         pthread_mutex_lock(&q_lock);
         q_head++;
@@ -146,27 +192,40 @@ static void *render_main(void *arg) {
     return NULL;
 }
 
-static uint64_t push(int type, uint64_t a, void *p) {
-    pthread_mutex_lock(&q_lock);
-    if (!started) {
-        started = true;
-        pthread_create(&render_thread, NULL, render_main, NULL);
-    }
-    if (q_tail - q_head >= QN || (type == REQ_PRESENT && q_presents >= ahead)) {
+// Acquires p_lock ONLY when the queue has >=2 free slots (1 for an optional REQ_TEXREG plus 1 for the
+// caller's request) and present lead allows `type`. Never holds p_lock across kernel_blocking_begin()/end(),
+// eliminating AB-BA deadlock between p_lock and emulated core 0 when the ring is full.
+static bool lock_producer_with_space(int type) {
+    if (!vk_async_on()) return false;
+    for (;;) {
+        pthread_mutex_lock(&p_lock);
+        pthread_mutex_lock(&q_lock);
+        bool full = (q_tail - q_head + 2 >= QN) || (type == REQ_PRESENT && q_presents >= ahead);
+        if (!full) {
+            pthread_mutex_unlock(&q_lock);
+            return true;  // returns with p_lock held and >=2 free slots guaranteed
+        }
+        uint64_t depth = q_tail - q_head;
         pthread_mutex_unlock(&q_lock);
-        WdMark wm = vk_wd_enter(WD_G_QUEUE_FULL, q_tail - q_head);  // (freeze watchdog)
+        pthread_mutex_unlock(&p_lock);
+        WdMark wm = vk_wd_enter(WD_G_QUEUE_FULL, depth);  // (freeze watchdog)
         kernel_blocking_begin();
         pthread_mutex_lock(&q_lock);
-        while (q_tail - q_head >= QN || (type == REQ_PRESENT && q_presents >= ahead)) pthread_cond_wait(&q_less, &q_lock);
+        while ((q_tail - q_head + 2 >= QN) || (type == REQ_PRESENT && q_presents >= ahead))
+            pthread_cond_wait(&q_less, &q_lock);
         pthread_mutex_unlock(&q_lock);
         kernel_blocking_end();
         vk_wd_leave(wm);
-        pthread_mutex_lock(&q_lock);
     }
+}
+
+// Caller MUST hold p_lock obtained via lock_producer_with_space() so >=1 slot is guaranteed without blocking.
+static uint64_t push_reserved(int type, uint64_t a, void *p) {
+    pthread_mutex_lock(&q_lock);
     uint64_t id = ++q_tail;  // (ids 1, 2, ...: the request at index id - 1)
     {
         extern void vk_tl(const char *what, uint64_t a, uint64_t b);
-        if (type != REQ_TEXREG)
+        if (type != REQ_TEXREG && type != REQ_POOL_FINALIZE)
             vk_tl(type == REQ_EXEC ? "game: list sent" : type == REQ_PRESENT ? "game: present sent" : "game: fence sent", id, 0);
     }
     q[(id - 1) % QN] = (Req){type, a, p, id};
@@ -178,11 +237,11 @@ static uint64_t push(int type, uint64_t a, void *p) {
 
 // The texture pool slots the game registered since the last request (objects.c register_texture): applied by the
 // render thread in their place in the queue - after the lists sent before them, before the ones sent after - instead of
-// the game waiting for the whole queue to drain at each one (p_lock held).
+// the game waiting for the whole queue to drain at each one (p_lock held, reserved via lock_producer_with_space).
 static void push_texregs(void) {
     extern void *nvn_texreg_take(void);
     void *b = nvn_texreg_take();
-    if (b) push(REQ_TEXREG, 0, b);
+    if (b) push_reserved(REQ_TEXREG, 0, b);
 }
 
 // Until the render thread has finished request `id` (0: nothing to wait for).
@@ -190,7 +249,7 @@ static void push_texregs(void) {
 // does), only when there is something to wait for: a core-0 thread whose sleep ended waited behind the render thread's
 // whole backlog (from BOTWRecomp 1a6b7f5, #497: a 100 ms sleep 10 s long).
 void vk_async_wait_id(uint64_t id) {
-    if (!id || !started || vk_async_is_render_thread()) return;
+    if (!id || !vk_async_on() || vk_async_is_render_thread()) return;
     pthread_mutex_lock(&q_lock);
     bool waits = q_done < id;
     if (!waits) {
@@ -218,16 +277,56 @@ void vk_async_wd_info(uint64_t *queued, uint64_t *done, int *presents) {
     *presents = __atomic_load_n(&q_presents, __ATOMIC_RELAXED);
 }
 
+// Runs `fn(arg)` with exclusive ownership of the Vulkan renderer:
+//   - Async mode (off render thread): executes in-order on the render thread via REQ_CALL (after draining replay).
+//   - Async mode (already on render thread): executes directly.
+//   - Sync mode: executes under recursive vk_sync_lock().
+void vk_run_serialized(void (*fn)(void *), void *arg) {
+    if (!fn) return;
+    if (!vk_async_on()) {
+        extern void vk_sync_lock(void);
+        extern void vk_sync_unlock(void);
+        vk_sync_lock();
+        fn(arg);
+        vk_sync_unlock();
+        return;
+    }
+    if (vk_async_is_render_thread()) {
+        fn(arg);
+        return;
+    }
+    lock_producer_with_space(REQ_CALL);
+    CallArgs ca = {fn, arg};
+    push_texregs();
+    uint64_t id = push_reserved(REQ_CALL, 0, &ca);
+    pthread_mutex_unlock(&p_lock);
+    vk_async_wait_id(id);
+}
+
+// Serializes physical-pool finalization through the render queue so no concurrent guest submission or
+// simultaneous pool finalization can race on render-thread-owned vertex-cache / pending / deferred-free state.
+// Returns true if executed on the render thread; false if async is disabled or caller is already the render thread.
+bool vk_async_pool_finalize(uint64_t addr, uint64_t size) {
+    if (!vk_async_on() || vk_async_is_render_thread()) return false;
+    if (!lock_producer_with_space(REQ_POOL_FINALIZE)) return false;
+    PoolFinalizeArgs fa = {addr, size};
+    push_texregs();
+    uint64_t id = push_reserved(REQ_POOL_FINALIZE, 0, &fa);
+    pthread_mutex_unlock(&p_lock);
+    vk_async_wait_id(id);
+    return true;
+}
+
 // Until every request queued so far has run (the render thread is idle after it).
 void vk_async_drain(void) {
-    if (!started || vk_async_is_render_thread()) return;
-    pthread_mutex_lock(&p_lock);
+    if (!vk_async_on() || vk_async_is_render_thread()) return;
+    if (!lock_producer_with_space(REQ_TEXREG)) return;
     push_texregs();
-    pthread_mutex_unlock(&p_lock);
     pthread_mutex_lock(&q_lock);
     uint64_t id = q_tail;
     bool waits = q_done < id;
     pthread_mutex_unlock(&q_lock);
+    pthread_mutex_unlock(&p_lock);
     extern void vk_tl(const char *what, uint64_t a, uint64_t b);  // (LARECOMP_FRAME_TIMELINE: who waits, from where)
     if (waits) {
         Dl_info di = {0};
@@ -477,7 +576,7 @@ void vk_async_execute(uint64_t handle) {
     if (no_copy < 0) no_copy = getenv("LARECOMP_NO_LIST_COPY") != NULL;
     uint8_t *copy = no_copy ? NULL : snap_list(handle, &fences);
     if (copy) handle = (uint64_t)(uintptr_t)copy;
-    pthread_mutex_lock(&p_lock);
+    lock_producer_with_space(REQ_EXEC);
     push_texregs();
     pthread_mutex_lock(&q_lock);
     uint64_t next = q_tail + 1;  // (the id the push gets: the list's fences carry it before the render thread sees them)
@@ -490,22 +589,22 @@ void vk_async_execute(uint64_t handle) {
         sy->lseq = next;
     }
     free(fences.f);
-    push(REQ_EXEC, handle, copy);  // (the render thread frees the copy once run)
+    push_reserved(REQ_EXEC, handle, copy);  // (the render thread frees the copy once run)
     pthread_mutex_unlock(&p_lock);
 }
 
 void vk_async_present(NvnTexture *t) {
-    pthread_mutex_lock(&p_lock);
+    lock_producer_with_space(REQ_PRESENT);
     push_texregs();
     extern _Atomic uint64_t g_present_grid_ns;  // (nvn/objects.c: this present's slot on the frame cap's grid)
-    push(REQ_PRESENT, g_present_grid_ns, t);
+    push_reserved(REQ_PRESENT, g_present_grid_ns, t);
     pthread_mutex_unlock(&p_lock);
 }
 
 uint64_t vk_async_fence(uint64_t guest_sync) {
-    pthread_mutex_lock(&p_lock);
+    lock_producer_with_space(REQ_FENCE);
     push_texregs();
-    uint64_t id = push(REQ_FENCE, guest_sync, NULL);
+    uint64_t id = push_reserved(REQ_FENCE, guest_sync, NULL);
     pthread_mutex_unlock(&p_lock);
     return id;
 }

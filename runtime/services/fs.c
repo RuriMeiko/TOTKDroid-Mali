@@ -612,6 +612,22 @@ static uint32_t errno_result(void) {
     return MAKE_RESULT(2, 4000);
 }
 
+static void file_closed(Service *s) {
+    HostFile *f = s->state;
+    if (!f) return;
+    if (f->fd >= 0) close(f->fd);
+    free(f);
+    s->state = NULL;
+}
+
+static void dir_closed(Service *s) {
+    HostDir *d = s->state;
+    if (!d) return;
+    if (d->d) closedir(d->d);
+    free(d);
+    s->state = NULL;
+}
+
 static void file(Service *s, IpcReq *req, IpcResp *resp) {
     HostFile *f = s->state;
     switch (req->cmd) {
@@ -749,7 +765,9 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         f->fd = fd;
         f->save = fs->save;
         strlcpy(f->path, p, sizeof f->path);
-        ipc_return_object(resp, service_new("IFile", file, f));
+        Service *svc = service_new("IFile", file, f);
+        svc->on_close = file_closed;
+        ipc_return_object(resp, svc);
         break;
     }
     case 9: {  // OpenDirectory(mode)
@@ -759,7 +777,9 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         hd->d = d;
         hd->mode = (int)IN(uint32_t, 0);
         snprintf(hd->path, sizeof hd->path, "%s", p);
-        ipc_return_object(resp, service_new("IDirectory", directory, hd));
+        Service *svc = service_new("IDirectory", directory, hd);
+        svc->on_close = dir_closed;
+        ipc_return_object(resp, svc);
         break;
     }
     case 10: if (fs->save) __atomic_store_n(&save_dirty_ns, 0, __ATOMIC_RELAXED); break;  // Commit

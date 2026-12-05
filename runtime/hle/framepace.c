@@ -36,6 +36,7 @@
 #include "../platform.h"
 #include "../settings.h"
 #include "../framepace.h"
+#include "smart60_policy.h"
 
 extern volatile int g_movie_playing;  // runtime/hle/movie.c: video decoders running
 
@@ -559,15 +560,17 @@ void framepace_thermal_sample(int thermal, float headroom) {
 // escalate to lvl 3 survival mode (30 fps cruise + 1.0x res). Also manages Smart 3-Tier LTPO Pacing
 // (60.87 <-> 40.58 <-> 30.43 FPS) when user selects 60 FPS (fm == 2) or Unlocked (fm == 5).
 // LARECOMP_GPU_SAT_STEP=0 / LARECOMP_SMART_60_PACE=0 / LARECOMP_THERMAL_STEP=0: off.
-void framepace_gpu_sat_sample(double gpu_ms_per_frame, double fps) {
-    static int on = -1, sat_batt_dc = -1, streak, low_streak, load_streak, up_streak;
+void framepace_gpu_sat_sample_ex(double gpu_ms_per_frame, double cpu_ms_per_frame, double fps) {
+    static int on = -1, sat_batt_dc = -1, streak, low_streak;
+    static Smart60State s60;
     if (on < 0) {
         on = !getenv("LARECOMP_GPU_SAT_STEP") || atoi(getenv("LARECOMP_GPU_SAT_STEP")) != 0;
         const char *be = getenv("LARECOMP_GPU_SAT_BATT_DC");
         sat_batt_dc = be && *be ? atoi(be) : 365;
     }
     if (!on || !thermal_cap_on() || !thermal_step_on()) {
-        streak = low_streak = load_streak = up_streak = 0;
+        streak = low_streak = 0;
+        smart60_reset_streaks(&s60);
         return;
     }
     int fm = __atomic_load_n(&g_settings.fps_mode, __ATOMIC_RELAXED);
@@ -589,43 +592,25 @@ void framepace_gpu_sat_sample(double gpu_ms_per_frame, double fps) {
     extern int g_present_interval;
     if (rt_in_cutscene() || __atomic_load_n(&g_present_interval, __ATOMIC_RELAXED) >= 2 ||
         __atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) > 0) {
-        streak = load_streak = up_streak = 0;
+        streak = 0;
+        smart60_reset_streaks(&s60);
         return;
     }
     if (smart_60_on()) {
-        if ((fm == 2 || fm == 5) && lvl < 2) {
-            up_streak = 0;
-            bool heavy_warm = (fps > 5.0 && fps < 45.0) && (gpu_ms_per_frame >= 15.8 || (1000.0 / fps) >= 22.5);
-            bool heavy_cool = (fps > 5.0 && fps < 43.0) && (gpu_ms_per_frame >= 15.8 || (1000.0 / fps) >= 22.5);
-            if (lvl >= 1 ? heavy_warm : heavy_cool) {
-                int need = (lvl >= 1) ? 2 : 3;
-                if (++load_streak >= need) {
-                    load_streak = 0;
-                    g_smart40_down_ms = gpu_ms_per_frame;
-                    g_smart40_down_fps = fps;
-                    __atomic_store_n(&g_smart40_down_req, 1, __ATOMIC_RELEASE);
-                }
-            } else {
-                load_streak = 0;
-            }
-        } else if (fm == 4 && lvl == 0 && __atomic_load_n(&g_smart_40_load, __ATOMIC_RELAXED) &&
-                   (batt_dc <= 0 || batt_dc < thermal_batt_warm_dc())) {
-            load_streak = 0;
-            if (gpu_ms_per_frame > 0.0 && gpu_ms_per_frame < 12.8 && fps >= 39.5) {
-                if (++up_streak >= 2) {
-                    up_streak = 0;
-                    g_smart40_up_ms = gpu_ms_per_frame;
-                    g_smart40_up_fps = fps;
-                    __atomic_store_n(&g_smart40_up_req, 1, __ATOMIC_RELEASE);
-                }
-            } else {
-                up_streak = 0;
-            }
-        } else {
-            load_streak = up_streak = 0;
+        bool cool_batt = (batt_dc <= 0 || batt_dc < thermal_batt_warm_dc());
+        Smart60Action act = smart60_step(&s60, fm, lvl, __atomic_load_n(&g_smart_40_load, __ATOMIC_RELAXED) != 0,
+                                         cool_batt, gpu_ms_per_frame, cpu_ms_per_frame, fps);
+        if (act == SMART60_ACTION_DOWNSHIFT_40) {
+            g_smart40_down_ms = gpu_ms_per_frame;
+            g_smart40_down_fps = fps;
+            __atomic_store_n(&g_smart40_down_req, 1, __ATOMIC_RELEASE);
+        } else if (act == SMART60_ACTION_UPSHIFT_60) {
+            g_smart40_up_ms = gpu_ms_per_frame;
+            g_smart40_up_fps = fps;
+            __atomic_store_n(&g_smart40_up_req, 1, __ATOMIC_RELEASE);
         }
     } else {
-        load_streak = up_streak = 0;
+        smart60_reset_streaks(&s60);
     }
     if (fm != 4 || lvl >= 2 || (batt_dc > 0 ? batt_dc < sat_batt_dc : lvl < 1)) {
         streak = 0;
@@ -642,4 +627,8 @@ void framepace_gpu_sat_sample(double gpu_ms_per_frame, double fps) {
     } else {
         streak = 0;
     }
+}
+
+void framepace_gpu_sat_sample(double gpu_ms_per_frame, double fps) {
+    framepace_gpu_sat_sample_ex(gpu_ms_per_frame, 0.0, fps);
 }

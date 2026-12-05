@@ -865,7 +865,11 @@ static int fix_near_plane(Cpu *c) {  // ldr s0, [x19, #0x134]
     static int on = -1;
     if (on < 0) { const char *e = getenv("LARECOMP_NEAR_LOG"); on = e && atoi(e) != 0; }
     static int guide = -1;
-    if (guide < 0) { const char *e = getenv("LARECOMP_INPUT_GUIDE"); guide = e && atoi(e) != 0; }
+    if (guide < 0) {
+        const char *e = getenv("LARECOMP_INPUT_GUIDE");
+        const char *rec = getenv("LARECOMP_INPUT_RECORD");
+        guide = (e && atoi(e) != 0) || (rec && *rec);
+    }
     if (!on && !guide) return r;
     float near_v, far_v, fovy, out, cam_dist = -1.0f;
     memcpy(&near_v, (const void *)(uintptr_t)(c->x[19] + 0x134), 4);
@@ -888,9 +892,14 @@ static int fix_near_plane(Cpu *c) {  // ldr s0, [x19, #0x134]
             }
         }
     }
-    if (guide && cam_dist > 0.1f) {
+    if (guide) {
         extern void input_guide_camera(const float *, const float *);
-        input_guide_camera(pos, at);
+        extern void input_guide_camera_clear(void);
+        if (rt_in_cutscene() || widescreen_talk()) {
+            input_guide_camera_clear();
+        } else if (cam_dist > 0.1f && !(pos[0] == 0.0f && pos[1] == 0.0f && pos[2] == 10.0f)) {
+            input_guide_camera(pos, at);
+        }
     }
     if (!on) return r;
     static float lo = -9.0f, ld = -9.0f;

@@ -20,10 +20,10 @@
 #include "../maxwell/shader.h"
 
 #define MW_META_MAGIC   "TOTKSMT1"
-#define MW_META_VERSION 3u  // the file layout
+#define MW_META_VERSION 4u  // 4: store VS identity (fb_fetch_vs_h1/h2) for ALL fragment .smeta records
 // Bump when exec.c derives the stored per-program values differently (vs_uses_vid, fs_gather), or the translator
 // reads something new that the key doesn't cover; the build id (translate.c, shader.h, this file, shaders.c) covers the rest.
-#define MW_META_LOGIC   1u
+#define MW_META_LOGIC   4u
 
 // A new ShaderKey / ShaderInfo / ShaderTexture field must be hashed (key) or stored (file) below first.
 _Static_assert(sizeof(bool) == 1 && sizeof(ShaderKey) == 72, "ShaderKey changed: update mw_stage_key");
@@ -107,10 +107,12 @@ typedef struct {
     uint32_t fs_gather;
     uint32_t local_mem;
     uint32_t num_insts;
-    uint32_t fb_fetch_cand_mask;
+    uint32_t fb_fetch_cand_mask;  // VS+FS 1:1 fb_fetch_cand_mask (validated against fb_fetch_vs_h1/h2)
+    uint64_t fb_fetch_vs_h1;      // vertex stage meta_h1 that proved fb_fetch_cand_mask (0 if none)
+    uint64_t fb_fetch_vs_h2;      // vertex stage meta_h2 that proved fb_fetch_cand_mask (0 if none)
     uint64_t payload_hash;  // over everything before it, then the textures
 } MwMetaHdr;
-_Static_assert(sizeof(MwMetaHdr) == 168, "MwMetaHdr must stay 168 bytes without padding");
+_Static_assert(sizeof(MwMetaHdr) == 184, "MwMetaHdr must stay 184 bytes without padding");
 
 typedef struct {
     uint32_t handle_offset;
@@ -241,7 +243,8 @@ static inline uint64_t mw_meta_payload_hash(const MwMetaHdr *hdr, const MwMetaTe
 }
 
 static inline bool mw_meta_store(const char *dir, uint64_t h1, uint64_t h2, int stage, const ShaderInfo *si,
-                                 uint64_t spv_hash, size_t spv_nwords, bool vs_uses_vid, uint8_t fs_gather) {
+                                 uint64_t spv_hash, size_t spv_nwords, bool vs_uses_vid, uint8_t fs_gather,
+                                 uint64_t fb_fetch_vs_h1, uint64_t fb_fetch_vs_h2) {
     if (!dir || !*dir || !h1 || !h2 || !si || !spv_hash || !spv_nwords || spv_nwords > 0xFFFFFFFFu || si->ntex < 0 ||
         si->ntex > 64)
         return false;
@@ -279,7 +282,9 @@ static inline bool mw_meta_store(const char *dir, uint64_t h1, uint64_t h2, int 
     hdr.fs_gather = fs_gather;
     hdr.local_mem = si->local_mem;
     hdr.num_insts = si->num_insts;
-    hdr.fb_fetch_cand_mask = si->fb_fetch_cand_mask;
+    hdr.fb_fetch_cand_mask = (uint32_t)si->fb_fetch_cand_mask;
+    hdr.fb_fetch_vs_h1 = (stage == STAGE_FRAGMENT) ? fb_fetch_vs_h1 : 0;
+    hdr.fb_fetch_vs_h2 = (stage == STAGE_FRAGMENT) ? fb_fetch_vs_h2 : 0;
 
     MwMetaTex tex[64];
     memset(tex, 0, sizeof tex);
@@ -316,9 +321,11 @@ static inline bool mw_meta_store(const char *dir, uint64_t h1, uint64_t h2, int 
 
 // The program's ShaderInfo (msl NULL: free it with maxwell_free), or NULL for a missing / short / corrupt / old /
 // other-key file - the caller then translates.
-static inline ShaderInfo *mw_meta_load(const char *dir, uint64_t want_h1, uint64_t want_h2, int want_stage,
-                                       uint64_t *out_spv_hash, size_t *out_spv_nwords, bool *out_vs_uses_vid,
-                                       uint8_t *out_fs_gather) {
+static inline ShaderInfo *mw_meta_load_ex(const char *dir, uint64_t want_h1, uint64_t want_h2, int want_stage,
+                                          uint64_t *out_spv_hash, size_t *out_spv_nwords, bool *out_vs_uses_vid,
+                                          uint8_t *out_fs_gather, uint64_t want_vs_h1, uint64_t want_vs_h2,
+                                          bool *out_vs_cand_mismatch) {
+    if (out_vs_cand_mismatch) *out_vs_cand_mismatch = false;
     if (!dir || !*dir || !want_h1 || !want_h2 || !out_spv_hash || !out_spv_nwords ||
         (want_stage != STAGE_VERTEX && want_stage != STAGE_FRAGMENT))
         return NULL;
@@ -383,11 +390,25 @@ static inline ShaderInfo *mw_meta_load(const char *dir, uint64_t want_h1, uint64
     si->reads_frag_z = (hdr.bool_flags & MW_BF_READS_FRAG_Z) != 0;
     si->local_mem = hdr.local_mem;
     si->num_insts = hdr.num_insts;
-    si->fb_fetch_cand_mask = (uint16_t)hdr.fb_fetch_cand_mask;
+    uint16_t raw_cand = (uint16_t)(hdr.fb_fetch_cand_mask & 0xFFFFu);
+    if (want_stage == STAGE_FRAGMENT &&
+        (!want_vs_h1 || !want_vs_h2 || hdr.fb_fetch_vs_h1 != want_vs_h1 || hdr.fb_fetch_vs_h2 != want_vs_h2)) {
+        si->fb_fetch_cand_mask = 0;  // never reuse another VS's 1:1 proof (positive OR zero) on a different VS
+        if (out_vs_cand_mismatch) *out_vs_cand_mismatch = true;
+    } else {
+        si->fb_fetch_cand_mask = raw_cand;
+    }
 
     *out_spv_hash = hdr.spv_hash;
     *out_spv_nwords = hdr.spv_nwords;
     if (out_vs_uses_vid) *out_vs_uses_vid = (hdr.bool_flags & MW_BF_VS_USES_VID) != 0;
     if (out_fs_gather) *out_fs_gather = (uint8_t)hdr.fs_gather;
     return si;
+}
+
+static inline ShaderInfo *mw_meta_load(const char *dir, uint64_t want_h1, uint64_t want_h2, int want_stage,
+                                       uint64_t *out_spv_hash, size_t *out_spv_nwords, bool *out_vs_uses_vid,
+                                       uint8_t *out_fs_gather, uint64_t want_vs_h1, uint64_t want_vs_h2) {
+    return mw_meta_load_ex(dir, want_h1, want_h2, want_stage, out_spv_hash, out_spv_nwords,
+                           out_vs_uses_vid, out_fs_gather, want_vs_h1, want_vs_h2, NULL);
 }

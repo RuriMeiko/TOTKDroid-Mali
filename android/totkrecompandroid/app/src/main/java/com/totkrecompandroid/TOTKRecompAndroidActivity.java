@@ -134,6 +134,27 @@ public class TOTKRecompAndroidActivity extends SDLActivity {
 
     @Override
     protected void onCreate(Bundle state) {
+        // Apply launch intent `env` overrides FIRST (before any fallible asset/library setup) so
+        // isolation vars like LARECOMP_SETTINGS / LARECOMP_SAVE_DIR are guaranteed active even if
+        // asset copy throws IOException and SDL still initializes.
+        String env = getIntent() != null ? getIntent().getStringExtra("env") : null;
+        boolean recents = getIntent() != null && (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
+        if (env != null) {  // (a piece without '=' continues the previous value: LARECOMP_GPUPROF_AT=1500,1750)
+            try {
+                String name = null, value = null;
+                for (String kv : env.trim().split("[,\\s]+")) {
+                    int eq = kv.indexOf('=');
+                    if (eq > 0) {
+                        if (name != null && (!recents || KEEP_FROM_RECENTS.contains(name))) setenv(name, value);
+                        name = kv.substring(0, eq);
+                        value = kv.substring(eq + 1);
+                    } else if (name != null) value += "," + kv;
+                }
+                if (name != null && (!recents || KEEP_FROM_RECENTS.contains(name))) setenv(name, value);
+            } catch (ErrnoException e) {
+                Log.e(TAG, "env setup: " + e);
+            }
+        }
         try {
             File res = new File(getFilesDir(), "res");
             copyAssets("res", res);
@@ -148,31 +169,12 @@ public class TOTKRecompAndroidActivity extends SDLActivity {
             setenv("LARECOMP_GEN_DIR", gen.getAbsolutePath());
             if (getIntent() != null && SYSTEM_DRIVER.equals(getIntent().getAction())) dropCustomDriver();
             File driver = customDriver();
-            setenv("LARECOMP_VK_DRIVER", driver != null ? driver.getAbsolutePath() : "");
-            // testing: the runtime's LARECOMP_* switches from the launch intent, separated by commas (adb shell drops
-            // the quotes around spaces), e.g. LARECOMP_VK_DRIVER= is the system driver:
-            // adb shell am start -n com.totkrecompandroid/com.totkrecompandroid.TOTKRecompAndroidActivity --es env LARECOMP_NO_LAUNCHER=1,LARECOMP_VK_DRIVER=
-            String env = getIntent() != null ? getIntent().getStringExtra("env") : null;
-            // Opened again from the recent apps, Android hands back that test launch's intent: keep only which game
-            // version it ran (a scripted input left in it ignored the touch screen - the menu looked frozen)
-            boolean recents = getIntent() != null && (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
-            if (env != null) {  // (a piece without '=' continues the previous value: LARECOMP_GPUPROF_AT=1500,1750)
-                String name = null, value = null;
-                for (String kv : env.trim().split("[,\\s]+")) {
-                    int eq = kv.indexOf('=');
-                    if (eq > 0) {
-                        if (name != null && (!recents || KEEP_FROM_RECENTS.contains(name))) setenv(name, value);
-                        name = kv.substring(0, eq);
-                        value = kv.substring(eq + 1);
-                    } else if (name != null) value += "," + kv;
-                }
-                if (name != null && (!recents || KEEP_FROM_RECENTS.contains(name))) setenv(name, value);
-                // (debugging) the game code built on the phone, out where adb can read it: a crash's host addresses
-                if (env.contains("LARECOMP_EXPORT_GAMELIB")) {
-                    File lib = new File(res, "totkgame.so");
-                    if (lib.exists()) try (InputStream in = new FileInputStream(lib)) {
-                        copy(in, new File(getExternalFilesDir(null), "totkgame-export.so"));
-                    }
+            if (Os.getenv("LARECOMP_VK_DRIVER") == null)
+                setenv("LARECOMP_VK_DRIVER", driver != null ? driver.getAbsolutePath() : "");
+            if (env != null && env.contains("LARECOMP_EXPORT_GAMELIB")) {
+                File lib = new File(res, "totkgame.so");
+                if (lib.exists()) try (InputStream in = new FileInputStream(lib)) {
+                    copy(in, new File(getExternalFilesDir(null), "totkgame-export.so"));
                 }
             }
         } catch (IOException | ErrnoException e) {

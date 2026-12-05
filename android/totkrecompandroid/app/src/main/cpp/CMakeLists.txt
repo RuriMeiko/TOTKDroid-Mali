@@ -60,7 +60,7 @@ set(IMGUI ${R}/third_party/imgui)
 set(IMGUI_SRC ${IMGUI}/imgui.cpp ${IMGUI}/imgui_draw.cpp ${IMGUI}/imgui_tables.cpp ${IMGUI}/imgui_widgets.cpp
     ${IMGUI}/backends/imgui_impl_sdl3.cpp ${IMGUI}/backends/imgui_impl_vulkan.cpp)
 
-add_library(main SHARED ${RT_SRC} ${R}/runtime/platform/android.c ${VK_SRC} ${UI_SRC} ${IMGUI_SRC}
+add_library(main SHARED ${RT_SRC} ${R}/runtime/platform/android.c ${R}/runtime/npu/npu_probe.c ${VK_SRC} ${UI_SRC} ${IMGUI_SRC}
             ${DEPS}/volk/volk.c ${R}/android/common/guest_window.c ${R}/runtime/native_gate.S
             ${R}/third_party/zstd/zstddeclib.c)  # (zstd: the game's .zs files, ui/touch_controls.mm)
 # the UI sources are plain C++ apart from __APPLE__ blocks (compiled as C++ on Android)

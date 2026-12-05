@@ -3,7 +3,7 @@
 # Run on every build; the file changes only when the value does.
 set(mw_parts "")
 foreach(f runtime/nvn/maxwell/translate.c runtime/nvn/maxwell/shader.h runtime/nvn/vulkan/shader_meta_cache.h
-          runtime/nvn/vulkan/shader_cache.h runtime/nvn/vulkan/shaders.c)
+          runtime/nvn/vulkan/shader_cache.h runtime/nvn/vulkan/shaders.c runtime/nvn/vulkan/fb_fetch_analyze.h)
     if(EXISTS "${R}/${f}")
         file(SHA256 "${R}/${f}" fh)
         string(APPEND mw_parts "${f}:${fh}\n")

@@ -496,7 +496,10 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
         renderer_wait_seq(target);
     } else
 #endif
-    if (flush) renderer_flush();
+    if (flush) {
+        extern void renderer_flush_exclusive(void);
+        renderer_flush_exclusive();
+    }
     else if (whole) renderer_sync();
     else renderer_wait_seq(sync_of(A(0))->seq);  // only the submission that holds this fence
 #ifdef __ANDROID__
@@ -560,6 +563,9 @@ uint32_t nvn_pool_flags_at(uint64_t addr, uint64_t size) {
 uint32_t nvn_pool_table_generation(void) {
     return atomic_load_explicit(&g_nvn_pool_table.gen, memory_order_acquire);
 }
+bool nvn_pool_bounds_at(uint64_t addr, uint64_t *lo_out, uint64_t *hi_out) {
+    return nvn_pool_table_bounds_at(&g_nvn_pool_table, addr, lo_out, hi_out);
+}
 RT_ON_RESET(nvn_pool_table_reset) { nvn_pool_table_clear(&g_nvn_pool_table); }
 
 NVN(nvnMemoryPoolBuilderSetDevice) { G(uint64_t, A(0), 0) = A(1); }
@@ -582,16 +588,32 @@ NVN(nvnMemoryPoolInitialize) {
     SET_HOST(A(0), p);
     RET(1);
 }
+static pthread_mutex_t g_live_lock;
+static void texture_detach_pool_locked(NvnPool *p);
+static void texture_purge_pool(NvnPool *p);
 NVN(nvnMemoryPoolFinalize) {
+    // Step 1: atomically detach guest handle + mark p->finalizing + mark pool textures pool_finalized
+    // under g_live_lock so concurrent nvnTextureInitialize can never capture a finalizing/freed pool.
+    pthread_mutex_lock(&g_live_lock);
     NvnPool *p = HOST(NvnPool, A(0));
     if (p) {
+        SET_HOST(A(0), 0);
+        p->finalizing = true;
+        texture_detach_pool_locked(p);
+    }
+    pthread_mutex_unlock(&g_live_lock);
+    if (p) {
+        // Remove from pool table before draining so gres_learn / pool watch immediately stop covering [storage, end).
+        nvn_pool_table_remove(&g_nvn_pool_table, p);
+        // Step 2: drain all queued commands, GPU work, and TexContentCache entries over [storage, storage+size).
         // Virtual pools alias physical pools whose underlying storage stays alive.
         if (p->storage && p->size && !(p->flags & NVN_POOL_FLAG_VIRTUAL))
             backend_pool_finalize(p->storage, p->size);
-        nvn_pool_table_remove(&g_nvn_pool_table, p);
+        // Step 3: now that all in-flight command buffers referencing `p`'s retired textures have drained,
+        // release matching g_retired entries (destroying backends OUTSIDE g_live_lock) and null out e->pool before free(p).
+        texture_purge_pool(p);
         free(p);
     }
-    SET_HOST(A(0), 0);
 }
 NVN(nvnMemoryPoolSetDebugLabel) { (void)c; }
 NVN(nvnMemoryPoolMap) { RET(HOST(NvnPool, A(0))->storage); }
@@ -834,10 +856,11 @@ static NvnTexture *texture_from_builder(uint64_t b) {
     memcpy(t->swizzle, (void *)(uintptr_t)(b + 0x28), 4);
     t->ds_mode = G(uint32_t, b, 0x2C);
     t->stride = G(uint64_t, b, 0x30);
-    uint64_t pool = G(uint64_t, b, 0x38);
-    t->pool = pool ? HOST(NvnPool, pool) : NULL;
+    // Pool pointer and storage address are resolved under g_live_lock in nvnTextureInitialize
+    // so concurrent nvnMemoryPoolFinalize can never race or leave t->pool dangling.
+    t->pool = NULL;
     t->pool_offset = G(uint64_t, b, 0x40);
-    t->addr = t->pool ? t->pool->storage + t->pool_offset : 0;
+    t->addr = 0;
     builder_layout(b, &t->layout);
     t->debug_id = next_debug_id++;
     return t;
@@ -902,7 +925,8 @@ static void owner_put(uint64_t g, NvnTexture *t) {  // (g owns nothing: owner_ta
 static bool texture_same_desc(const NvnTexture *a, const NvnTexture *b) {
     if (a == b) return true;
     if (!a || !b) return false;
-    return a->addr == b->addr && a->pool_offset == b->pool_offset && a->target == b->target && a->flags == b->flags &&
+    return !a->pool_finalized && !b->pool_finalized && a->pool == b->pool &&
+           a->addr == b->addr && a->pool_offset == b->pool_offset && a->target == b->target && a->flags == b->flags &&
            a->width == b->width && a->height == b->height && a->depth == b->depth &&
            a->levels == b->levels && a->format == b->format && a->samples == b->samples &&
            a->ds_mode == b->ds_mode && a->stride == b->stride &&
@@ -957,34 +981,58 @@ typedef struct { NvnTexture *t; uint64_t frame; } RetiredTexture;
 static RetiredTexture *g_retired;
 static int g_nretired, g_cap_retired;
 static void texreg_dead(NvnTexture *t);
-static void texture_release(NvnTexture *t) {  // g_live_lock; render work drained by the backend
-    if (--t->refs) return;
-#ifdef __ANDROID__
-    static int queued = -1;  // (its backend destroyed by the render thread in queue order: texreg_dead)
-    if (queued < 0) queued = vk_async_on() && (!getenv("LARECOMP_TEXREG_QUEUE") || atoi(getenv("LARECOMP_TEXREG_QUEUE")));
-    if (!queued) backend_texture_destroyed(t);
-#else
-    backend_texture_destroyed(t);
-#endif
+static void texreg_reset(void);
+static void texture_unlink_hash_locked(NvnTexture *t) {
+    if (!t->addr) return;
+    for (NvnTexture **p = &g_desc_hash[desc_hash(t->addr)]; *p; p = &(*p)->hnext) {
+        if (*p == t) { *p = t->hnext; t->hnext = NULL; break; }
+    }
+}
+static NvnTexture *texture_release_locked(NvnTexture *t) {  // g_live_lock held; returns t if doomed (destroy OUTSIDE lock!)
+    if (--t->refs) return NULL;
     if (t->prev) t->prev->next = t->next;
     else g_all_tex = t->next;
     if (t->next) t->next->prev = t->prev;
-    if (t->addr)
-        for (NvnTexture **p = &g_desc_hash[desc_hash(t->addr)]; *p; p = &(*p)->hnext)
-            if (*p == t) { *p = t->hnext; break; }
+    t->prev = t->next = NULL;
+    texture_unlink_hash_locked(t);
+    return t;
+}
+static void texture_destroy_batch(NvnTexture **doomed, int ndoomed) {  // MUST be called WITHOUT g_live_lock!
+    if (ndoomed <= 0) return;
 #ifdef __ANDROID__
-    if (queued) { texreg_dead(t); return; }
+    static int queued = -1;
+    if (queued < 0) queued = vk_async_on() && (!getenv("LARECOMP_TEXREG_QUEUE") || atoi(getenv("LARECOMP_TEXREG_QUEUE")));
 #endif
-    free(t);
+    for (int i = 0; i < ndoomed; i++) {
+        NvnTexture *t = doomed[i];
+#ifdef __ANDROID__
+        if (queued) { texreg_dead(t); continue; }
+#endif
+        backend_texture_destroyed(t);
+        free(t);
+    }
 }
 static void texture_retire(NvnTexture *t) {
     extern uint64_t renderer_present_count(void);
     uint64_t now = renderer_present_count();
+    NvnTexture *stack_doomed[64];
+    NvnTexture **doomed = stack_doomed;
+    int ndoomed = 0, cap_doomed = 64;
     pthread_mutex_lock(&g_live_lock);
     int k = 0;
     for (int i = 0; i < g_nretired; i++) {
         if (g_retired[i].frame + RETIRE_FRAMES <= now) {
-            texture_release(g_retired[i].t);
+            NvnTexture *d = texture_release_locked(g_retired[i].t);
+            if (d) {
+                if (ndoomed == cap_doomed) {
+                    int nc = cap_doomed * 2;
+                    NvnTexture **nb = (doomed == stack_doomed) ? malloc((size_t)nc * sizeof *nb) : realloc(doomed, (size_t)nc * sizeof *nb);
+                    if (!nb) FATAL("nvn: out of memory retiring textures\n");
+                    if (doomed == stack_doomed) memcpy(nb, stack_doomed, sizeof stack_doomed);
+                    doomed = nb; cap_doomed = nc;
+                }
+                doomed[ndoomed++] = d;
+            }
         } else {
             g_retired[k++] = g_retired[i];
         }
@@ -998,6 +1046,76 @@ static void texture_retire(NvnTexture *t) {
     g_retired[g_nretired].t = t, g_retired[g_nretired].frame = now;
     g_nretired++;
     pthread_mutex_unlock(&g_live_lock);
+    // Destroy backends strictly OUTSIDE g_live_lock to prevent core-0 / g_live_lock AB-BA deadlock!
+    texture_destroy_batch(doomed, ndoomed);
+    if (doomed != stack_doomed) free(doomed);
+}
+static void texture_detach_pool_locked(NvnPool *p) {
+    if (!p) return;
+    bool phys = p->storage && p->size && !(p->flags & NVN_POOL_FLAG_VIRTUAL);
+    uint64_t plo = p->storage, phi = phys && plo <= UINT64_MAX - p->size ? plo + p->size : 0;
+    for (NvnTexture *e = g_all_tex; e; e = e->next) {
+        bool in_pool = (e->pool == p) || (phys && e->addr && e->addr >= plo && e->addr < phi);
+        if (in_pool) {
+            e->pool_finalized = true;
+            e->finalized = true;
+            texture_unlink_hash_locked(e);
+        }
+    }
+}
+static void texture_purge_pool(NvnPool *p) {
+    if (!p) return;
+    bool phys = p->storage && p->size && !(p->flags & NVN_POOL_FLAG_VIRTUAL);
+    uint64_t plo = p->storage, phi = phys && plo <= UINT64_MAX - p->size ? plo + p->size : 0;
+    NvnTexture *stack_doomed[64];
+    NvnTexture **doomed = stack_doomed;
+    int ndoomed = 0, cap_doomed = 64;
+    pthread_mutex_lock(&g_live_lock);
+    int k = 0;
+    for (int i = 0; i < g_nretired; i++) {
+        NvnTexture *rt = g_retired[i].t;
+        bool match = (rt->pool == p) || (phys && rt->addr && rt->addr >= plo && rt->addr < phi);
+        if (match) {
+            NvnTexture *d = texture_release_locked(rt);
+            if (d) {
+                if (ndoomed == cap_doomed) {
+                    int nc = cap_doomed * 2;
+                    NvnTexture **nb = (doomed == stack_doomed) ? malloc((size_t)nc * sizeof *nb) : realloc(doomed, (size_t)nc * sizeof *nb);
+                    if (!nb) FATAL("nvn: out of memory purging pool textures\n");
+                    if (doomed == stack_doomed) memcpy(nb, stack_doomed, sizeof stack_doomed);
+                    doomed = nb; cap_doomed = nc;
+                }
+                doomed[ndoomed++] = d;
+            }
+        } else {
+            g_retired[k++] = g_retired[i];
+        }
+    }
+    g_nretired = k;
+    for (NvnTexture *e = g_all_tex; e; e = e->next) {
+        if (e->pool == p) {
+            e->pool_finalized = true;
+            e->finalized = true;
+            e->pool = NULL;
+            texture_unlink_hash_locked(e);
+        }
+    }
+    pthread_mutex_unlock(&g_live_lock);
+    texture_destroy_batch(doomed, ndoomed);
+    if (doomed != stack_doomed) free(doomed);
+}
+bool nvn_texture_retain_live(NvnTexture *t) {
+    if (!t) return false;
+    bool ok = false;
+    pthread_mutex_lock(&g_live_lock);
+    for (NvnTexture *e = g_all_tex; e; e = e->next) {
+        if (e == t && !e->finalized && !e->pool_finalized) { e->refs++; ok = true; break; }
+    }
+    pthread_mutex_unlock(&g_live_lock);
+    return ok;
+}
+void nvn_texture_release_live(NvnTexture *t) {
+    if (t) texture_retire(t);
 }
 static void texture_drop_owner(NvnTexture *t) {
     pthread_mutex_lock(&g_live_lock);
@@ -1007,8 +1125,10 @@ static void texture_drop_owner(NvnTexture *t) {
 }
 RT_ON_RESET(textures_reset) {
     // main.c has already stopped guest threads and reset the renderer.
+    texreg_reset();
     while (g_all_tex) {
         NvnTexture *next = g_all_tex->next;
+        free(g_all_tex->early_rgba);
         free(g_all_tex);
         g_all_tex = next;
     }
@@ -1049,32 +1169,22 @@ NVN(nvnTextureInitialize) {
     // as at a finalize - unless the description is the same.
     g_tex_stat_init++;
     NvnTexture *t = texture_from_builder(A(1));
-    if (nvn_watch_texaddr() && t->addr <= nvn_watch_texaddr() && nvn_watch_texaddr() < t->addr + tegra_total_size(&t->layout))
-        LOG("[watch] init %llx: %ux%ux%u fmt %#x flags %#x target %u levels %u at %llx (pool offset %llx, samples %u, "
-            "ds %u, stride %llu, swizzle %u %u %u %u, block %u/%u) (lr %llx)\n", (unsigned long long)A(0),
-            t->width, t->height, t->depth, t->format, t->flags, t->target, t->levels, (unsigned long long)t->addr,
-            (unsigned long long)t->pool_offset, t->samples, t->ds_mode, (unsigned long long)t->stride, t->swizzle[0],
-            t->swizzle[1], t->swizzle[2], t->swizzle[3], t->layout.block_height_log2, t->layout.block_depth_log2,
-            (unsigned long long)c->x[30]);
-    {  // LARECOMP_WATCH_READ_TEX=<w>x<h>x<d>: who reads the storage of the first texture of that shape (dispatch.c)
-        static int ww = -1, wh, wd, wf = -1;
-        if (ww < 0) {
-            ww = 0;
-            const char *e = getenv("LARECOMP_WATCH_READ_TEX");
-            if (e) sscanf(e, "%dx%dx%d:%x", &ww, &wh, &wd, &wf);  // (each texture of that shape [and format], up to 16: dispatch.c)
-        }
-        if (ww >= 0 && (ww || wh || wd) && (!ww || (int)t->width == ww) && (!wh || (int)t->height == wh) &&
-            (!wd || (int)t->depth == wd) && (wf < 0 || (int)t->format == wf) && tegra_total_size(&t->layout) >= 0x10000) {  // (0: any; not the small ones: pages shared with the heap)
-            extern void rt_range_watch(uint64_t lo, uint64_t hi);
-            LOG("[rwatch] texture %llx %ux%ux%u fmt %#x at %llx size %#llx\n", (unsigned long long)A(0), t->width,
-                t->height, t->depth, t->format,
-                (unsigned long long)t->addr, (unsigned long long)tegra_total_size(&t->layout));
-            rt_range_watch(t->addr, t->addr + tegra_total_size(&t->layout));
-        }
-    }
+    uint64_t guest_pool = G(uint64_t, A(1), 0x38);
     pthread_mutex_lock(&g_live_lock);
+    NvnPool *pool_p = guest_pool ? HOST(NvnPool, guest_pool) : NULL;
+    if (guest_pool && (!pool_p || pool_p->finalizing)) {
+        pthread_mutex_unlock(&g_live_lock);
+        free(t);
+        SET_HOST(A(0), 0);
+        RET(0);
+        return;
+    }
+    if (pool_p) {
+        t->pool = pool_p;
+        t->addr = pool_p->storage + t->pool_offset;
+    }
     NvnTexture *old = owner_take(A(0));
-    NvnTexture *same = old && texture_same_storage(old, t) ? old : texture_find_same(t);
+    NvnTexture *same = !t->pool_finalized && old && texture_same_storage(old, t) ? old : (!t->pool_finalized ? texture_find_same(t) : NULL);
     uint8_t swizzle[4];
     memcpy(swizzle, t->swizzle, 4);
     uint64_t debug_id = t->debug_id;
@@ -1091,7 +1201,7 @@ NVN(nvnTextureInitialize) {
         t = same;
         g_tex_stat_reused++;
     } else {
-        if (ENV("LARECOMP_LOG_TEXALIAS"))  // the same memory and size as a live texture, yet another image: why
+        if (ENV("LARECOMP_LOG_TEXALIAS") && t->addr)  // the same memory and size as a live texture, yet another image: why
             for (NvnTexture *e = g_desc_hash[desc_hash(t->addr)]; e; e = e->hnext)
                 if (e->addr == t->addr && e->width == t->width && e->height == t->height) {
                     static int n;
@@ -1109,9 +1219,34 @@ NVN(nvnTextureInitialize) {
     }
     t->refs++;
     t->owners++;
-    t->finalized = false;
+    if (!t->pool_finalized) t->finalized = false;
     owner_put(A(0), t);
+    uint64_t watch_addr = t->addr;
+    uint64_t watch_size = tegra_total_size(&t->layout);
+    uint64_t watch_pool_off = t->pool_offset;
     pthread_mutex_unlock(&g_live_lock);
+    if (nvn_watch_texaddr() && watch_addr && watch_addr <= nvn_watch_texaddr() && nvn_watch_texaddr() < watch_addr + watch_size)
+        LOG("[watch] init %llx: %ux%ux%u fmt %#x flags %#x target %u levels %u at %llx (pool offset %llx, samples %u, "
+            "ds %u, stride %llu, swizzle %u %u %u %u, block %u/%u) (lr %llx)\n", (unsigned long long)A(0),
+            t->width, t->height, t->depth, t->format, t->flags, t->target, t->levels, (unsigned long long)watch_addr,
+            (unsigned long long)watch_pool_off, t->samples, t->ds_mode, (unsigned long long)t->stride, swizzle[0],
+            swizzle[1], swizzle[2], swizzle[3], t->layout.block_height_log2, t->layout.block_depth_log2,
+            (unsigned long long)c->x[30]);
+    {  // LARECOMP_WATCH_READ_TEX=<w>x<h>x<d>: who reads the storage of the first texture of that shape (dispatch.c)
+        static int ww = -1, wh, wd, wf = -1;
+        if (ww < 0) {
+            ww = 0;
+            const char *e = getenv("LARECOMP_WATCH_READ_TEX");
+            if (e) sscanf(e, "%dx%dx%d:%x", &ww, &wh, &wd, &wf);
+        }
+        if (watch_addr && ww >= 0 && (ww || wh || wd) && (!ww || (int)t->width == ww) && (!wh || (int)t->height == wh) &&
+            (!wd || (int)t->depth == wd) && (wf < 0 || (int)t->format == wf) && watch_size >= 0x10000) {
+            extern void rt_range_watch(uint64_t lo, uint64_t hi);
+            LOG("[rwatch] texture %llx %ux%ux%u fmt %#x at %llx size %#llx\n", (unsigned long long)A(0), t->width,
+                t->height, t->depth, t->format, (unsigned long long)watch_addr, (unsigned long long)watch_size);
+            rt_range_watch(watch_addr, watch_addr + watch_size);
+        }
+    }
     if (old) {
         g_tex_stat_reinit++;
         static uint64_t n;
@@ -1240,17 +1375,37 @@ static void texels_region(Cpu *c, bool to_linear, bool strided) {
     extern bool vk_texture_read_texels(NvnTexture *t, uint32_t level, uint32_t first_layer, uint32_t nlayers, uint32_t x0,
                                        uint32_t y0, uint32_t wb, uint32_t hb, uint8_t *dst, uint64_t row, uint64_t img);
     bool from_gpu = to_linear && layers && vk_texture_read_texels(t, level, layer0 + (uint32_t)r[2], d, x0, y0, wb, hb, lin, row, img);
+    bool linear_tex = (t->flags & 0x50) != 0;
+    uint64_t lin_dst_stride = 0;
+    if (linear_tex) {
+        extern uint64_t nvn_linear_rt_pitch(uint64_t row_bytes);
+        lin_dst_stride = (t->flags & 0x10) ? t->stride : nvn_linear_rt_pitch((uint64_t)l.wb * fi->bpb);
+        if (!lin_dst_stride) lin_dst_stride = (uint64_t)l.wb * fi->bpb;
+    }
     for (uint32_t k = 0; k < (layers ? d : 1) && !from_gpu; k++) {
         uint64_t at = layers ? (uint64_t)(layer0 + (uint32_t)r[2] + k) * tegra_layer_size(&t->layout) : 0;
         if (layers && layer0 + (uint32_t)r[2] + k >= (t->layout.layers ? t->layout.layers : 1)) break;
-        tegra_copy_region(base + at + l.offset, lin + k * img, row, img, &l, fi->bpb, x0, y0, layers ? 0 : (uint32_t)r[2],
-                          wb, hb, layers ? 1 : d, to_linear);
+        if (linear_tex) {
+            uint8_t *surf = base + at + l.offset;
+            uint8_t *lbuf = lin + k * img;
+            uint64_t span = (uint64_t)wb * fi->bpb;
+            for (uint32_t y = 0; y < hb; y++) {
+                uint8_t *srow = surf + (uint64_t)(y0 + y) * lin_dst_stride + (uint64_t)x0 * fi->bpb;
+                uint8_t *lrow = lbuf + (uint64_t)y * row;
+                if (to_linear) memcpy(lrow, srow, span);
+                else memcpy(srow, lrow, span);
+            }
+        } else {
+            tegra_copy_region(base + at + l.offset, lin + k * img, row, img, &l, fi->bpb, x0, y0, layers ? 0 : (uint32_t)r[2],
+                              wb, hb, layers ? 1 : d, to_linear);
+        }
     }
     if (!to_linear) backend_pool_written(t->addr, tegra_total_size(&t->layout));
     if (!to_linear) {  // (into a texture the GPU drew in: its image gets the rectangle on its next use - vulkan/textures.c)
         extern void renderer_texels_written(NvnTexture *t, uint32_t level, uint32_t layer0, uint32_t nlayers, uint32_t xb,
-                                            uint32_t yb, uint32_t wb, uint32_t hb);
-        renderer_texels_written(t, level, layers ? layer0 + (uint32_t)r[2] : 0, layers ? d : 1, x0, y0, wb, hb);
+                                            uint32_t yb, uint32_t wb, uint32_t hb, uint32_t z0, uint32_t nz);
+        renderer_texels_written(t, level, layers ? layer0 + (uint32_t)r[2] : 0, layers ? d : 1, x0, y0, wb, hb,
+                                layers ? 0 : (uint32_t)r[2], layers ? 1 : d);
     }
     if (nvn_watch_texaddr() && t->addr <= nvn_watch_texaddr() && nvn_watch_texaddr() < t->addr + tegra_total_size(&t->layout))
         LOG("[watch] %s %ux%u fmt %#x level %u region %d,%d,%d %dx%dx%d, first bytes %02x %02x %02x %02x\n",
@@ -1404,6 +1559,7 @@ RT_ON_RESET(desc_pools_reset) {
     while (g_all_desc_pools) {
         NvnDescPool *next = g_all_desc_pools->next;
         free(g_all_desc_pools->entries);
+        free(g_all_desc_pools->latest);
         free(g_all_desc_pools);
         g_all_desc_pools = next;
     }
@@ -1479,6 +1635,23 @@ static void texreg_dead(NvnTexture *t) {
         if (!g_texreg_dead) FATAL("nvn: out of memory releasing textures\n");
     }
     g_texreg_dead[g_texreg_ndead++] = t;
+    pthread_mutex_unlock(&g_texreg_lock);
+}
+static void texreg_reset(void) {
+    pthread_mutex_lock(&g_texreg_lock);
+    free(g_texreg_out);
+    g_texreg_out = NULL;
+    g_texreg_nout = g_texreg_capout = 0;
+    free(g_texreg);
+    g_texreg = NULL;
+    g_texreg_cap = 0;
+    for (size_t i = 0; i < g_texreg_ndead; i++) {
+        free(g_texreg_dead[i]->early_rgba);
+        free(g_texreg_dead[i]);
+    }
+    free(g_texreg_dead);
+    g_texreg_dead = NULL;
+    g_texreg_ndead = g_texreg_capdead = 0;
     pthread_mutex_unlock(&g_texreg_lock);
 }
 void *nvn_texreg_take(void) {
@@ -2195,7 +2368,8 @@ NVN(nvnWindowSetPresentInterval) {
         LOG("[pace] the game sets its present interval to %d (lr %llx, x19 %llx [+0x240] %lld)\n", (int)A(1),
             (unsigned long long)c->x[30], (unsigned long long)c->x[19],
             c->x[19] > 0x100000000ull ? (long long)*(const int64_t *)(uintptr_t)(c->x[19] + 0x240) : 0ll);
-    WIN->interval = g_present_interval = (int)A(1);
+    WIN->interval = (int)A(1);
+    __atomic_store_n(&g_present_interval, (int)A(1), __ATOMIC_RELAXED);
 }
 #else
 NVN(nvnWindowSetPresentInterval) { WIN->interval = (int)A(1); }
@@ -2320,7 +2494,17 @@ NVN(nvnQueuePresentTexture) {
             n = totk_auto60 ? 1 : 2;
         }
         if (g_game_version == GAME_V_143) rt_cutscene_present();
-        if (n < 2 && rt_cutscene()) n = 2;
+        bool in_cut = rt_cutscene();
+        if (n < 2 && in_cut) n = 2;
+#ifdef __ANDROID__
+        // Keep internal g_present_interval synced with the effective forced interval in TOTK 1.4.3 so
+        // leaving a cutscene immediately resumes smart-60 load sampling and drops the 31ms cutscene
+        // ADPF hint back to the gameplay target, WITHOUT mutating guest-visible w->interval.
+        if (g_game_version == GAME_V_143 &&
+            (rt_totk_auto() || ((g_settings.fps_mode == 2 || g_settings.fps_mode == 4 || g_settings.fps_mode == 5) && rt_fps60()))) {
+            __atomic_store_n(&g_present_interval, n, __ATOMIC_RELAXED);
+        }
+#endif
         {   extern int g_present_vsyncs;  // (output_scale.c: dynamic resolution's frame time target)
             g_present_vsyncs = n;
         }

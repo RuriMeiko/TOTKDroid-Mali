@@ -1567,15 +1567,20 @@ void plat_render_follow_clock(void) {
         next = now + 1000000000ull;
         long mx[64] = {0}, best = 0, low = 0;
         long big_best = 0, x4_max = 0, prime_max = 0, eff_max = 0;
+        static int sysfs_denied = 0;
         int n = 0;
-        for (int c = 0; c < 64; c++) {
-            char path[96];
-            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", c);
-            FILE *f = fopen(path, "re");
-            if (!f) continue;
-            if (fscanf(f, "%ld", &mx[c]) != 1) mx[c] = 0;
-            fclose(f);
-            n = c + 1;
+        int ncpu = (g_topo.n > 0 && g_topo.n <= 64) ? g_topo.n : 64;
+        if (!sysfs_denied) {
+            for (int c = 0; c < ncpu; c++) {
+                char path[96];
+                snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", c);
+                FILE *f = fopen(path, "re");
+                if (!f) continue;
+                if (fscanf(f, "%ld", &mx[c]) != 1) mx[c] = 0;
+                fclose(f);
+                n = c + 1;
+            }
+            if (n == 0 && g_topo.n > 0) sysfs_denied = 1;
         }
         // ColorOS denies scaling_max_freq (EACCES) to apps; fall back to cpuinfo_max_freq in g_topo so
         // cluster selection does not reset to all 8 cores with "0..0 MHz".

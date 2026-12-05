@@ -791,6 +791,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
                 b->rs_group, vf, tw, th);
     }
     b->width = tw; b->height = th; b->depth = depth; b->layers = layers; b->levels = levels; b->samples = samples;
+    __atomic_fetch_add(&b->view_gen, 1, __ATOMIC_RELEASE);
     if (t->format != 0x34) b->is_revz = false;  // fresh / recreated image holds zeroed non-revz data
     b->aspect = depthfmt ? aspect_of(t->format) : VK_IMAGE_ASPECT_COLOR_BIT;
     b->base_type = type == VK_IMAGE_TYPE_1D ? (layers > 1 ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D)
@@ -1073,8 +1074,11 @@ static void tex_cache_evict_idx(int32_t idx, bool destroy_vk) {
 }
 
 static bool tex_cache_put(const NvnTexture *t, TexBackend *b) {
-    if (g_in_textures_reset || !b->image || !b->mem || !b->uploaded || b->gpu_owned || b->dynamic || b->scalable ||
-        b->rs_group != RS_NONE || b->presented || b->pending_rgba || b->cw || b->discarded || b->tp > 0 || !b->data_hash)
+    bool is_gpu = atomic_load_explicit(&b->gpu_owned, memory_order_acquire);
+    bool has_pending = __atomic_load_n(&b->pending_rgba, __ATOMIC_ACQUIRE) != NULL;
+    if (g_in_textures_reset || !b->image || !b->mem || !b->uploaded || is_gpu || b->dynamic || b->scalable ||
+        b->rs_group != RS_NONE || b->presented || has_pending || __atomic_load_n(&b->cw, __ATOMIC_ACQUIRE) ||
+        b->discarded || b->tp > 0 || !b->data_hash)
         return false;
 #ifdef __ANDROID__
     if (b->bc_shadow) return false;
@@ -1277,6 +1281,21 @@ static void live_remove(TexBackend *b) {
     b->reg = 0;
 }
 
+static pthread_mutex_t pending_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t cw_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void adopt_early_rgba_locked(NvnTexture *t, TexBackend *b) {
+    if (!t || !b || !t->early_rgba) return;
+    free(__atomic_load_n(&b->pending_rgba, __ATOMIC_RELAXED));
+    __atomic_store_n(&b->pending_rgba, t->early_rgba, __ATOMIC_RELEASE);
+    b->pending_w = t->early_w;
+    b->pending_h = t->early_h;
+    b->pending_stride = t->early_stride;
+    t->early_rgba = NULL;
+    atomic_store_explicit(&b->gpu_owned, true, memory_order_release);
+    __atomic_fetch_add(&b->view_gen, 1, __ATOMIC_RELEASE);
+}
+
 static TexBackend *tex_backend(NvnTexture *t) {
     TexBackend *b = t->backend;
     if (b) {
@@ -1290,7 +1309,10 @@ static TexBackend *tex_backend(NvnTexture *t) {
     b = calloc(1, sizeof *b);
     b->rs_group = tex_scale_group(t);
     create_image(t, b);
+    pthread_mutex_lock(&pending_lock);
     t->backend = b;
+    adopt_early_rgba_locked(t, b);
+    pthread_mutex_unlock(&pending_lock);
     live_add(t, b);
     return b;
 }
@@ -1298,22 +1320,48 @@ static TexBackend *tex_backend(NvnTexture *t) {
 static void texture_snapshot_forget(TexBackend *b);
 static void tex_check_forget(TexBackend *b);
 
-void backend_texture_destroyed(NvnTexture *t) {
-    TexBackend *b = t->backend;
+static void texture_destroyed_now(void *arg) {
+    NvnTexture *t = (NvnTexture *)arg;
+    TexBackend *b = t ? (TexBackend *)t->backend : NULL;
     if (!b) return;
-#ifdef __ANDROID__
-    extern void vk_async_drain(void);
-    vk_async_drain();  // (the render thread idle: vulkan/async.c)
-#endif
     extern void vk_alias_texture_destroyed(NvnTexture *t);  // (exec.c copy aliases: a source's contents handed over)
     vk_alias_texture_destroyed(t);
+    vk_feedback_forget_texture(t);
     live_remove(b);
     if (!tex_cache_put(t, b)) destroy_image(b);
     texture_snapshot_forget(b);
     tex_check_forget(b);
-    free(b->pending_rgba);
-    free(b);
+    pthread_mutex_lock(&cw_mu);
+    TexCwRect *cw_dyn = b->cw_rects_dyn;
+    b->cw_rects_dyn = NULL;
+    b->cw_nrects = 0;
+    b->cw_cap = 0;
+    b->cw = 0;
+    pthread_mutex_unlock(&cw_mu);
+    free(cw_dyn);
+    pthread_mutex_lock(&pending_lock);
+    void *prgba = __atomic_load_n(&b->pending_rgba, __ATOMIC_RELAXED);
+    __atomic_store_n(&b->pending_rgba, NULL, __ATOMIC_RELEASE);
+    void *ergba = t->early_rgba;
+    t->early_rgba = NULL;
     t->backend = NULL;
+    pthread_mutex_unlock(&pending_lock);
+    free(prgba);
+    free(ergba);
+    free(b);
+}
+
+void backend_texture_destroyed(NvnTexture *t) {
+    if (!t) return;
+    if (!t->backend) {
+        pthread_mutex_lock(&pending_lock);
+        void *ergba = t->early_rgba;
+        t->early_rgba = NULL;
+        pthread_mutex_unlock(&pending_lock);
+        free(ergba);
+        return;
+    }
+    vk_run_serialized(texture_destroyed_now, t);
 }
 
 // Reboot (device.c backend_reset; GPU idle): every game texture and its views go.
@@ -1412,7 +1460,7 @@ static uint64_t fnv_sample(const uint8_t *p, uint64_t n) {
     return h ^ n;
 }
 
-static pthread_mutex_t pending_lock = PTHREAD_MUTEX_INITIALIZER;
+// (pending_lock declared above texture_destroyed_now)
 
 // Guest texels for a scaled image (the CPU filled a render target: the title screen's save pictures): they go into a
 // guest-size image of their own, then a filtered blit brings them to the allocation's size (SavageWindRecomp's).
@@ -1440,14 +1488,22 @@ static void upload_scaled(VkCommandBuffer cb, TexBackend *b, VkSpan s, VkBufferI
     vk_defer_image(img, mem);
 }
 
-static void upload_pending(TexBackend *b) {
+static void upload_pending(NvnTexture *t, TexBackend *b) {
     pthread_mutex_lock(&pending_lock);
-    void *px = b->pending_rgba;
+    void *px = __atomic_load_n(&b->pending_rgba, __ATOMIC_RELAXED);
     uint32_t w = b->pending_w, h = b->pending_h, stride = b->pending_stride;
-    b->pending_rgba = NULL;
+    __atomic_store_n(&b->pending_rgba, NULL, __ATOMIC_RELEASE);
+    if (px) atomic_store_explicit(&b->gpu_owned, true, memory_order_release);
     pthread_mutex_unlock(&pending_lock);
     if (!px) return;
     b->is_revz = false;  // host RGBA video upload overwrites color image with standard data
+    // Mid-submission video frame replacement: retire old VkImage so already-buffered draws still sample the old frame!
+    if (b->image && vk_main_cmd_begun()) {
+        destroy_image(b);
+        create_image(t, b);
+    } else {
+        __atomic_fetch_add(&b->view_gen, 1, __ATOMIC_RELEASE);
+    }
     bool scaled = b->scalable && (w != b->width || h != b->height);
     if (!scaled && w > b->width) w = b->width;
     if (!scaled && h > b->height) h = b->height;
@@ -1616,6 +1672,8 @@ enum { TCHECK_N = 1024 };
 static struct { TexBackend *b; const uint8_t *mem; uint64_t size, expect; } tcheck_q[TCHECK_N];
 static unsigned tcheck_head, tcheck_tail;  // (head: next to take; tail: next free - under tcheck_lock)
 static TexBackend *tcheck_cur;             // (the one the helper is hashing now)
+static const uint8_t *tcheck_cur_mem;
+static uint64_t tcheck_cur_size;
 static pthread_mutex_t tcheck_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t tcheck_more = PTHREAD_COND_INITIALIZER, tcheck_idle = PTHREAD_COND_INITIALIZER;
 static int tcheck_started;
@@ -1631,15 +1689,23 @@ static void *tcheck_main(void *arg) {
         while (tcheck_head == tcheck_tail) pthread_cond_wait(&tcheck_more, &tcheck_lock);
         unsigned i = tcheck_head++ % TCHECK_N;
         TexBackend *b = tcheck_q[i].b;
-        if (!b) continue;  // (forgotten: tex_check_forget)
+        if (!b) continue;  // (forgotten: tex_check_forget / vk_tex_pool_finalize)
         const uint8_t *mem = tcheck_q[i].mem;
         uint64_t size = tcheck_q[i].size, expect = tcheck_q[i].expect;
         tcheck_cur = b;
+        tcheck_cur_mem = mem;
+        tcheck_cur_size = size;
         pthread_mutex_unlock(&tcheck_lock);
         bool differs = tex_hash_sample(mem, size) != expect;
         pthread_mutex_lock(&tcheck_lock);
-        if (differs) __atomic_store_n(&b->check_suspect, 1, __ATOMIC_RELEASE), prof_tex_helper_hits++;
+        if (differs) {
+            __atomic_store_n(&b->check_suspect, 1, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&b->view_gen, 1, __ATOMIC_RELEASE);
+            prof_tex_helper_hits++;
+        }
         tcheck_cur = NULL;
+        tcheck_cur_mem = NULL;
+        tcheck_cur_size = 0;
         pthread_cond_broadcast(&tcheck_idle);
     }
     return NULL;
@@ -1674,13 +1740,35 @@ static void tex_check_forget(TexBackend *b) {  // (before b is freed)
     while (tcheck_cur == b) pthread_cond_wait(&tcheck_idle, &tcheck_lock);
     pthread_mutex_unlock(&tcheck_lock);
 }
-static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, uint64_t pre_h, uint64_t pre_sh, int pre_tp) {
+
+// Cancel queued texture-check entries and wait for any active hash reading guest memory in [addr, addr + size).
+void vk_tex_pool_finalize(uint64_t addr, uint64_t size) {
+    if (!addr || !size || addr > UINT64_MAX - size) return;
+    uint64_t end = addr + size;
+    pthread_mutex_lock(&tcheck_lock);
+    for (unsigned i = tcheck_head; i != tcheck_tail; i++) {
+        unsigned idx = i % TCHECK_N;
+        if (!tcheck_q[idx].b) continue;
+        uint64_t lo = (uint64_t)(uintptr_t)tcheck_q[idx].mem;
+        uint64_t sz = tcheck_q[idx].size;
+        uint64_t hi = (sz && lo <= UINT64_MAX - sz) ? (lo + sz) : UINT64_MAX;
+        if (lo < end && addr < hi) tcheck_q[idx].b = NULL;
+    }
+    while (tcheck_cur) {
+        uint64_t lo = (uint64_t)(uintptr_t)tcheck_cur_mem;
+        uint64_t sz = tcheck_cur_size;
+        uint64_t hi = (sz && lo <= UINT64_MAX - sz) ? (lo + sz) : UINT64_MAX;
+        if (!(lo < end && addr < hi)) break;
+        pthread_cond_wait(&tcheck_idle, &tcheck_lock);
+    }
+    pthread_mutex_unlock(&tcheck_lock);
+}
+#include "terrain_sync_policy.h"
+static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, uint64_t pre_h, uint64_t pre_sh, int pre_tp, bool force_upload) {
     if (!t->addr || t->target == 10) return;
     uint64_t frame = vk_frame_counter();
-    if (b->uploaded && b->checked_frame == frame) return;
-    // Linear textures (flag 0x40 / 0x10), array terrain clipmaps, and 2D terrain patch tiles (260x260 / 96x96)
-    // checked every frame synchronously (BOTWRecomp 8053dc8 + Mali zero-frame clipmap/tile sync);
-    // CPU_UNCACHED checked every 2nd frame; ordinary static textures every 8th frame unless pool flush bumped wgen.
+    // Linear textures (flag 0x40 / 0x10), array terrain clipmaps, and 2D terrain patch tiles (260x260) checked every
+    // frame synchronously; CPU_UNCACHED every 2nd frame; ordinary static textures every 8th frame unless pool flush bumped wgen.
     static int lin_every = -1;
     if (lin_every < 0) lin_every = !getenv("LARECOMP_LIN_STAGGER");
     static int terrain_tile_sync = -1;
@@ -1688,31 +1776,37 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
         const char *e = getenv("LARECOMP_TERRAIN_TILE_SYNC");
         terrain_tile_sync = !(e && strcmp(e, "0") == 0);
     }
-    bool pool_maybe_dirty = b->wgen && b->pool_valid &&
-                            ((b->pool_flags & NVN_POOL_FLAG_CPU_MASK) == NVN_POOL_FLAG_CPU_CACHED) &&
-                            !(t->flags & 0x10) && vk_pool_flush_seq() != b->wgen;
-    bool is_array = (t->target == 4 || t->layout.layers > 1);
-    bool is_terrain_tile = terrain_tile_sync && t->target == 1 && t->layout.layers <= 1 &&
-                           ((t->width == 260 && t->height == 260) || (t->width == 96 && t->height == 96));
-    bool uncached_pool = b->pool_valid && ((b->pool_flags & NVN_POOL_FLAG_CPU_MASK) == NVN_POOL_FLAG_CPU_UNCACHED);
-    uint64_t check_mask = (is_array || is_terrain_tile || (lin_every && (t->flags & 0x50))) ? 0u : (uncached_pool ? 1u : 7u);
-    if (b->uploaded && !b->dynamic && !pool_maybe_dirty &&
-        ((frame + ((uintptr_t)b >> 6)) & check_mask) &&
-        !__atomic_load_n(&b->check_suspect, __ATOMIC_ACQUIRE))
-        return;
     const FormatInfo *fi = t->layout.fmt;
     if (!fi || !fi->bpb) return;
     VkFmt mf = fmt_of(t->format);
+    uint32_t cur_flush_seq = vk_pool_flush_seq();
+    bool pool_maybe_dirty = b->wgen && b->pool_valid &&
+                            ((b->pool_flags & NVN_POOL_FLAG_CPU_MASK) == NVN_POOL_FLAG_CPU_CACHED) &&
+                            !(t->flags & 0x10) && cur_flush_seq != b->wgen;
+    bool is_array = (t->target == 4 || t->layout.layers > 1);
+    bool is_terrain_tile = terrain_tile_is_260(terrain_tile_sync != 0, t->target, t->layout.layers, t->width, t->height);
+    bool suspect_now = __atomic_load_n(&b->check_suspect, __ATOMIC_ACQUIRE) != 0;
+    bool cpu_watched = !b->gpu_owned;
+    if (!force_upload && tex_same_frame_can_skip(b->uploaded, b->checked_frame, frame, suspect_now, pool_maybe_dirty,
+                                                 cur_flush_seq, b->flush_seq_seen, cpu_watched))
+        return;
+    bool uncached_pool = b->pool_valid && ((b->pool_flags & NVN_POOL_FLAG_CPU_MASK) == NVN_POOL_FLAG_CPU_UNCACHED);
+    uint64_t check_mask = (is_array || is_terrain_tile || (lin_every && (t->flags & 0x50))) ? 0u : (uncached_pool ? 1u : 7u);
+    if (!force_upload && b->uploaded && !b->dynamic && !pool_maybe_dirty &&
+        ((frame + ((uintptr_t)b >> 6)) & check_mask) && !suspect_now &&
+        !(cpu_watched && cur_flush_seq != b->flush_seq_seen))
+        return;
     uint64_t total = tegra_total_size(&t->layout);
     b->checked_frame = frame;
+    b->flush_seq_seen = cur_flush_seq;
     prof_tex_checks++;
-    bool suspect = __atomic_load_n(&b->check_suspect, __ATOMIC_ACQUIRE) && __atomic_exchange_n(&b->check_suspect, 0, __ATOMIC_ACQ_REL);
-    if ((t->flags & 0x10) || is_terrain_tile) b->dynamic = true;
+    bool suspect = suspect_now && __atomic_exchange_n(&b->check_suspect, 0, __ATOMIC_ACQ_REL);
+    if (terrain_tile_mark_dynamic_eager(t->flags, is_terrain_tile)) b->dynamic = true;
     if (full_hash_budget_frame != frame) { full_hash_budget_frame = frame; full_hash_budget = 4 << 20; }
     const uint8_t *mem = (const uint8_t *)(uintptr_t)t->addr;
     static int always_full = -1;
     if (always_full < 0) always_full = getenv("LARECOMP_TEX_FULLHASH") ? 1 : 0;
-    bool full = b->dynamic || !b->uploaded || always_full;
+    bool full = force_upload || b->dynamic || !b->uploaded || always_full;
     bool identified_now = !b->tp;  // (button prompts / Hero Mode icon: re-uploaded when their look changes)
     if (identified_now) b->tp = has_prehash ? pre_tp : texpatch_marker(t);
     bool restyle = b->tp > 0 && b->uploaded && b->tp_gen != texpatch_generation();
@@ -1804,7 +1898,7 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
                         (unsigned long long)frame, t->width, t->height, t->depth, t->format, t->layout.levels,
                         t->layout.layers, t->flags, t->target, (unsigned long long)t->addr, (unsigned long long)total);
             }
-            if (!ch && b->uploaded && !restyle) {
+            if (!ch && !force_upload && b->uploaded && !restyle) {
                 // (low RAM: no periodic full hash of a texture the CPU hasn't written - it read every texture back
                 // in from swap, ~90 MB each 2 s on a 4 GB tablet; LARECOMP_TEX_PERIODIC=1 / 0)
                 if (!periodic || !tex_periodic()) { prof_tex_watch_skips++; return; }
@@ -1815,7 +1909,7 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
         periodic = frame - b->full_frame >= 120 && (full_hash_budget >= total || full_hash_budget == (4u << 20));
     }
     if (!full && periodic) { full = true; full_hash_budget = full_hash_budget > total ? full_hash_budget - total : 0; }
-    if (b->uploaded && b->dynamic && !always_full && !restyle && !periodic && total <= (1u << 20)) {
+    if (!force_upload && b->uploaded && (b->dynamic || is_terrain_tile) && !always_full && !restyle && !periodic && total <= (1u << 20)) {
         prof_tex_snap_bytes += total;
         if (texture_unchanged(b, mem, total)) {
             if (watch_now && !watch_wp && !b->wgen) b->wgen = watch_now;
@@ -1848,7 +1942,7 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
     uint64_t calm_min = (uint64_t)calm_min_kb << 10;
     extern int vk_ab(const char *what);
     extern bool vk_menu_close_warm_active(void);
-    bool calm = fast && dyn_every > 1 && b->dynamic && b->uploaded && total >= calm_min && b->same_run >= DYN_CALM &&
+    bool calm = !force_upload && fast && dyn_every > 1 && b->dynamic && b->uploaded && total >= calm_min && b->same_run >= DYN_CALM &&
                 !restyle && !always_full && !written && !periodic && !watch_baseline && (calm_linear || !(t->flags & 0x10)) &&
                 !vk_menu_close_warm_active() && vk_ab("texcalm") != 0;
     if (calm && (frame + ((uintptr_t)b >> 6)) % (uint64_t)dyn_every && tex_hash_sample(mem, total) == b->dyn_sample) {
@@ -1897,8 +1991,8 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
         b->same_run = b->uploaded && h == b->data_hash ? (b->same_run < 0xFFFF ? b->same_run + 1 : b->same_run) : 0;
         b->dyn_sample = tex_hash_sample(mem, total);
     }
-    if (b->discarded && h == b->disc_hash && !restyle) return;  // (its zero pages, as discarded: nothing new)
-    if (b->uploaded && h == b->data_hash && !restyle) { prof_tex_same_bytes += total; return; }
+    if (!force_upload && b->discarded && h == b->disc_hash && !restyle) return;  // (its zero pages, as discarded: nothing new)
+    if (!force_upload && b->uploaded && h == b->data_hash && !restyle) { prof_tex_same_bytes += total; return; }
     if (!b->uploaded && tex_discard_mode() == 2 && tex_alias_logs < 40) {  // (a new texture over discarded bytes: it reads zeros)
         for (int i = 0; i < g_nlive; i++) {
             NvnTexture *e = g_live[i];
@@ -1951,6 +2045,7 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
                 (unsigned long long)e->addr, (unsigned long long)(ee - e->addr));
         }
     }
+    bool was_uploaded = b->uploaded;
     b->data_hash = h;
     b->uploaded = true;
     if (t->format != 0x34) b->is_revz = false;  // CPU upload replaces image contents with standard data
@@ -1959,6 +2054,15 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
 #else
     if (b->format != mf.vf && !b->astc_bw) return;  // unsupported format: nothing sensible to copy
 #endif
+    // Mid-submission replacement: upload_cb executes BEFORE main_cb draws! Retire the old VkImage onto
+    // dead[] and allocate a fresh VkImage so earlier draws in main_cb still read the old contents while
+    // subsequent draws bind the fresh uploaded image cleanly.
+    if ((was_uploaded || b->gpu_owned) && b->image && vk_main_cmd_begun()) {
+        destroy_image(b);
+        create_image(t, b);
+    } else {
+        __atomic_fetch_add(&b->view_gen, 1, __ATOMIC_RELEASE);
+    }
     VkCommandBuffer cb = vk_upload_cmd();
     uint32_t layers = t->layout.layers ? t->layout.layers : 1;
     if (layers > b->layers && b->depth == 1) layers = b->layers;
@@ -2121,77 +2225,287 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
 // rectangle it wrote (game thread); its next use on the render thread (vk_tex) sends that rectangle up from memory -
 // only it, so what the GPU drew elsewhere stays. Texels that need a decode (ASTC, BC on Mali, RGB8) or several levels
 // written: the whole texture from memory. LARECOMP_NO_TEXEL_WRITES=1: off, as before.
-static pthread_mutex_t cw_mu = PTHREAD_MUTEX_INITIALIZER;
+// (cw_mu declared above texture_destroyed_now)
+static void tex_flush_cw_serialized(void *arg) {
+    vk_tex_flush_pending_writes((NvnTexture *)arg);
+}
 void renderer_texels_written(NvnTexture *t, uint32_t level, uint32_t layer0, uint32_t nlayers, uint32_t xb, uint32_t yb,
-                             uint32_t wb, uint32_t hb) {
+                             uint32_t wb, uint32_t hb, uint32_t z0, uint32_t nz) {
     static int off = -1;
     if (off < 0) off = getenv("LARECOMP_NO_TEXEL_WRITES") != NULL;
-    TexBackend *b = t ? (TexBackend *)t->backend : NULL;
-    if (off || !b || !b->gpu_owned || !b->image || !wb || !hb || !nlayers) return;  // (not drawn: the memory checks find it)
-    pthread_mutex_lock(&cw_mu);
-    if (!b->cw) {
-        b->cw = 1, b->cw_lv = level, b->cw_l0 = layer0, b->cw_l1 = layer0 + nlayers - 1;
-        b->cw_x0 = xb, b->cw_y0 = yb, b->cw_x1 = xb + wb, b->cw_y1 = yb + hb;
-    } else if (b->cw == 1 && b->cw_lv == level) {
-        if (layer0 < b->cw_l0) b->cw_l0 = layer0;
-        if (layer0 + nlayers - 1 > b->cw_l1) b->cw_l1 = layer0 + nlayers - 1;
-        if (xb < b->cw_x0) b->cw_x0 = xb;
-        if (yb < b->cw_y0) b->cw_y0 = yb;
-        if (xb + wb > b->cw_x1) b->cw_x1 = xb + wb;
-        if (yb + hb > b->cw_y1) b->cw_y1 = yb + hb;
-    } else b->cw = 2;
-    pthread_mutex_unlock(&cw_mu);
+    if (off || !t || !wb || !hb || !nlayers || !nz) return;
+    pthread_mutex_lock(&pending_lock);
+    TexBackend *b = (TexBackend *)t->backend;
+    bool ready = b && atomic_load_explicit(&b->gpu_owned, memory_order_acquire) && b->image != VK_NULL_HANDLE;
+    pthread_mutex_unlock(&pending_lock);
+    if (!ready) return;  // (not drawn: the memory checks find it)
+    TexCwRect rec = {.lv = level, .l0 = layer0, .l1 = layer0 + nlayers - 1, .x0 = xb, .y0 = yb,
+                     .x1 = xb + wb, .y1 = yb + hb, .z0 = z0, .z1 = z0 + nz};
+    for (int attempt = 0; attempt < 2; attempt++) {
+        pthread_mutex_lock(&cw_mu);
+        if (!b->cw_rects_dyn && b->cw_nrects < 16) {
+            b->cw_rects_inline[b->cw_nrects++] = rec;
+            __atomic_store_n(&b->cw, 1, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&b->view_gen, 1, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&cw_mu);
+            break;
+        }
+        uint32_t need = b->cw_nrects + 1;
+        bool room = need <= b->cw_cap && b->cw_rects_dyn != NULL;
+        if (!room) {
+            uint32_t ncap = b->cw_cap ? b->cw_cap * 2 : 32;
+            if (ncap < need) ncap = need;
+            TexCwRect *nb = b->cw_rects_dyn ? realloc(b->cw_rects_dyn, (size_t)ncap * sizeof *nb)
+                                            : malloc((size_t)ncap * sizeof *nb);
+            if (nb) {
+                if (!b->cw_rects_dyn && b->cw_nrects)
+                    memcpy(nb, b->cw_rects_inline, (size_t)b->cw_nrects * sizeof *nb);
+                b->cw_rects_dyn = nb;
+                b->cw_cap = ncap;
+                room = true;
+            }
+        }
+        if (room) {
+            b->cw_rects_dyn[b->cw_nrects++] = rec;
+            __atomic_store_n(&b->cw, 1, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&b->view_gen, 1, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&cw_mu);
+            break;
+        }
+        pthread_mutex_unlock(&cw_mu);
+        // On rect-list growth OOM, flush already-queued exact rects synchronously on the render thread
+        // so cw_rects empties back to 0 without EVER clobbering GPU-owned pixels with a full-RAM upload!
+        if (attempt == 0) vk_run_serialized(tex_flush_cw_serialized, t);
+    }
     static int nlog;
     if (nlog++ < 12)
         LOG("[tex] texels written into a GPU-drawn %ux%u fmt %#x: level %u, %ux%u blocks at %u,%u - sent up on its next use\n",
             t->width, t->height, t->format, level, wb, hb, xb, yb);
 }
 static void upload_texture(NvnTexture *t, TexBackend *b) {
-    upload_texture_ex(t, b, false, 0, 0, 0);
+    upload_texture_ex(t, b, false, 0, 0, 0, false);
 }
-static void upload_texels_written(NvnTexture *t, TexBackend *b) {
+static void upload_scaled_subrect(VkCommandBuffer cb, TexBackend *b, VkSpan s, uint32_t il, uint32_t layer,
+                                  uint32_t px, uint32_t py, uint32_t w, uint32_t h, uint32_t guest_w, uint32_t guest_h) {
+    VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = b->format,
+                            .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+                            .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    VkImage img = VK_NULL_HANDLE;
+    VmaAllocation mem = NULL;
+    if (vmaCreateImage(g_vk.vma, &ci, &ai, &img, &mem, NULL) != VK_SUCCESS) return;
+    VkImageMemoryBarrier2 bar = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                 .srcStageMask = VK_PIPELINE_STAGE_2_NONE, .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                 .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                 .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                 .image = img, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &bar};
+    vkCmdPipelineBarrier2(cb, &dep);
+    VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = w, .bufferImageHeight = h,
+                            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}};
+    vkCmdCopyBufferToImage(cb, s.buf, img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+    vk_full_barrier(cb);
+    uint32_t dw = level_w(b, il), dh = level_h(b, il);
+    int32_t dx0 = (int32_t)((uint64_t)px * dw / (guest_w ? guest_w : 1));
+    int32_t dy0 = (int32_t)((uint64_t)py * dh / (guest_h ? guest_h : 1));
+    int32_t dx1 = (int32_t)(((uint64_t)(px + w) * dw + (guest_w ? guest_w : 1) - 1) / (guest_w ? guest_w : 1));
+    int32_t dy1 = (int32_t)(((uint64_t)(py + h) * dh + (guest_h ? guest_h : 1) - 1) / (guest_h ? guest_h : 1));
+    if (dx1 <= dx0) dx1 = dx0 + 1;
+    if (dy1 <= dy0) dy1 = dy0 + 1;
+    if ((uint32_t)dx1 > dw) dx1 = (int32_t)dw;
+    if ((uint32_t)dy1 > dh) dy1 = (int32_t)dh;
+    VkImageBlit bl = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffsets = {{0, 0, 0}, {(int32_t)w, (int32_t)h, 1}},
+                      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, il, layer, 1},
+                      .dstOffsets = {{dx0, dy0, 0}, {dx1, dy1, 1}}};
+    bool lin = format_supports(b->format, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
+    vkCmdBlitImage(cb, img, VK_IMAGE_LAYOUT_GENERAL, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, lin ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+    vk_full_barrier(cb);
+    vk_defer_image(img, mem);
+}
+static void upload_texels_written(NvnTexture *t, TexBackend *b, bool can_end_pass) {
+    TexCwRect inline_rects[16];
+    TexCwRect *rects = inline_rects;
+    TexCwRect *dyn_rects = NULL;
     pthread_mutex_lock(&cw_mu);
     uint8_t cw = b->cw;
-    uint32_t lv = b->cw_lv, l0 = b->cw_l0, l1 = b->cw_l1, x0 = b->cw_x0, y0 = b->cw_y0, x1 = b->cw_x1, y1 = b->cw_y1;
-    b->cw = 0;
+    uint32_t nrects = b->cw_nrects;
+    if (cw == 1 && nrects) {
+        if (b->cw_rects_dyn) {
+            dyn_rects = b->cw_rects_dyn;
+            rects = dyn_rects;
+            b->cw_rects_dyn = NULL;
+            b->cw_cap = 0;
+        } else {
+            if (nrects > 16) nrects = 16;
+            memcpy(inline_rects, b->cw_rects_inline, (size_t)nrects * sizeof inline_rects[0]);
+        }
+    }
+    __atomic_store_n(&b->cw, 0, __ATOMIC_RELEASE);
+    b->cw_nrects = 0;
     pthread_mutex_unlock(&cw_mu);
+    if (!cw) { free(dyn_rects); return; }
     const FormatInfo *fi = t->layout.fmt;
     VkFmt mf = fmt_of(t->format);
-    bool plain = cw == 1 && fi && fi->bpb && fi->bpb != 3 && !b->astc_bw && b->format == mf.vf &&
+    bool is_3d = b->depth > 1;
+    bool can_subrect = cw == 1 && nrects > 0 && fi && fi->bpb &&
+                       b->aspect != (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) &&
+                       (b->format == mf.vf || (!is_3d && (b->astc_bw != 0 ||
 #ifdef __ANDROID__
-                 !b->bc_vf &&
+                        b->bc_vf != 0 ||
 #endif
-                 !(t->flags & 0x50) && b->depth == 1 && lv >= b->skip && lv < t->layout.levels &&
-                 b->aspect != (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) &&
-                 !(b->scalable && (b->width != t->width || b->height != t->height));
-    if (!plain) {  // (the whole texture from memory, as a first upload)
-        b->uploaded = false;
-        upload_texture(t, b);
+                        fi->bpb == 3)));
+    if (!can_subrect) {  // never overwrite untouched GPU-owned pixels/layers/mips on unstageable combined DS!
+        free(dyn_rects);
+        if (atomic_load_explicit(&b->gpu_owned, memory_order_acquire)) {
+            static int nlog_unsup;
+            if (nlog_unsup++ < 8)
+                LOG("[tex] WriteTexels sub-rect skipped on GPU-owned %ux%ux%u fmt %#x aspect %#x (preserving GPU pixels)\n",
+                    t->width, t->height, t->depth, t->format, b->aspect);
+            return;
+        }
+        b->dynamic = true;
+        upload_texture_ex(t, b, false, 0, 0, 0, true);
         return;
     }
-    LevelLayout l = tegra_level(&t->layout, lv);
-    if (x1 > l.wb) x1 = l.wb;
-    if (y1 > l.hb) y1 = l.hb;
-    if (x0 >= x1 || y0 >= y1) return;
     if (t->format != 0x34) b->is_revz = false;  // CPU WriteTexels upload is standard (non-revz) data
-    uint32_t wb = x1 - x0, hb = y1 - y0, il = lv - b->skip;
-    uint64_t row = (uint64_t)wb * fi->bpb, layer_size = tegra_layer_size(&t->layout);
+    uint64_t layer_size = tegra_layer_size(&t->layout);
     uint32_t layers = b->layers ? b->layers : 1;
-    VkCommandBuffer cb = vk_upload_cmd();
-    for (uint32_t layer = l0; layer <= l1 && layer < layers; layer++) {
-        VkSpan s = vk_transient(row * hb, 16);
-        uint8_t *surface = (uint8_t *)(uintptr_t)t->addr + layer * layer_size + l.offset;
-        tegra_copy_region(surface, s.ptr, row, row * hb, &l, fi->bpb, x0, y0, 0, wb, hb, 1, true);
-        uint32_t px = x0 * fi->bw, py = y0 * fi->bh, w = wb * fi->bw, h = hb * fi->bh;
-        if (px + w > level_w(b, il)) w = level_w(b, il) > px ? level_w(b, il) - px : 0;
-        if (py + h > level_h(b, il)) h = level_h(b, il) > py ? level_h(b, il) - py : 0;
-        if (!w || !h) continue;
-        VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = wb * fi->bw, .bufferImageHeight = hb * fi->bh,
-                                .imageSubresource = {b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : b->aspect,
-                                                     il, layer, 1},
-                                .imageOffset = {(int32_t)px, (int32_t)py, 0}, .imageExtent = {w, h, 1}};
-        vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+    bool linear = (t->flags & 0x50) != 0;
+    bool scaled = b->scalable && (b->width != t->width || b->height != t->height);
+    extern uint64_t nvn_linear_rt_pitch(uint64_t row_bytes);
+    // Mid-submission partial update into a GPU-owned image: whenever main_cb has begun and we are not
+    // mid-render-pass (can_end_pass == true), record onto main_cb after vk_full_barrier so earlier draws
+    // into `t` on main_cb execute BEFORE this CPU update, and subsequent draws/copies see the update!
+    bool in_main = can_end_pass && vk_main_cmd_begun();
+    VkCommandBuffer cb;
+    if (in_main) {
+        vk_end_pass();
+        cb = vk_cmd();
+        vk_full_barrier(cb);
+    } else {
+        cb = vk_upload_cmd();
     }
+    VkImageAspectFlags asp = b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : b->aspect;
+    for (uint32_t ri = 0; ri < nrects; ri++) {
+        uint32_t lv = rects[ri].lv, l0 = rects[ri].l0, l1 = rects[ri].l1;
+        uint32_t x0 = rects[ri].x0, y0 = rects[ri].y0, x1 = rects[ri].x1, y1 = rects[ri].y1;
+        if (lv < b->skip || lv >= t->layout.levels) continue;
+        LevelLayout l = tegra_level(&t->layout, lv);
+        if (x1 > l.wb) x1 = l.wb;
+        if (y1 > l.hb) y1 = l.hb;
+        if (x0 >= x1 || y0 >= y1) continue;
+        uint32_t wb = x1 - x0, hb = y1 - y0, il = lv - b->skip;
+        uint64_t row = (uint64_t)wb * fi->bpb;
+        uint32_t px = x0 * fi->bw, py = y0 * fi->bh, w = wb * fi->bw, h = hb * fi->bh;
+        uint32_t gw = l.w ? l.w : 1, gh = l.h ? l.h : 1;
+        if (px + w > gw) w = gw > px ? gw - px : 0;
+        if (py + h > gh) h = gh > py ? gh - py : 0;
+        if (!scaled) {
+            if (px + w > level_w(b, il)) w = level_w(b, il) > px ? level_w(b, il) - px : 0;
+            if (py + h > level_h(b, il)) h = level_h(b, il) > py ? level_h(b, il) - py : 0;
+        }
+        if (!w || !h) continue;
+        uint64_t lin_stride = (t->flags & 0x10) ? t->stride : nvn_linear_rt_pitch((uint64_t)l.wb * fi->bpb);
+        for (uint32_t layer = l0; layer <= l1 && layer < layers; layer++) {
+            const uint8_t *surface = (const uint8_t *)(uintptr_t)t->addr + layer * layer_size + l.offset;
+            if (b->astc_bw) {
+                uint8_t *blocks = texture_scratch((uint64_t)wb * hb * 16);
+                if (linear) {
+                    for (uint32_t y = 0; y < hb; y++)
+                        memcpy(blocks + (uint64_t)y * wb * 16, surface + (uint64_t)(y0 + y) * lin_stride + (uint64_t)x0 * 16, (uint64_t)wb * 16);
+                } else {
+                    tegra_copy_region((uint8_t *)surface, blocks, (uint64_t)wb * 16, (uint64_t)wb * hb * 16, &l, 16, x0, y0, 0, wb, hb, 1, true);
+                }
+                uint32_t dw = wb * b->astc_bw, dh = hb * b->astc_bh;
+                VkSpan s = vk_transient((uint64_t)dw * dh * 4, 16);
+                astc_decode_ldr(blocks, dw, dh, b->astc_bw, b->astc_bh, b->astc_srgb, s.ptr);
+                if (scaled) {
+                    upload_scaled_subrect(cb, b, s, il, layer, px, py, w, h, gw, gh);
+                } else {
+                    VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = dw, .bufferImageHeight = dh,
+                                            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, il, layer, 1},
+                                            .imageOffset = {(int32_t)px, (int32_t)py, 0}, .imageExtent = {w, h, 1}};
+                    vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+                }
+#ifdef __ANDROID__
+            } else if (b->bc_vf) {
+                uint8_t *blocks = texture_scratch(row * hb);
+                if (linear) {
+                    for (uint32_t y = 0; y < hb; y++)
+                        memcpy(blocks + (uint64_t)y * row, surface + (uint64_t)(y0 + y) * lin_stride + (uint64_t)x0 * fi->bpb, row);
+                } else {
+                    tegra_copy_region((uint8_t *)surface, blocks, row, row * hb, &l, fi->bpb, x0, y0, 0, wb, hb, 1, true);
+                }
+                uint32_t bpp = 0;
+                bc_target(b->bc_vf, &bpp);
+                uint64_t out_size = bpp ? (uint64_t)wb * 4 * hb * 4 * bpp : (uint64_t)wb * hb * 16;
+                VkSpan s = vk_transient(out_size, 16);
+                bc_decode_par(b->bc_vf, blocks, wb, hb, fi->bpb, s.ptr, bpp);
+                VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = wb * 4, .bufferImageHeight = hb * 4,
+                                        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, il, layer, 1},
+                                        .imageOffset = {(int32_t)px, (int32_t)py, 0}, .imageExtent = {w, h, 1}};
+                vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+#endif
+            } else if (fi->bpb == 3) {
+                uint8_t *tmp = texture_scratch(row * hb);
+                if (linear) {
+                    for (uint32_t y = 0; y < hb; y++)
+                        memcpy(tmp + (uint64_t)y * row, surface + (uint64_t)(y0 + y) * lin_stride + (uint64_t)x0 * 3, row);
+                } else {
+                    tegra_copy_region((uint8_t *)surface, tmp, row, row * hb, &l, 3, x0, y0, 0, wb, hb, 1, true);
+                }
+                VkSpan s = vk_transient((uint64_t)wb * hb * 4, 16);
+                uint8_t *dst = (uint8_t *)s.ptr;
+                for (uint64_t k = 0; k < (uint64_t)wb * hb; k++) {
+                    dst[k * 4 + 0] = tmp[k * 3 + 0];
+                    dst[k * 4 + 1] = tmp[k * 3 + 1];
+                    dst[k * 4 + 2] = tmp[k * 3 + 2];
+                    dst[k * 4 + 3] = 255;
+                }
+                if (scaled) {
+                    upload_scaled_subrect(cb, b, s, il, layer, px, py, w, h, gw, gh);
+                } else {
+                    VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = wb, .bufferImageHeight = hb,
+                                            .imageSubresource = {asp, il, layer, 1},
+                                            .imageOffset = {(int32_t)px, (int32_t)py, 0}, .imageExtent = {w, h, 1}};
+                    vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+                }
+            } else {
+                uint32_t z0 = is_3d ? rects[ri].z0 : 0u;
+                uint32_t z1 = is_3d ? rects[ri].z1 : 1u;
+                uint32_t ld = is_3d ? ((b->depth >> il) ? (b->depth >> il) : 1u) : 1u;
+                if (z1 > ld) z1 = ld;
+                if (z0 >= z1) continue;
+                uint32_t nz = z1 - z0;
+                VkSpan s = vk_transient(row * hb * nz, 16);
+                if (linear) {
+                    for (uint32_t y = 0; y < hb; y++)
+                        memcpy((uint8_t *)s.ptr + (uint64_t)y * row, surface + (uint64_t)(y0 + y) * lin_stride + (uint64_t)x0 * fi->bpb, row);
+                } else {
+                    tegra_copy_region((uint8_t *)surface, s.ptr, row, row * hb, &l, fi->bpb, x0, y0, z0, wb, hb, nz, true);
+                }
+                if (!is_3d && scaled && fi->bw == 1 && fi->bh == 1 && asp == VK_IMAGE_ASPECT_COLOR_BIT) {
+                    upload_scaled_subrect(cb, b, s, il, layer, px, py, w, h, gw, gh);
+                } else {
+                    VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = wb * fi->bw, .bufferImageHeight = hb * fi->bh,
+                                            .imageSubresource = {asp, il, layer, 1},
+                                            .imageOffset = {(int32_t)px, (int32_t)py, (int32_t)z0}, .imageExtent = {w, h, nz}};
+                    vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+                }
+            }
+        }
+    }
+    if (in_main) vk_full_barrier(cb);
+    free(dyn_rects);
+}
+
+bool vk_tex_flush_pending_writes(NvnTexture *t) {
+    if (!t) return false;
+    TexBackend *b = t->backend;
+    if (!b || !atomic_load_explicit(&b->gpu_owned, memory_order_acquire)) return false;
+    if (!__atomic_load_n(&b->cw, __ATOMIC_ACQUIRE)) return false;
+    upload_texels_written(t, b, true);
+    return true;
 }
 
 // GPU-to-GPU clone from an already-uploaded immutable live texture (avoids re-transcoding BC->ASTC when TOTK
@@ -2204,8 +2518,10 @@ static TexBackend *tex_live_clone(NvnTexture *t, const TexCacheKey *key, int tp,
     for (int i = 0; i < g_nlive; i++) {
         NvnTexture *st = g_live[i];
         TexBackend *b = st ? st->backend : NULL;
-        if (!b || !b->image || !b->uploaded || b->gpu_owned || b->dynamic || b->scalable || b->rs_group != RS_NONE ||
-            b->presented || b->pending_rgba || b->cw || b->discarded || b->tp > 0)
+        if (!b || !b->image || !b->uploaded || atomic_load_explicit(&b->gpu_owned, memory_order_acquire) ||
+            b->dynamic || b->scalable || b->rs_group != RS_NONE || b->presented ||
+            __atomic_load_n(&b->pending_rgba, __ATOMIC_ACQUIRE) || __atomic_load_n(&b->cw, __ATOMIC_ACQUIRE) ||
+            b->discarded || b->tp > 0)
             continue;
 #ifdef __ANDROID__
         if (b->bc_shadow) continue;
@@ -2300,7 +2616,11 @@ TexBackend *vk_tex(NvnTexture *t, bool for_render) {
                             b->pool_flags = pf;
                             b->pool_valid = pv;
                         }
+                        pthread_mutex_lock(&pending_lock);
                         t->backend = b;
+                        adopt_early_rgba_locked(t, b);
+                        pthread_mutex_unlock(&pending_lock);
+                        if (__atomic_load_n(&b->pending_rgba, __ATOMIC_ACQUIRE)) upload_pending(t, b);
                         live_add(t, b);
                         if (prof_up_ns != ~0ull) {
                             extern uint64_t prof_up_cum;
@@ -2321,7 +2641,7 @@ TexBackend *vk_tex(NvnTexture *t, bool for_render) {
                     tc_stat_misses++;
                     b = tex_backend(t);
                     if (!b->uploaded) {
-                        upload_texture_ex(t, b, true, h, sh, tp);
+                        upload_texture_ex(t, b, true, h, sh, tp, false);
                         if (gen_ok) {
                             b->wgen = gen0;  // (not the later one upload_texture_ex took)
                             b->pool_gen = pg;
@@ -2346,9 +2666,11 @@ TexBackend *vk_tex(NvnTexture *t, bool for_render) {
         }
     }
     b = tex_backend(t);
-    if (b->pending_rgba) upload_pending(b);
-    if (b->cw && b->gpu_owned) upload_texels_written(t, b);
-    if (for_render && !b->gpu_owned && t->addr) {  // (LARECOMP_LOG_STALE_UPLOAD: textures uploaded before, over it)
+    if (__atomic_load_n(&b->pending_rgba, __ATOMIC_ACQUIRE)) upload_pending(t, b);
+    bool is_gpu = atomic_load_explicit(&b->gpu_owned, memory_order_acquire);
+    if (is_gpu && __atomic_load_n(&b->pending_rgba, __ATOMIC_ACQUIRE)) upload_pending(t, b);
+    if (__atomic_load_n(&b->cw, __ATOMIC_ACQUIRE) && is_gpu) upload_texels_written(t, b, !vk_in_pass());
+    if (for_render && !is_gpu && t->addr) {  // (LARECOMP_LOG_STALE_UPLOAD: textures uploaded before, over it)
         static int on = -1, n;
         if (on < 0) on = getenv("LARECOMP_LOG_STALE_UPLOAD") != NULL;
         uint64_t te = t->addr + tegra_total_size(&t->layout);
@@ -2365,8 +2687,8 @@ TexBackend *vk_tex(NvnTexture *t, bool for_render) {
                 e->flags, (unsigned long long)e->addr, (unsigned long long)(ee - e->addr));
         }
     }
-    if (for_render) b->gpu_owned = true;
-    else if (!b->gpu_owned) {
+    if (for_render) atomic_store_explicit(&b->gpu_owned, true, memory_order_release);
+    else if (!atomic_load_explicit(&b->gpu_owned, memory_order_acquire)) {
         extern uint64_t prof_up_ns;
         uint64_t t0 = prof_up_ns != ~0ull ? SDL_GetTicksNS() : 0;
         upload_texture(t, b);
@@ -2379,10 +2701,10 @@ TexBackend *vk_tex(NvnTexture *t, bool for_render) {
     return b;
 }
 
-void renderer_mark_gpu_owned(NvnTexture *t) { tex_backend(t)->gpu_owned = true; }
+void renderer_mark_gpu_owned(NvnTexture *t) { atomic_store_explicit(&tex_backend(t)->gpu_owned, true, memory_order_release); }
 bool renderer_is_gpu_owned(NvnTexture *t) {
     TexBackend *b = t ? (TexBackend *)t->backend : NULL;
-    return b && b->gpu_owned;
+    return b && atomic_load_explicit(&b->gpu_owned, memory_order_acquire);
 }
 
 // ReadTexels of a texture the GPU drew in (from totk-android's read_texels, MIT; the code is ours): its contents live in
@@ -2397,7 +2719,8 @@ static const char *readtex_gpu_check(NvnTexture *t, TexBackend *b, uint32_t leve
     if (!b || !b->image || !b->gpu_owned) return "";
     const FormatInfo *fi = t->layout.fmt;
     if (!fi || !fi->bpb || fi->bw != 1 || fi->bh != 1 || fi->bpb == 3) return "format with blocks or 3-byte texels";
-    if (b->pending_rgba || b->cw) return "CPU texels waiting to go up (memory is newer)";
+    if (__atomic_load_n(&b->pending_rgba, __ATOMIC_ACQUIRE) || __atomic_load_n(&b->cw, __ATOMIC_ACQUIRE))
+        return "CPU texels waiting to go up (memory is newer)";
     if (b->astc_bw || b->format != fmt_of(t->format).vf) return "image decoded / in another format than NVN's";
 #ifdef __ANDROID__
     if (b->bc_vf) return "BC decoded on the GPU";
@@ -2414,48 +2737,47 @@ static const char *readtex_gpu_check(NvnTexture *t, TexBackend *b, uint32_t leve
     return NULL;
 }
 
-bool vk_texture_read_texels(NvnTexture *t, uint32_t level, uint32_t first_layer, uint32_t nlayers, uint32_t x0, uint32_t y0,
-                            uint32_t wb, uint32_t hb, uint8_t *dst, uint64_t row, uint64_t img) {
-    static int on = -1;
-    if (on < 0) on = !getenv("LARECOMP_READTEXELS_GPU") || atoi(getenv("LARECOMP_READTEXELS_GPU"));
-    if (!on || !t || !t->layout.fmt) return false;
-#ifdef __ANDROID__
-    extern bool vk_async_on(void);
-    extern void vk_async_drain(void);
-    extern void kernel_blocking_begin(void), kernel_blocking_end(void);
-#endif
-    const char *why = readtex_gpu_check(t, t->backend, level, first_layer, nlayers, x0, y0, wb, hb, row);
-    if (why && !*why) return false;
-    if (!why) {
-#ifdef __ANDROID__
-        // (the render thread idle, as every other use of the renderer from a game thread - vulkan/async.c: its draws
-        // translated and submitted, nothing recording while this runs)
-        if (vk_async_on()) vk_async_drain();
-#endif
-        why = readtex_gpu_check(t, t->backend, level, first_layer, nlayers, x0, y0, wb, hb, row);
-        if (why && !*why) return false;
+typedef struct {
+    NvnTexture *t;
+    uint32_t level, first_layer, nlayers, x0, y0, wb, hb;
+    uint8_t *dst;
+    uint64_t row, img;
+    bool ok;
+} ReadTexelsArgs;
+
+static void read_texels_serialized(void *arg) {
+    ReadTexelsArgs *a = (ReadTexelsArgs *)arg;
+    NvnTexture *t = a->t;
+    TexBackend *tb = t ? (TexBackend *)t->backend : NULL;
+    if (tb && atomic_load_explicit(&tb->gpu_owned, memory_order_acquire)) {
+        if (__atomic_load_n(&tb->pending_rgba, __ATOMIC_ACQUIRE)) upload_pending(t, tb);
+        if (__atomic_load_n(&tb->cw, __ATOMIC_ACQUIRE)) upload_texels_written(t, tb, true);
     }
+    const char *why = readtex_gpu_check(t, t->backend, a->level, a->first_layer, a->nlayers, a->x0, a->y0, a->wb, a->hb, a->row);
     if (why) {
-        static const char *reasons[32];
-        uint32_t i = 0;
-        while (i < 32 && reasons[i] && reasons[i] != why) i++;
-        if (i < 32 && !reasons[i]) {
-            reasons[i] = why;
-            LOG("[tex] ReadTexels of a GPU-drawn %ux%u fmt %#x from memory: %s\n", t->width, t->height, t->format, why);
+        if (*why) {
+            static const char *reasons[32];
+            uint32_t i = 0;
+            while (i < 32 && reasons[i] && reasons[i] != why) i++;
+            if (i < 32 && !reasons[i]) {
+                reasons[i] = why;
+                LOG("[tex] ReadTexels of a GPU-drawn %ux%u fmt %#x from memory: %s\n", t->width, t->height, t->format, why);
+            }
         }
-        return false;
+        a->ok = false;
+        return;
     }
     TexBackend *b = t->backend;
-    uint32_t bpb = t->layout.fmt->bpb, il = level - b->skip;
-    uint64_t one = (uint64_t)wb * hb * bpb, total = one * nlayers;
+    uint32_t bpb = t->layout.fmt->bpb, il = a->level - b->skip;
+    uint64_t one = (uint64_t)a->wb * a->hb * bpb, total = one * a->nlayers;
     vk_end_pass();
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
     VkSpan out = vk_readback(total);
-    for (uint32_t k = 0; k < nlayers; k++) {
-        VkBufferImageCopy c = {.bufferOffset = out.off + one * k, .bufferRowLength = wb, .bufferImageHeight = hb,
-                               .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, il, first_layer + k, 1},
-                               .imageOffset = {(int32_t)x0, (int32_t)y0, 0}, .imageExtent = {wb, hb, 1}};
+    for (uint32_t k = 0; k < a->nlayers; k++) {
+        VkBufferImageCopy c = {.bufferOffset = out.off + one * k, .bufferRowLength = a->wb, .bufferImageHeight = a->hb,
+                               .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, il, a->first_layer + k, 1},
+                               .imageOffset = {(int32_t)a->x0, (int32_t)a->y0, 0}, .imageExtent = {a->wb, a->hb, 1}};
         vkCmdCopyImageToBuffer(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, out.buf, 1, &c);
     }
     VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
@@ -2463,22 +2785,27 @@ bool vk_texture_read_texels(NvnTexture *t, uint32_t level, uint32_t first_layer,
                            .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
     VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
     vkCmdPipelineBarrier2(cb, &di);
-#ifdef __ANDROID__
-    kernel_blocking_begin();  // (a wait for the GPU: core 0 to the game's other threads, kernel.c)
-#endif
-    renderer_flush();  // (what is recorded goes up, and the copy is waited for)
-#ifdef __ANDROID__
-    kernel_blocking_end();
-#endif
+    renderer_flush();  // serialized on render thread (async) or under vk_sync_lock (sync)
     vk_readback_ready(total);
-    for (uint32_t k = 0; k < nlayers; k++)
-        for (uint32_t y = 0; y < hb; y++)
-            memcpy(dst + k * img + (uint64_t)y * row, (const uint8_t *)out.ptr + one * k + (uint64_t)y * wb * bpb, (uint64_t)wb * bpb);
+    for (uint32_t k = 0; k < a->nlayers; k++)
+        for (uint32_t y = 0; y < a->hb; y++)
+            memcpy(a->dst + k * a->img + (uint64_t)y * a->row, (const uint8_t *)out.ptr + one * k + (uint64_t)y * a->wb * bpb,
+                   (uint64_t)a->wb * bpb);
     static int nlog;
     if (nlog++ < 8)
         LOG("[tex] ReadTexels of a GPU-drawn %ux%u fmt %#x level %u: %ux%u x %u read back from the image\n", t->width, t->height,
-            t->format, level, wb, hb, nlayers);
-    return true;
+            t->format, a->level, a->wb, a->hb, a->nlayers);
+    a->ok = true;
+}
+
+bool vk_texture_read_texels(NvnTexture *t, uint32_t level, uint32_t first_layer, uint32_t nlayers, uint32_t x0, uint32_t y0,
+                            uint32_t wb, uint32_t hb, uint8_t *dst, uint64_t row, uint64_t img) {
+    static int on = -1;
+    if (on < 0) on = !getenv("LARECOMP_READTEXELS_GPU") || atoi(getenv("LARECOMP_READTEXELS_GPU"));
+    if (!on || !t || !t->layout.fmt) return false;
+    ReadTexelsArgs args = {t, level, first_layer, nlayers, x0, y0, wb, hb, dst, row, img, false};
+    vk_run_serialized(read_texels_serialized, &args);
+    return args.ok;
 }
 
 bool renderer_texture_scalable(NvnTexture *t) { return tex_backend(t)->scalable; }
@@ -2497,19 +2824,28 @@ void vk_make_scalable_like(NvnTexture *t, NvnTexture *like) {
 
 // Host-produced texel data (decoded video, any thread): applied on the render thread at the texture's next use.
 void renderer_upload_rgba(NvnTexture *t, const void *rgba, uint32_t w, uint32_t h, uint32_t stride) {
-#ifdef __ANDROID__
-    extern void vk_async_drain(void);
-    vk_async_drain();  // (the render thread idle: vulkan/async.c)
-#endif
-    TexBackend *b = t->backend;
-    if (!b) return;  // the game binds the texture before decoding into it; first frames may arrive earlier
+    if (!t || !rgba || !w || !h || !stride) return;
     void *copy = malloc((size_t)stride * h);
+    if (!copy) return;
     memcpy(copy, rgba, (size_t)stride * h);
     pthread_mutex_lock(&pending_lock);
-    free(b->pending_rgba);
-    b->pending_rgba = copy;
+    TexBackend *b = t->backend;
+    if (!b) {
+        // Early movie frame delivered before first vk_tex(t) backend creation: retain on NvnTexture
+        // until tex_backend(t) / cache-hit adopts it so the frame is never silently dropped!
+        free(t->early_rgba);
+        t->early_rgba = copy;
+        t->early_w = w;
+        t->early_h = h;
+        t->early_stride = stride;
+        pthread_mutex_unlock(&pending_lock);
+        return;
+    }
+    free(__atomic_load_n(&b->pending_rgba, __ATOMIC_RELAXED));
+    __atomic_store_n(&b->pending_rgba, copy, __ATOMIC_RELEASE);
     b->pending_w = w; b->pending_h = h; b->pending_stride = stride;
-    b->gpu_owned = true;
+    atomic_store_explicit(&b->gpu_owned, true, memory_order_release);
+    __atomic_fetch_add(&b->view_gen, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&pending_lock);
 }
 
@@ -2624,15 +2960,22 @@ static int rt3d_mode(void) {
     return rt3d;
 }
 
-// render: attachment view (one level, one layer). Otherwise a sampled view of type want_textype (TEXTYPE_*),
-// with the NVN component swizzle, converting between compatible types the way renderer.m does.
-VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool render, int want_textype) {
-    TexBackend *b = vk_tex(t, render);
+// Internal helper shared by vk_view() and vk_sampled_view_on(): builds a sampled image view on `b`
+// preserving t/v view format reinterpretation, component swizzle (including BGR/alpha_one), and mip/layer range.
+static VkImageView vk_view_on_backend(NvnTexture *t, TexBackend *b, const NvnTextureView *v, bool has_view,
+                                      bool render, int want_textype) {
     if (!has_view) v = NULL;
     VkFormat fmt = b->format;
     if (v && (v->setmask & 4) && !(b->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))) {
         VkFormat vf = fmt_of(v->format).vf;
-        if (vk_format(t->format) == b->format) fmt = vk_view_format(t, vf);  // (fallback images keep their own format)
+        if (vk_format(t->format) == b->format) {
+#ifdef __ANDROID__
+            if (b->fmt_listed && vf != b->format && vf != b->fmt_twin) fmt = b->format;
+            else fmt = vf;
+#else
+            fmt = vf;
+#endif
+        }
 #ifdef __ANDROID__
         else if (b->bc_vf && is_bc(vf)) { uint32_t bpp; fmt = bc_target(vf, &bpp); }  // (decoded BC: its sRGB / UNORM view)
 #endif
@@ -2682,7 +3025,14 @@ VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool 
         }
         return vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, fmt, lv0, 1, ly0, 1, IDENTITY, b->aspect);
     }
-    VkImageAspectFlags aspect = b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : b->aspect;
+    VkImageAspectFlags aspect = b->aspect;
+    if ((b->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) ==
+        (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+        uint32_t ds_mode = (v && (v->setmask & 16)) ? (uint32_t)v->ds_mode : t->ds_mode;
+        aspect = (ds_mode == 1) ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+    } else if (b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) {
+        aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+    }
     {   // sampled formats the GPU can't filter (Maxwell filters them all): a linear sampler on them is undefined in Vulkan
         static uint8_t told[256];
         VkFormatProperties fp;
@@ -2743,6 +3093,20 @@ VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool 
     if (nlog++ < 30) LOG("[tex] type mismatch: want %d have %d (%ux%ux%u target %u fmt %#x layers %u)\n", want, have, t->width,
                          t->height, t->depth, t->target, t->format, b->layers);
     return vk_dummy_view(want_textype);
+}
+
+// render: attachment view (one level, one layer). Otherwise a sampled view of type want_textype (TEXTYPE_*),
+// with the NVN component swizzle, converting between compatible types the way renderer.m does.
+VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool render, int want_textype) {
+    TexBackend *b = vk_tex(t, render);
+    return vk_view_on_backend(t, b, v, has_view, render, want_textype);
+}
+
+// Sampled view of an alternate image `b` (e.g. a feedback snapshot copy) preserving t/v view format,
+// component swizzle (including BGR/alpha_one remaps), and subresource range.
+VkImageView vk_sampled_view_on(NvnTexture *t, TexBackend *b, const NvnTextureView *v, bool has_view, int want_textype) {
+    if (!t || !b || !b->image) return vk_dummy_view(want_textype);
+    return vk_view_on_backend(t, b, v, has_view, false, want_textype);
 }
 
 #ifdef __ANDROID__
