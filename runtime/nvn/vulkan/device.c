@@ -1419,7 +1419,10 @@ static void android_frame_rate(struct ANativeWindow *aw) {
     if (vk_fg_state() > 0) {  // (1 generating, 2 waiting, 3 no refresh left)
         int base = mode == 1 ? 30 : mode == 3 ? 20 : mode == 4 ? (ps ? 30 : cap) : mode == 5 ? vk_unlocked_fps() : 60;
         int mult = g_settings.lsfg_mult < 2 ? 2 : g_settings.lsfg_mult > 4 ? 4 : g_settings.lsfg_mult;
-        want = (float)(base * mult), fg = true;
+        int target_fg = base * mult;
+        // v95d: Keep want=0.0f for <=120 Hz targets so TOTKRecompAndroidActivity's preferredDisplayModeId (120 Hz)
+        // is preserved instead of stepping ColorOS/MTK_APPList down 120 -> 60 -> 30 under charging warmth.
+        if (target_fg > 120) want = (float)target_fg, fg = true;
     }
     const char *afr = getenv("LARECOMP_ANDROID_FRAME_RATE");
     if (afr && *afr) { want = strtof(afr, NULL); fg = false; }
@@ -2144,8 +2147,15 @@ void backend_present(NvnTexture *t) {
                     if (game_at < min_gen0 + total_lead_ns) {
                         uint64_t deficit = min_gen0 + total_lead_ns - game_at;
                         uint64_t shift_r = (deficit + r - 1) / r;
-                        if (shift_r > 2) shift_r = 2;
-                        game_at += shift_r * r;
+                        if (shift_r <= 2) {
+                            game_at += shift_r * r;
+                        } else {
+                            // v95d: Frame arrived >16.4 ms behind grid (hitch/throttle). Never queue gen[0]+Final_N
+                            // in the past 0.22 ms apart (SurfaceFlinger drops gen[0] -> 16 fps HWC). Skip gen[] for
+                            // this single late frame and resync present_slot cleanly on the next frame.
+                            ng = 0;
+                            pt.resync = true;
+                        }
                     }
                 } else {
                     uint64_t min_v0 = now + (pt.delay >= r ? pt.delay : 2 * r);

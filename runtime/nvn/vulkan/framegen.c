@@ -155,6 +155,11 @@ static struct {
     double interval;
     uint64_t last_ns;
     uint64_t real_count;
+    uint64_t pause_until_ns;
+    uint64_t last_resume_ns;
+    uint32_t clamp_backoff_s;
+    uint32_t low_streak;
+    uint32_t world_3d_streak;
     uint32_t steady_streak;
     bool paused_low_fps;
 
@@ -813,6 +818,11 @@ static bool ensure_fg_pipelines(void) {
     N.pyr_frame[0] = N.pyr_frame[1] = UINT64_MAX;
     N.up_last_kick_frame = UINT64_MAX;
     N.pending_kick_kind = 0;
+    N.pause_until_ns = 0;
+    N.last_resume_ns = 0;
+    N.clamp_backoff_s = 0;
+    N.low_streak = 0;
+    N.world_3d_streak = 0;
     N.steady_streak = 0;
     N.paused_low_fps = false;
     return true;
@@ -1706,9 +1716,23 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
             status(npu_fg_status_line());
             return 0;
         }
+        // Bypass cleanly on 2D menus / inventory / loading (0 menu latency, and never pollute 3D interval!)
+        if (!had_clean || !b || !b->image) {
+            N.steady_streak = 0;
+            N.low_streak = 0;
+            N.world_3d_streak = 0;
+            N.last_ns = 0;
+            if (!npu_sr_standalone_on() && g_settings.upscaler != UPSCALE_NPU_SR) fg_ring_release_all();
+            status("on, waiting for 3D scene (NPU 890)");
+            return 0;
+        }
+
         uint64_t now = SDL_GetTicksNS();
         double last_dt = 0.0;
-        if (N.last_ns) {
+        N.world_3d_streak++;
+        if (N.world_3d_streak == 1u || !N.last_ns) {
+            N.interval = 1.0 / 30.435;
+        } else {
             last_dt = (now - N.last_ns) / 1e9;
             double dt = last_dt > 0.25 ? 0.25 : last_dt;
             N.interval = N.interval > 0 ? N.interval * 0.9 + dt * 0.1 : dt;
@@ -1716,17 +1740,50 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
         N.last_ns = now;
         N.real_count++;
 
-        double min_fps = env_double("LARECOMP_NPU_FG_MIN_FPS", 12.0);
+        // v95d: OS 30fps/thermal swap-clamp guard (defeats ColorOS horae Stage 10 MTK_APPList fps:30 divide-by-2 trap).
+        // When OS clamps BufferQueue to 30 swaps/s, 2x FG halves game speed to ~15 fps. Pausing FG (while keeping 1x
+        // MediaTek NPU SR 100% active) with exponential cooldown (12s -> 24s -> 45s) restores full 30.4 fps immediately
+        // without 0.7s thrashing, and automatically resumes 60.9 fps once horae releases the clamp.
+        double min_fps = env_double("LARECOMP_NPU_FG_MIN_FPS", 21.5);
         bool single_hitch = (last_dt > 0.140);  // >140 ms loading/streaming spike: skip 1 frame silently
         if (min_fps > 1.0 && N.interval > 0.0) {
-            if (N.interval > (1.0 / min_fps)) {
-                N.paused_low_fps = true;
-                N.steady_streak = 0;
-            } else if (N.paused_low_fps && N.interval <= (1.0 / (min_fps + 3.0))) {
-                if (!single_hitch && last_dt <= 0.075) N.steady_streak++;
-                else N.steady_streak = 0;
-                if (N.steady_streak >= 8u) N.paused_low_fps = false;
+            if (!N.paused_low_fps && N.world_3d_streak > 24u) {
+                if (!single_hitch && last_dt > (1.0 / min_fps)) N.low_streak++;
+                else N.low_streak = 0;
+                if (N.low_streak >= 8u || (N.world_3d_streak > 45u && N.interval > (1.0 / min_fps))) {
+                    N.paused_low_fps = true;
+                    N.steady_streak = 0;
+                    N.low_streak = 0;
+                    if (N.last_resume_ns && (now - N.last_resume_ns) < 5000000000ull) {
+                        N.clamp_backoff_s = N.clamp_backoff_s
+                                                ? (N.clamp_backoff_s * 2u > 45u ? 45u : N.clamp_backoff_s * 2u)
+                                                : 24u;
+                    } else {
+                        N.clamp_backoff_s = 12u;
+                    }
+                    N.pause_until_ns = now + (uint64_t)N.clamp_backoff_s * 1000000000ull;
+                } else if (N.last_resume_ns && (now - N.last_resume_ns) > 8000000000ull) {
+                    N.clamp_backoff_s = 0;
+                }
+            } else if (N.paused_low_fps) {
+                if (now >= N.pause_until_ns && !single_hitch && last_dt <= 0.039 && N.interval <= (1.0 / 26.0))
+                    N.steady_streak++;
+                else
+                    N.steady_streak = 0;
+                if (N.steady_streak >= 24u) {
+                    N.paused_low_fps = false;
+                    N.last_resume_ns = now;
+                    N.steady_streak = 0;
+                }
             }
+        }
+
+        if (N.paused_low_fps) {
+            status("on, OS 30fps/thermal guard (holding 30fps + NPU-SR)");
+            return 0;
+        }
+        if (single_hitch) {
+            return 0;
         }
 
         int mult = env_int("LARECOMP_LSFG_MULT", g_settings.lsfg_mult);
@@ -1740,23 +1797,8 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
             size_t fit = n < fit_thr ? 0 : (size_t)(n + (2.0 - fit_thr)) - 1;
             if (ng > fit) ng = fit;
         }
-
-        // Bypass cleanly on 2D menus / inventory / loading (0 menu latency!)
-        if (!had_clean || !ng || !b || !b->image) {
-            N.steady_streak = 0;
-            N.paused_low_fps = false;
-            fg_ring_release_all();
-            status(!ng ? "on: the display has no refresh left for a generated frame"
-                       : "on, waiting for 3D scene (NPU 890)");
-            return 0;
-        }
-
-        // Sustained low-FPS hysteresis guard & silent 1-frame hitch bypass (0 ON/OFF chatter in heavy 1.2x towns!)
-        if (N.paused_low_fps) {
-            status("on, stabilizing low fps");
-            return 0;
-        }
-        if (single_hitch) {
+        if (!ng) {
+            status("on: the display has no refresh left for a generated frame");
             return 0;
         }
 
@@ -1834,7 +1876,7 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
         NpuFgStats st;
         npu_fg_get_stats(&st);
         char s[160];
-        snprintf(s, sizeof s, "generating: %zux NPU-LSFG v95c (%s %ux%u+ME, HUD-sep%s)",
+        snprintf(s, sizeof s, "generating: %zux NPU-LSFG v95d (%s %ux%u+ME, HUD-sep%s)",
                  ng + 1, st.device_name, st.grid_w, st.grid_h,
                  g_settings.upscaler == UPSCALE_NPU_SR ? "+NPU-SR-HDR" : sr_str > 0 ? "+SR" : "");
         status(s);

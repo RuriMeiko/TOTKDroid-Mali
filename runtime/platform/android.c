@@ -1876,19 +1876,23 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
     extern int framepace_thermal_level(void);
     int cur_tl = framepace_thermal_level();
     int cur_bt = adpf_therm >= 2 ? read_batt_deci_c() : 0;
+    int cur_hm = adpf_therm >= 2 ? atomic_load_explicit(&g_headroom_milli, memory_order_relaxed) : 0;
     int eff_margin = margin_pct;
     if (adpf_therm) {
         int tl = cur_tl;
-        int hm = adpf_therm >= 2 ? atomic_load_explicit(&g_headroom_milli, memory_order_relaxed) : 0;
+        int hm = cur_hm;
         int bt = cur_bt;
         // Gate headroom inflation on cur_tl >= 1 so noisy headroom=0.85-0.91 at status 0 (cold room, 35.9C batt)
         // never downclocks 40.58 fps into 30/35 fps plateaus.
+        // v95d: In 30 fps mode (fm == 1) when SoC headroom < 0.92 (e.g. battery warmed by fast charging while SoC die
+        // is cool at 57 C), keep ADPF target <= 30.0 ms (~9% headroom inside 32.88 ms grid) instead of 33.33 ms.
+        uint64_t floor_30 = (fm == 1 && hm < 920) ? 30000000ull : 33333333ull;
         if (tl >= 3) {
             eff_margin = 0;
-            if (target_ns < 33333333ull) target_ns = 33333333ull;  // 30 fps cruise floor for long-session thermal relief
+            if (target_ns < floor_30) target_ns = floor_30;
         } else if (tl >= 2 || (adpf_therm >= 2 && ((tl >= 1 && hm >= 900) || (bt > 0 && bt >= batt_crit_dc)))) {
             eff_margin = 0;
-            if (target_ns < 33333333ull) target_ns = 33333333ull;
+            if (target_ns < floor_30) target_ns = floor_30;
         } else if (adpf_therm >= 2 && ((tl >= 1 && hm >= 850) || (bt > 0 && bt >= batt_hot_dc))) {
             eff_margin = 0;
             if (target_ns < 28500000ull) target_ns = 28500000ull;
@@ -1900,7 +1904,7 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
     }
     int eff_max_extra = max_extra;
     if (!max_extra_env && adpf_therm) {
-        int tl_cap = (cur_tl >= 2 || game_30 || (fm == 1 && cur_tl >= 1)) ? 1 : (cur_tl == 1 ? 2 : 4);
+        int tl_cap = (cur_hm >= 920) ? 1 : (cur_tl >= 2 || game_30 || (fm == 1 && cur_tl >= 1)) ? 2 : (cur_tl == 1 ? 2 : 4);
         if (eff_max_extra > tl_cap) eff_max_extra = tl_cap;
     }
     static int last_eff_max = -1;
@@ -2027,6 +2031,9 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             }
         }
         uint64_t cap_pct = cur_tl >= 3 ? 106ull : (cur_tl == 2 ? 108ull : (cur_tl == 1 ? 112ull : 120ull));
+        // v95d: When a frame actually misses 30 fps (work_ns > 36 ms, e.g. 66 ms under 622 MHz DVFS), do not hide the
+        // slowdown behind 106% cap — report up to 165% so ADPF boosts Cortex-X4 back up to sustain 30.4 fps.
+        if (work_ns > 36000000ull && cap_pct < 165ull) cap_pct = 165ull;
         if (gpu_ns && wd) {
             int64_t now = (int64_t)plat_now_ns(), cpu = (int64_t)(work_ns ? work_ns : 1), gpu = (int64_t)gpu_ns;
             if (target_ns > 0) {
