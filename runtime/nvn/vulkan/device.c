@@ -694,17 +694,39 @@ static void create_device(void) {
     // (a dma-buf, the other file type: where the opaque one takes no memory the CPU can use - Xclipse 530, #234)
     g_vk.mem_dmabuf = g_vk.mem_fd && has_ext(ep, ne, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
     if (g_vk.mem_dmabuf) ext[n_ext++] = VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME;
-    // (an Android hardware buffer: the heap allocated by gralloc and imported, for the drivers that export none of their
-    // own memory - the Mali-G720's stock driver, "not exportable" as fd or dma-buf; exec.c heap_ahb_place)
-    // Only when asked for (LARECOMP_VK_MEMFD_AHB, LARECOMP_MEMFD_PROBE), as the heap through it is (exec.c
-    // heap_ahb_place): a device the game doesn't need it on stays as before
-    g_vk.mem_ahb = (getenv("LARECOMP_VK_MEMFD_AHB") || getenv("LARECOMP_MEMFD_PROBE")) && g_vk.api >= VK_API_VERSION_1_1 &&
+    // Android hardware buffer + foreign queue family + sync-fd semaphore: enabled when the driver offers them
+    // (unless LARECOMP_VK_NO_NPU_EXT=1) so NPU FrameGen / NPU-SR can be toggled live from the Video menu without
+    // restarting; exec.c:heap_ahb_place remains gated on LARECOMP_VK_MEMFD_AHB.
+    bool want_npu_ext = !env_on("LARECOMP_VK_NO_NPU_EXT");
+    g_vk.mem_ahb = (want_npu_ext || getenv("LARECOMP_VK_MEMFD_AHB") || getenv("LARECOMP_MEMFD_PROBE")) &&
+                   g_vk.api >= VK_API_VERSION_1_1 &&
                    has_ext(ep, ne, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) &&
                    has_ext(ep, ne, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+    g_vk.queue_foreign = g_vk.mem_ahb;
     if (g_vk.mem_ahb) {
         ext[n_ext++] = VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME;
         ext[n_ext++] = VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME;
     }
+    if (want_npu_ext && has_ext(ep, ne, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME) &&
+        (g_vk.api >= VK_API_VERSION_1_1 || has_ext(ep, ne, VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME))) {
+        VkPhysicalDeviceExternalSemaphoreInfo esi = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
+            .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+        };
+        VkExternalSemaphoreProperties esp = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
+        if (vkGetPhysicalDeviceExternalSemaphoreProperties) {
+            vkGetPhysicalDeviceExternalSemaphoreProperties(g_vk.phys, &esi, &esp);
+        }
+        const VkExternalSemaphoreFeatureFlags need =
+            VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
+        if ((esp.externalSemaphoreFeatures & need) == need) {
+            if (g_vk.api < VK_API_VERSION_1_1) ext[n_ext++] = VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME;
+            ext[n_ext++] = VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;
+            g_vk.sem_sync_fd = true;
+        }
+    }
+    LOG("[vk-cap] npu interop: ahb %s, foreign %s, sync-fd %s\n",
+        g_vk.mem_ahb ? "yes" : "no", g_vk.queue_foreign ? "yes" : "no", g_vk.sem_sync_fd ? "yes" : "no");
     // (which ways this driver could export memory at all: a report from a Mali or an Xclipse says what to try next -
     // the option did nothing on a Mali-G720 r49p1 with no word in the log, #249)
     LOG("[vk-cap] memory export: fd %s, dma-buf %s, Android hardware buffer %s, placed maps %s, host import %s\n",
@@ -1595,7 +1617,8 @@ uint64_t vk_presented_images(void) { return g_presented_images; }
 bool g_display_timing;
 uint64_t g_frame_grid_ns;    // (the game frame being presented: when the frame cap let it out - async.c sets it)
 static bool frame_is_game;   // (vk_present_now: the next vk_frame_end is the game's frame, not a generated one)
-static uint64_t g_gen_desired_ns;  // (a generated frame's time on the same grid as the game frame it leads up to; 0: none)
+static uint64_t g_gen_desired_ns;      // (a generated frame's desired present time; 0: immediate next vsync)
+static uint64_t g_fg_real_desired_ns;  // (v94: real frame's desired present time spaced cleanly after gen[0], 0 CPU sleep)
 static _Atomic uint64_t g_display_refresh_ns;
 uint64_t vk_display_refresh_ns(void) { return atomic_load_explicit(&g_display_refresh_ns, memory_order_relaxed); }
 
@@ -1605,7 +1628,7 @@ static struct {
     uint64_t last_slot, last_g; // the last game frame's vsync slot and its grid time
     bool resync;                // (the delay changed: the next frame takes a fresh slot)
     uint64_t no_lower_until;    // (after a raise the delay isn't lowered for a while: it went 49 <-> 66 ms every ~15 s)
-    uint32_t id, cooldown_id, world_steady;
+    uint32_t id, cooldown_id, fg_ignore_id, world_steady;
     int seen, late, early, logged;
 } pt;
 
@@ -1677,7 +1700,7 @@ static void present_timing_feedback(void) {
     for (uint32_t i = 0; i < n; i++) {
         if (!past[i].desiredPresentTime || !past[i].actualPresentTime) continue;
         if (past[i].actualPresentTime > pt.anchor) pt.anchor = past[i].actualPresentTime;
-        if (!in_world || pt.world_steady < 60 || past[i].presentID <= pt.cooldown_id) continue;
+        if (!in_world || pt.world_steady < 60 || past[i].presentID <= pt.cooldown_id || past[i].presentID <= pt.fg_ignore_id) continue;
         pt.seen++;
         // (a frame asks for half a refresh before its vsync slot - present_slot - so on time it shows refresh / 2
         // after that. The old test, half a refresh after an unaligned time, counted half the frames on time as late:
@@ -1773,15 +1796,27 @@ void vk_frame_end(const char *shot_path) {
     VkPresentTimeGOOGLE ptime;
     VkPresentTimesInfoGOOGLE ptinfo;
     if (g_display_timing && g_vk.swapchain) vk_refresh_cycle_poll();
-    if (g_display_timing && (frame_is_game || g_gen_desired_ns)) {
+    if (g_display_timing && frame_is_game && g_fg_real_desired_ns) {
+        present_timing_feedback();
+        ptime = (VkPresentTimeGOOGLE){.presentID = ++pt.id, .desiredPresentTime = g_fg_real_desired_ns};
+        pt.fg_ignore_id = pt.id + 2;
+        pt.resync = true;
+        ptinfo = (VkPresentTimesInfoGOOGLE){.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1,
+                                            .pTimes = &ptime};
+        pi.pNext = &ptinfo;
+    } else if (g_display_timing && g_gen_desired_ns) {
+        present_timing_feedback();
+        ptime = (VkPresentTimeGOOGLE){.presentID = ++pt.id, .desiredPresentTime = g_gen_desired_ns};
+        pt.fg_ignore_id = pt.id + 2;
+        ptinfo = (VkPresentTimesInfoGOOGLE){.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1,
+                                            .pTimes = &ptime};
+        pi.pNext = &ptinfo;
+    } else if (g_display_timing && frame_is_game) {
         uint64_t now = plat_now_ns(), g = g_frame_grid_ns;
         // (only a grid time from the frame cap, and a recent one: menus, loading and other modes go out at once)
         if (g && g + 200000000ull > now && g < now + 200000000ull) {
             present_timing_feedback();
-            // (a generated frame goes out on the same grid, an equal share of the game's interval ahead of the game
-            // frame it leads up to - not on its own clock: with it the interpolated frame was held 2 refreshes and
-            // the game's 1, and the interpolation's warp of text / UI showed as flicker)
-            uint64_t want = frame_is_game ? present_slot(g, true) - pt.refresh / 2 : g_gen_desired_ns;
+            uint64_t want = present_slot(g, true) - pt.refresh / 2;
             ptime = (VkPresentTimeGOOGLE){.presentID = ++pt.id, .desiredPresentTime = want};
             ptinfo = (VkPresentTimesInfoGOOGLE){.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1,
                                                 .pTimes = &ptime};
@@ -1790,6 +1825,7 @@ void vk_frame_end(const char *shot_path) {
     }
     frame_is_game = false;
     g_gen_desired_ns = 0;
+    g_fg_real_desired_ns = 0;
     uint64_t trace_start = vk_timing_trace_on() ? SDL_GetTicksNS() : 0;
 #endif
 #ifdef __ANDROID__
@@ -2050,38 +2086,64 @@ void backend_present(NvnTexture *t) {
     static const float black[4] = {0, 0, 0, 1};
     uint64_t t0 = SDL_GetTicksNS();
 #ifdef __ANDROID__
-    // Frame generation (framegen.c, LSFG): the frames between the last game frame and this one, recorded into this
+    // Frame generation (framegen.c, NPU-LSFG / LSFG): the frames between the last game frame and this one, recorded into this
     // frame's commands now, each shown on its own window image ahead of the game's - drawn as the game's is (the same
     // layout and upscaling, the overlay as last drawn: menu_render_again) - held for an equal share of the game's frame
     // interval (FIFO shows each at least a refresh)
+    TexBackend *fg_real_override = NULL;
+    int fg_gen_presented = 0;
     {
-        extern int vk_fg_frame(TexBackend *b, double *hold, TexBackend *gen[3]);
+        extern int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen[3], TexBackend **real_override);
         TexBackend *gen[3];
         double hold = 0;
-        int ng = vk_fg_frame(b, &hold, gen);
+        int ng = vk_fg_frame(b, total_frames, &hold, gen, &fg_real_override);
         if (g_fg_layout[2] <= 0 || g_fg_layout[3] <= 0) ng = 0;  // (no game frame placed yet)
         static uint64_t last_shown;
-        // (display timing: this frame's grid time is known - the generated frames get theirs, no sleeping between)
-        bool timed = false;
-        if (g_display_timing && ng && hold > 0) {
-            uint64_t now = plat_now_ns(), gg = g_frame_grid_ns;
-            timed = gg && gg + 200000000ull > now && gg < now + 200000000ull;
+        // v94 Zero-Sleep Hardware-Timed FG Pacing:
+        // Never block the Vulkan render thread with plat_sleep_until_ns when VK_GOOGLE_display_timing is available
+        // (even in Mode 0/2/5 where g_frame_grid_ns == 0 — avoids the self-inflicted 30 -> 8.5 FPS sleep death spiral!).
+        // Present gen[0] immediately for the upcoming vsync v0 and schedule Final_N at v0 + ng * step_r * refresh!
+        bool hw_timed = false;
+        uint64_t v0 = 0, step_r = 1;
+        if (g_display_timing && g_vk.swapchain && ng && hold > 0) {
+            if (!pt.refresh) vk_refresh_cycle_poll();
+            if (pt.refresh) {
+                hw_timed = true;
+                if (pt.delay > 2 * pt.refresh) pt.delay = 2 * pt.refresh;
+                uint64_t r = pt.refresh, share = (uint64_t)(hold * 1e9);
+                step_r = (share + r / 2) / r;
+                if (step_r < 1) step_r = 1;
+                v0 = plat_now_ns() + r / 4;
+                if (pt.anchor) {
+                    uint64_t d = (v0 >= pt.anchor ? v0 - pt.anchor : r - (pt.anchor - v0) % r) % r;
+                    if (d) v0 += r - d;
+                }
+            }
         }
+        g_fg_real_desired_ns = 0;
         for (int g = 0; g < ng; g++) {
-            if (!timed && g && hold > 0) plat_sleep_until_ns(last_shown + (uint64_t)(hold * 1e9));
+            if (!hw_timed && g && hold > 0) plat_sleep_until_ns(last_shown + (uint64_t)(hold * 1e9));
             if (!vk_frame_begin(black)) break;
             vk_present_draw(vk_cmd(), gen[g], g_fg_layout[0], g_fg_layout[1], g_fg_layout[2], g_fg_layout[3], g_fg_pv);
             menu_render_again((void *)vk_cmd());
-            if (timed && pt.refresh) {  // (whole refreshes before the game frame's slot, each an equal share)
-                uint64_t r = pt.refresh, share = (uint64_t)(hold * 1e9), lead = ((ng - g) * share + r / 2) / r;
-                uint64_t game_at = present_slot(g_frame_grid_ns, false);
-                g_gen_desired_ns = game_at - (lead ? lead : 1) * r - r / 2;
+            if (hw_timed && pt.refresh) {
+                g_gen_desired_ns = (g == 0) ? 0 : (v0 + (uint64_t)g * step_r * pt.refresh - pt.refresh / 2);
             }
             vk_frame_end(NULL);
+            fg_gen_presented++;
             last_shown = SDL_GetTicksNS();
         }
-        if (!timed && ng && hold > 0) plat_sleep_until_ns(last_shown + (uint64_t)(hold * 1e9));
+        if (hw_timed && fg_gen_presented > 0 && pt.refresh) {
+            g_fg_real_desired_ns = v0 + (uint64_t)fg_gen_presented * step_r * pt.refresh - pt.refresh / 2;
+        } else if (!hw_timed && ng && hold > 0) {
+            plat_sleep_until_ns(last_shown + (uint64_t)(hold * 1e9));
+        }
     }
+#endif
+#ifdef __ANDROID__
+    TexBackend *b_present = fg_real_override ? fg_real_override : vk_fg_npu_sr_apply(b);
+#else
+    TexBackend *b_present = b;
 #endif
     bool have = vk_frame_begin(black);
     uint64_t nd = SDL_GetTicksNS() - t0;
@@ -2157,7 +2219,7 @@ void backend_present(NvnTexture *t) {
         g_fg_layout[0] = (float)vx, g_fg_layout[1] = (float)vy, g_fg_layout[2] = (float)vw, g_fg_layout[3] = (float)vh;
         memcpy(g_fg_pv, pv, sizeof pv);  // (the next game frame's generated ones are drawn so: frame generation above)
 #endif
-        vk_present_draw(cb, b, (float)vx, (float)vy, (float)vw, (float)vh, pv);
+        vk_present_draw(cb, b_present, (float)vx, (float)vy, (float)vw, (float)vh, pv);
         static long menu_at = -1;
         if (menu_at < 0) menu_at = getenv("LARECOMP_MENU_AT") ? atol(getenv("LARECOMP_MENU_AT")) : 0;
         if (menu_at && (long)total_frames + 1 == menu_at) { extern void menu_test_open(void); menu_test_open(); }
@@ -2498,7 +2560,11 @@ void backend_present(NvnTexture *t) {
     }
     double now = SDL_GetTicks() / 1000.0;
     static double fps_iv = -1, prev_present, max_gap;
+    static uint64_t fg_swaps;
     if (fps_iv < 0) fps_iv = getenv("LARECOMP_FPS_INTERVAL") ? atof(getenv("LARECOMP_FPS_INTERVAL")) : 2.0;
+#ifdef __ANDROID__
+    fg_swaps += (uint64_t)fg_gen_presented + (have ? 1u : 0u);
+#endif
     if (prev_present > 0 && now - prev_present > max_gap) max_gap = now - prev_present;
     prev_present = now;
     if (now - last_fps_time >= fps_iv) {
@@ -2509,6 +2575,11 @@ void backend_present(NvnTexture *t) {
             LOG("[vk] t=%.1f frame %llu %.1f fps max %.0fms level %s (%s)\n", now, (unsigned long long)total_frames,
                 cur_fps, max_gap * 1000.0, game_level_name(), renderer_stats());
 #ifdef __ANDROID__
+            if (fg_swaps > frames) {
+                extern const char *vk_fg_status(void);
+                LOG("[fg-pace] presented %.1f fps (%llu swaps / %.2fs, %.1f game fps, %s)\n",
+                    fg_swaps / dt_s, (unsigned long long)fg_swaps, dt_s, cur_fps, vk_fg_status());
+            }
             extern uint64_t vk_gpu_busy_total_ns(void);
             extern void vk_cpu_busy_sample(uint64_t *out_ns, uint64_t *out_frames);
             extern void framepace_gpu_sat_sample_ex(double gpu_ms_per_frame, double cpu_ms_per_frame, double fps);
@@ -2529,6 +2600,7 @@ void backend_present(NvnTexture *t) {
         }
         max_gap = 0;
         frames = 0;
+        fg_swaps = 0;
         last_fps_time = now;
     }
 }

@@ -38,6 +38,14 @@
         <!-- simpleperf over adb on release builds (CPU profiles: docs/las/ANDROID-PORT.md); nothing else changes -->
         <profileable android:shell="true" />
 
+        <!-- MediaTek NeuroPilot / NPU 890 (MT6991) & OPPO vendor AI accelerators (optional: ignored on non-MTK devices) -->
+        <uses-native-library android:name="libneuron_adapter_mgvi.so" android:required="false" />
+        <uses-native-library android:name="libneuron_runtime.8.so" android:required="false" />
+        <uses-native-library android:name="libtflite_mtk_vnd.so" android:required="false" />
+        <uses-native-library android:name="libaiboost.so" android:required="false" />
+        <uses-native-library android:name="libarmnn_ndk.mtk.vndk.so" android:required="false" />
+        <uses-native-library android:name="libOpenCL.so" android:required="false" />
+
         <activity
             android:name=".TOTKRecompAndroidActivity"
             android:alwaysRetainTaskState="true"

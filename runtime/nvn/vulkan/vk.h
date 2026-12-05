@@ -92,7 +92,9 @@ typedef struct {
                                   // the pipeline (dyn_vi.h; from BOTWRecomp 8146cfa)
 #ifdef __ANDROID__
     bool mem_dmabuf;              // external memory may be exported as DMA-BUF instead of OPAQUE_FD
-    bool mem_ahb;                 // Android hardware buffers may be imported (the heap from gralloc: exec.c heap_ahb_place)
+    bool mem_ahb;                 // Android hardware buffers may be imported (gralloc heap + NPU zero-copy tensors)
+    bool queue_foreign;           // VK_EXT_queue_family_foreign enabled (GPU <-> NPU buffer ownership transfer)
+    bool sem_sync_fd;             // VK_KHR_external_semaphore_fd enabled (import + export SYNC_FD fences)
     bool mem_fd;                  // VK_KHR_external_memory_fd: the same through an exported file mapped there (vk_heap_place)
     bool map_placed;              // VK_EXT_map_memory_placed: the guest heap mapped as GPU memory (exec.c vk_heap_place)
     uint64_t placed_align;
@@ -253,5 +255,13 @@ VkShaderModule vk_builtin_shader(const char *name);  // internal shaders (clear,
 // ---- device / window (device.c)
 int vk_roaa_mode(void);
 bool vk_roaa_on(void);
+#ifdef __ANDROID__
+void vk_ss_forget(void);
+bool vk_fg_wants_pre_hud(void);
+int vk_fg_active_mult(void);
+void vk_fg_capture_clean_scene(TexBackend *rt_clean, uint64_t frame_id);
+TexBackend *vk_fg_npu_sr_apply(TexBackend *b);
+bool vk_fg_upscale_scene_npu(TexBackend *src, VkImageView src_view, TexBackend *dst, VkImageView dst_view, uint64_t frame_id);
+#endif
 bool vk_roaa_for(uint32_t ncolor);
 void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h);

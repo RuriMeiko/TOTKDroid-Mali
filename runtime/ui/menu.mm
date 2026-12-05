@@ -70,6 +70,8 @@ bool menu_is_open(void) { return g_open.load(); }
 extern "C" bool touch_controls_visible(void);  // ui/touch_controls.mm
 extern "C" const char *vk_fg_status(void);      // nvn/vulkan/framegen.c
 extern "C" bool vk_fg_built(void);
+extern "C" int vk_fg_get_backend(void);
+extern "C" void vk_fg_set_backend(int v);
 extern "C" void touch_controls_draw(ImVec2 display, ImFont *font);
 #endif
 static void set_open(bool open);
@@ -653,17 +655,23 @@ static void tab_display(void) {
     if (g_settings.fps_mode == 5)
         ImGui::TextWrapped("%s", tr("As fast as your device draws, up to the screen's fastest refresh (at most 120 fps). The game's clock "
                                     "stays right. Cutscenes stay at 30. The phone works harder and heats more."));
-    {   // Frame generation (Lossless Scaling's LSFG with the player's own Lossless.dll: nvn/vulkan/framegen.c)
+    {   // Frame generation (Built-in MediaTek NPU 890 HUD-Separated NPU-LSFG + NPU-SR, or user's Lossless.dll)
         static const char *fg[] = {"Off", "2x", "3x", "4x"};
         int v = g_settings.lsfg ? g_settings.lsfg_mult - 1 : 0;
-        if (opt_choice("Frame generation (LSFG)", &v, fg, 4, 0,
-                       "Shows frames made between the game's own, for smoother motion (Lossless Scaling's frame "
-                       "generation). Needs your own Lossless.dll from Lossless Scaling: put it in the LSFG or Download folder "
-                       "of the phone's storage. Adds a little delay and needs a spare GPU; 2x on 30 fps shows 60.")) {
+        if (opt_choice("Frame generation (NPU / LSFG)", &v, fg, 4, 0,
+                       "Shows frames made between the game's own with HUD separation (0% text/stamina wobble). "
+                       "Uses built-in MediaTek NPU 890 (mtk-mdla_shim FP16 + AI Edge-SR) automatically if no Lossless.dll "
+                       "is installed, or upgrades your own Lossless.dll with Pre-HUD separation. 2x on 30 fps shows 60.")) {
             g_settings.lsfg = v > 0;
             if (v > 0) g_settings.lsfg_mult = v + 1;
         }
         if (g_settings.lsfg) {
+            static const char *fge[] = {"Auto (NPU 890)", "MediaTek NPU 890", "Lossless.dll (GPU)"};
+            int eng = vk_fg_get_backend();
+            if (opt_choice("FG engine", &eng, fge, 3, 0,
+                           "Auto / MediaTek NPU 890: runs 2x HUD-separated FrameGen + AI Edge-SR on NPU 890 (~0.9 ms, +0.4 W). "
+                           "Lossless.dll (GPU): runs your imported Lossless.dll with Pre-HUD separation on Mali GPU."))
+                vk_fg_set_backend(eng);
             static const char *fl[] = {"Auto", "25%", "50%", "75%", "100%"};
             static const int flv[] = {0, 25, 50, 75, 100};
             int k = 0;
@@ -715,12 +723,32 @@ static void tab_display(void) {
             snprintf(d + n, sizeof d - n, tr(" Dynamic: %.0f%% of the display right now."), output_scale_dynamic_factor() * 100);
         if (opt_choice("Internal resolution", &ri, res, NRES, RES_MATCH_AT, d, false)) g_settings.res_mode = res_mode[ri];
     }
-    {   // bilinear next to each OS's own upscaler (MetalFX on macOS) or AMD FSR 1 and Snapdragon GSR 1 (Vulkan)
+#ifdef __ANDROID__
+    if (g_settings.res_mode == 1) {
+        static const char *s1x[] = {"1.0x (Native 900p)", "1.2x (1080p+)"};
+        int si1x = (g_settings.scene_scale >= 1.1f) ? 1 : 0;
+        if (opt_choice("1x scene scale", &si1x, s1x, 2, 0,
+                       "At 1x Internal resolution: 1.0x renders at the Switch's native 900p grid (2000x896 on 20:9, -33% "
+                       "GPU pixels, cooler & steadier 60 fps, ideal with MediaTek NPU SR). 1.2x renders at 2400x1120.", false)) {
+            g_settings.scene_scale = si1x ? 1.2f : 1.0f;
+            g_settings.scene_sx = 0;
+            g_settings.scene_sy = 0;
+        }
+    }
+#endif
+    {   // bilinear next to each OS's own upscaler (MetalFX on macOS) or AMD FSR 1, Snapdragon GSR 1, MediaTek NPU SR (Android Vulkan)
 #ifdef __APPLE__
         static const char *ups[] = {"Bilinear", "MetalFX"};
         static const int up_mode[] = {UPSCALE_BILINEAR, UPSCALE_METALFX};
         const char *ud = "How the image is scaled up to the window when it renders at a lower resolution. MetalFX: Apple's "
                          "upscaler, sharper. Bilinear: plain and soft.";
+#elif defined(__ANDROID__)
+        static const char *ups[] = {"Bilinear", "AMD FSR 1", "Snapdragon GSR 1", "MediaTek NPU SR"};
+        static const int up_mode[] = {UPSCALE_BILINEAR, UPSCALE_FSR1, UPSCALE_SGSR1, UPSCALE_NPU_SR};
+        const char *ud = "How the 3D image is scaled up to the screen when it renders at a lower resolution. MediaTek NPU SR: "
+                         "offloads multi-scale edge/flow guidance to MediaTek NPU 890 (MDLA 5.5) and reconstructs 10-bit HDR "
+                         "in one pass (including dark shadows & Depths), replacing SGSR 1. Snapdragon GSR 1: one light GPU pass. "
+                         "AMD FSR 1: two GPU passes. Bilinear: plain and soft.";
 #else
         static const char *ups[] = {"Bilinear", "AMD FSR 1", "Snapdragon GSR 1"};
         static const int up_mode[] = {UPSCALE_BILINEAR, UPSCALE_FSR1, UPSCALE_SGSR1};

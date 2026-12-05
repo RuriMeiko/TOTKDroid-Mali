@@ -415,6 +415,9 @@ void settings_load(void) {
             g_settings.upscaler = !strcmp(val, "bilinear") ? UPSCALE_BILINEAR
 #ifndef __APPLE__
                                 : !strcmp(val, "sgsr1") ? UPSCALE_SGSR1
+#ifdef __ANDROID__
+                                : (!strcmp(val, "npusr") || !strcmp(val, "npu_sr") || !strcmp(val, "npu")) ? UPSCALE_NPU_SR
+#endif
 #endif
                                 : UPSCALE_SHARP;
         else if (!strcmp(key, "output")) {  // ("auto", "screen", or the final image's lines: 1080 / 900 / 720)
@@ -534,6 +537,13 @@ void settings_load(void) {
         int m = atoi(ffps);
         if (m >= 0 && m <= 5) g_settings.fps_mode = m;
     }
+    const char *fup = getenv("LARECOMP_UPSCALER");
+    if (fup && *fup) {
+        if (!strcmp(fup, "bilinear")) g_settings.upscaler = UPSCALE_BILINEAR;
+        else if (!strcmp(fup, "fsr1")) g_settings.upscaler = UPSCALE_FSR1;
+        else if (!strcmp(fup, "sgsr1")) g_settings.upscaler = UPSCALE_SGSR1;
+        else if (!strcmp(fup, "npusr") || !strcmp(fup, "npu_sr") || !strcmp(fup, "npu")) g_settings.upscaler = UPSCALE_NPU_SR;
+    }
 #endif
 }
 
@@ -604,7 +614,8 @@ void settings_save(void) {
     fprintf(f, "\n");
 #endif
     fprintf(f, "upscaler = %s\n", g_settings.upscaler == UPSCALE_METALFX ? "metalfx" : g_settings.upscaler == UPSCALE_FSR1 ? "fsr1" :
-                                   g_settings.upscaler == UPSCALE_SGSR1 ? "sgsr1" : "bilinear");
+                                   g_settings.upscaler == UPSCALE_SGSR1 ? "sgsr1" :
+                                   g_settings.upscaler == UPSCALE_NPU_SR ? "npusr" : "bilinear");
     if (g_settings.out_lines > 0) fprintf(f, "output = %d\n", g_settings.out_lines);
     else fprintf(f, "output = %s\n", g_settings.out_lines == OUT_AUTO ? "auto" : "screen");
     fprintf(f, "pad_menu_combo = %d\n", g_settings.pad_menu_combo);

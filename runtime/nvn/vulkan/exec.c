@@ -17128,6 +17128,7 @@ static void draw_(CmdRec *r, bool indexed) {
     if (drawsig(pr, r, indexed)) return;
     if (g_debug_frame) debug_draw(pr, r, indexed);
     rec_draw(pr);
+    bool is_pre_hud_scene_composite = false;
     if (keep_screen_on() && st.rt.ncolor && st.rt.color[0] && !(st.color_state[0] & 1) && (st.channel_mask & 0xF) == 0xF &&
         st.viewport[0][0] == 0 && st.viewport[0][1] == 0 && st.viewport[0][2] >= (float)st.rt.color[0]->width &&
         st.viewport[0][3] >= (float)st.rt.color[0]->height &&
@@ -17138,6 +17139,7 @@ static void draw_(CmdRec *r, bool indexed) {
             if (t && t->backend && vk_texture_scale_group(t) == RS_SCENE) {
                 keep_screen_rt = st.rt.color[0];
                 keep_screen_frame = renderer_present_count();
+                is_pre_hud_scene_composite = true;
                 break;
             }
         }
@@ -18168,6 +18170,12 @@ static void draw_(CmdRec *r, bool indexed) {
     else rpCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
     if (g_debug_frame) pick_after_draw();
     pass_written |= draw_w;
+#ifdef __ANDROID__
+    // v92 Pre-HUD Clean Scene Capture + async NPU 890 kick (0 overhead when FrameGen & NPU-SR are OFF)
+    if (is_pre_hud_scene_composite && vk_fg_wants_pre_hud() && st.rt.ncolor && st.rt.color[0] && st.rt.color[0]->backend) {
+        vk_fg_capture_clean_scene((TexBackend *)st.rt.color[0]->backend, renderer_present_count());
+    }
+#endif
     fd_note(1, (uint64_t)(use_index ? icount : count) * (inst ? inst : 1));
     stat_draws++;
     ps_draws++;
@@ -19015,8 +19023,11 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     uint32_t ow = (uint32_t)lround(ow_d), oh = (uint32_t)lround(oh_d);
     if (ow > 16384) ow = 16384;
     if (oh > 16384) oh = 16384;
-    bool fsr = (g_settings.upscaler == UPSCALE_FSR1 || g_settings.upscaler == UPSCALE_SGSR1) &&
-               (ow > b->width + 1 || oh > b->height + 1);  // (an upscale only)
+    bool fsr = (g_settings.upscaler == UPSCALE_FSR1 || g_settings.upscaler == UPSCALE_SGSR1
+#ifdef __ANDROID__
+                || g_settings.upscaler == UPSCALE_NPU_SR
+#endif
+                ) && (ow > b->width + 1 || oh > b->height + 1);  // (an upscale only)
     // The final image (scene already upscaled, and the HUD) below the window - Output resolution 1080p / Auto on a
     // 1440-line screen: the present's own bilinear sampling, whichever upscaler is chosen. FSR 1's two passes ran here
     // again over the whole window (~3 ms of the Adreno 830's frame at 3200x1440), and SGSR 1's one took 1.9 ms against
@@ -19056,7 +19067,7 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
         v = post_view(out);
     }
     if (fsr) gp_mark(cb, "present: upscale");  // ([gpuprof]: the AA pass's own row above, the upscale's here)
-    if (fsr && up == UPSCALE_SGSR1) {
+    if (fsr && (up == UPSCALE_SGSR1 || up == UPSCALE_NPU_SR)) {
         float iw = (float)b->width, ih = (float)b->height;
         TexBackend *o = post_image(3, ow, oh, VK_FORMAT_R8G8B8A8_UNORM);
         float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh};
@@ -19100,7 +19111,11 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
     int mode = g_settings.upscaler;
     extern int vk_ab(const char *what);
     if (AB("sgsr") == 1) mode = UPSCALE_SGSR1;
-    if (!on || (mode != UPSCALE_FSR1 && mode != UPSCALE_SGSR1)) return;
+    if (!on || (mode != UPSCALE_FSR1 && mode != UPSCALE_SGSR1
+#ifdef __ANDROID__
+                && mode != UPSCALE_NPU_SR
+#endif
+                )) return;
     NvnTexture *rt = st.rt.ncolor ? st.rt.color[0] : NULL;
     if (!rt || r->x[2] > 6 || !pr->fi->ntex || (st.color_state[0] & 1)) return;
     const float *vp = st.viewport[0];
@@ -19139,7 +19154,18 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
             vk_full_barrier(cb);
             in[0] = post_view(aa);
         }
-        gp_mark(cb, "scene upscale %ux%u -> %ux%u: %s", b->width, b->height, ow, oh, mode == UPSCALE_SGSR1 ? "sgsr1" : "easu");
+        gp_mark(cb, "scene upscale %ux%u -> %ux%u: %s", b->width, b->height, ow, oh,
+                mode == UPSCALE_NPU_SR ? "npu-sr" : mode == UPSCALE_SGSR1 ? "sgsr1" : "easu");
+#ifdef __ANDROID__
+        if (mode == UPSCALE_NPU_SR) {
+            if (!vk_fg_upscale_scene_npu(b, in[0], o, post_view(o), renderer_present_count())) {
+                cb = vk_cmd();
+                float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh};
+                post_pass(cb, sgsr1_shader(), in, 1, o, ps, false);
+            }
+            cb = vk_cmd();
+        } else
+#endif
         if (mode == UPSCALE_SGSR1) {
             float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh};
             post_pass(cb, sgsr1_shader(), in, 1, o, ps, false);
@@ -19162,11 +19188,15 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
         static int lmode = -1;
         if (b->width != lw || b->height != lh || ow != low || oh != loh || mode != lmode)
             LOG("[post] scene %ux%u -> %s%s %ux%u (format %d)\n", b->width, b->height, do_fxaa ? "fxaa+" : "",
-                mode == UPSCALE_SGSR1 ? "sgsr1" : "fsr1", ow, oh, b->format);
+                mode == UPSCALE_NPU_SR ? "npu-sr" : mode == UPSCALE_SGSR1 ? "sgsr1" : "fsr1", ow, oh, b->format);
         lw = b->width; lh = b->height; low = ow; loh = oh; lmode = mode;
         return;
     }
 }
+
+#ifdef __ANDROID__
+void vk_ss_forget(void) { ss_forget(); }
+#endif
 
 // Inside the window image's rendering (device.c vk_frame_begin): the game image into (vx, vy, vw, vh).
 void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, float vw, float vh, const float pv[8]) {

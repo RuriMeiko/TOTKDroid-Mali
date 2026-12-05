@@ -2214,9 +2214,9 @@ void rt_render_opts(int *shadow, int *fxaa, float *far_cap) {
         efc = e ? (float)atof(e) : -1;
     }
     int s = es >= 0 ? es : g_settings.shadow_res;
-    // With SGSR1 edge-directed upscaling, TOTK's internal full-screen FXAA softens fine edges and costs ~1.2 ms GPU;
-    // disable it by default when SGSR1 is active unless explicitly overridden via LARECOMP_GAME_FXAA=0/1.
-    int f = ef >= 0 ? ef : (g_settings.upscaler == UPSCALE_SGSR1 ? 0 : g_settings.game_fxaa);
+    // With SGSR1 / MediaTek NPU SR edge-directed upscaling, TOTK's internal full-screen FXAA softens fine edges and costs ~1.2 ms GPU;
+    // disable it by default when SGSR1 or NPU SR is active unless explicitly overridden via LARECOMP_GAME_FXAA=0/1.
+    int f = ef >= 0 ? ef : ((g_settings.upscaler == UPSCALE_SGSR1 || g_settings.upscaler == UPSCALE_NPU_SR) ? 0 : g_settings.game_fxaa);
     float fc = efc >= 0 ? efc : (float)g_settings.far_clip;
     if (s != 288 && s != 256) s = 0;
     static int ls = -1, lf = -1;
@@ -2560,6 +2560,9 @@ NVN(nvnQueuePresentTexture) {
                     uint64_t denom = (uint64_t)want_fps * refr;
                     uint64_t mult = (1000000000ull + denom / 2) / denom;
                     if (mult < 1) mult = 1;
+                    extern int vk_fg_active_mult(void);
+                    int fgm = vk_fg_active_mult();
+                    if (fgm == 2 && (mult & 1ull) && mult >= 3ull) mult++;  // v94: snap 3-refresh (40.59fps) -> 4-refresh (30.43->60.87fps 2:2)
                     period = mult * refr;
                 }
             }

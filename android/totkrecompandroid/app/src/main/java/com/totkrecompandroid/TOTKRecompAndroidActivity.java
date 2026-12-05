@@ -113,16 +113,26 @@ public class TOTKRecompAndroidActivity extends SDLActivity {
                             intent.getBooleanExtra("no_hotlib", false)));
             if (debuggable && !disabled) {
                 File hotSo = new File(new File(getCodeCacheDir(), "hotlib"), "libmain.so");
-                if (hotSo.isFile() && hotSo.length() > 0) {
-                    if (hotSo.canWrite()) hotSo.setReadOnly();
-                    for (String lib : getLibraries()) {
-                        if (!"main".equals(lib)) System.loadLibrary(lib);
+                if (hotSo.isFile()) {
+                    long apkUpdateMs = 0L;
+                    try {
+                        apkUpdateMs = getPackageManager().getPackageInfo(getPackageName(), 0).lastUpdateTime;
+                    } catch (Throwable ignored) {}
+                    if (apkUpdateMs > 0L && hotSo.lastModified() < apkUpdateMs) {
+                        hotSo.setWritable(true, true);
+                        boolean del = hotSo.delete();
+                        Log.i(TAG, "[hotlib] purged stale hotlib older than APK update (deleted=" + del + ")");
+                    } else if (hotSo.length() > 0) {
+                        if (hotSo.canWrite()) hotSo.setReadOnly();
+                        for (String lib : getLibraries()) {
+                            if (!"main".equals(lib)) System.loadLibrary(lib);
+                        }
+                        String path = hotSo.getAbsolutePath();
+                        System.load(path);
+                        mHotMainPath = path;
+                        Log.i(TAG, "[hotlib] loaded " + path + " (" + hotSo.length() + " bytes)");
+                        return;
                     }
-                    String path = hotSo.getAbsolutePath();
-                    System.load(path);
-                    mHotMainPath = path;
-                    Log.i(TAG, "[hotlib] loaded " + path + " (" + hotSo.length() + " bytes)");
-                    return;
                 }
             }
         } catch (Throwable t) {
