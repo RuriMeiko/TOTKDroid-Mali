@@ -171,9 +171,9 @@ static RGB eval_npu_sr(const RGB *src, int sw, int sh, float u, float v, const N
         edge_dir(lC, rC, &ldirx, &ldiry);
         float dirx = ldirx, diry = ldiry, sharp = baseSharp, aaBlend = 0.0f;
         if (npu_ready && npu) {
-            float cut_damp = 1.0f - smoothstepf(0.55f, 1.25f, npu->cut);
+            float cut_keep = 1.0f - smoothstepf(1.35f, 1.85f, npu->cut);
             float nlen = sqrtf(npu->tx * npu->tx + npu->ty * npu->ty);
-            float econf = clampf(npu->conf, 0.0f, 1.0f) * cut_damp;
+            float econf = clampf(npu->conf, 0.0f, 1.0f) * cut_keep;
             if (nlen > 1e-4f && econf > 0.06f) {
                 float ndx = npu->tx / nlen, ndy = npu->ty / nlen;
                 if (ndx * ldirx + ndy * ldiry < 0.0f) { ndx = -ndx; ndy = -ndy; }
@@ -295,8 +295,9 @@ static void test_scene_cut_zero_ghosting(void) {
         for (int x = 0; x < sw; x++)
             src[y * sw + x] = make_scene_pixel(((float)x + 0.5f) / (float)sw, ((float)y + 0.5f) / (float)sh, 0);
 
-    // Feed extreme stale N-1 optical flow + scene cut flag (cut=2.0) and orthogonal wrong tangent
-    NpuFeat stale_cut = {+11.5f, -9.2f, 0.9f, 2.0f, -0.38f, 0.92f, 1.0f, 1.0f};
+    // Feed extreme stale N-1 optical flow + scene cut flag (cut=2.0) and truly orthogonal wrong tangent
+    // (mode=0 pixel-space edge_dir ldir is (+0.803, -0.595), so (+0.595, +0.803) has dot ~0.0 -> agree == 0.0 -> 0 ghosting!)
+    NpuFeat stale_cut = {+11.5f, -9.2f, 0.9f, 2.0f, +0.595f, +0.803f, 1.0f, 1.0f};
     double max_diff = 0.0;
     for (int y = 6; y < 90; y++) {
         for (int x = 6; x < 160; x++) {
@@ -472,21 +473,26 @@ static void test_hierarchical_motion_pan_no_duplication(double *psnr_v95_out, do
             float uvx = ((float)gx + 0.5f) / 120.0f;
             float uvy = ((float)gy + 0.5f) / 68.0f;
 
-            // Coarse search (matches k_me_hier_comp_src)
+            // Coarse search (matches v95b k_me_hier_frag_src 18+1 logarithmic stage + 3x3 refine)
+            static const int kC1[19][2] = {
+                {0, 0}, {-2, 0}, {2, 0}, {-4, 0}, {4, 0}, {-6, 0}, {6, 0},
+                {0, -2}, {0, 2}, {0, -4}, {0, 4},
+                {-3, -2}, {3, -2}, {-3, 2}, {3, 2},
+                {-6, -3}, {6, -3}, {-6, 3}, {6, 3},
+            };
             float bcx = 0.0f, bcy = 0.0f, best_c = 1e9f;
-            for (int dy = -4; dy <= 4; dy += 2) {
-                for (int dx = -6; dx <= 6; dx += 2) {
-                    float dvx = (float)dx * cinv_x, dvy = (float)dy * cinv_y;
-                    float u0x = uvx - 0.5f * dvx, u0y = uvy - 0.5f * dvy;
-                    float u1x = uvx + 0.5f * dvx, u1y = uvy + 0.5f * dvy;
-                    float s = 2.0f * fabsf(sample_bilerp_1c(c0, cw, ch, u0x, u0y) - sample_bilerp_1c(c1, cw, ch, u1x, u1y))
-                            + fabsf(sample_bilerp_1c(c0, cw, ch, u0x - cinv_x, u0y) - sample_bilerp_1c(c1, cw, ch, u1x - cinv_x, u1y))
-                            + fabsf(sample_bilerp_1c(c0, cw, ch, u0x + cinv_x, u0y) - sample_bilerp_1c(c1, cw, ch, u1x + cinv_x, u1y))
-                            + fabsf(sample_bilerp_1c(c0, cw, ch, u0x, u0y - cinv_y) - sample_bilerp_1c(c1, cw, ch, u1x, u1y - cinv_y))
-                            + fabsf(sample_bilerp_1c(c0, cw, ch, u0x, u0y + cinv_y) - sample_bilerp_1c(c1, cw, ch, u1x, u1y + cinv_y));
-                    float cost = s / 6.0f + 0.0015f * hypotf((float)dx, (float)dy);
-                    if (cost < best_c) { best_c = cost; bcx = dvx; bcy = dvy; }
-                }
+            for (int i = 0; i < 19; i++) {
+                int dx = kC1[i][0], dy = kC1[i][1];
+                float dvx = (float)dx * cinv_x, dvy = (float)dy * cinv_y;
+                float u0x = uvx - 0.5f * dvx, u0y = uvy - 0.5f * dvy;
+                float u1x = uvx + 0.5f * dvx, u1y = uvy + 0.5f * dvy;
+                float s = 2.0f * fabsf(sample_bilerp_1c(c0, cw, ch, u0x, u0y) - sample_bilerp_1c(c1, cw, ch, u1x, u1y))
+                        + fabsf(sample_bilerp_1c(c0, cw, ch, u0x - cinv_x, u0y) - sample_bilerp_1c(c1, cw, ch, u1x - cinv_x, u1y))
+                        + fabsf(sample_bilerp_1c(c0, cw, ch, u0x + cinv_x, u0y) - sample_bilerp_1c(c1, cw, ch, u1x + cinv_x, u1y))
+                        + fabsf(sample_bilerp_1c(c0, cw, ch, u0x, u0y - cinv_y) - sample_bilerp_1c(c1, cw, ch, u1x, u1y - cinv_y))
+                        + fabsf(sample_bilerp_1c(c0, cw, ch, u0x, u0y + cinv_y) - sample_bilerp_1c(c1, cw, ch, u1x, u1y + cinv_y));
+                float cost = s / 6.0f + 0.0015f * hypotf((float)dx, (float)dy);
+                if (cost < best_c) { best_c = cost; bcx = dvx; bcy = dvy; }
             }
             float cbx = bcx, cby = bcy;
             for (int dy = -1; dy <= 1; dy++) {

@@ -71,6 +71,13 @@ bool npu_fg_fetch_result(int slot_idx, uint64_t frame_id, double wait_ms,
                          VkBuffer *out_buf_out, VkDeviceSize *out_bytes_out,
                          VkSemaphore *wait_sem_out, bool *need_foreign_acquire_out);
 
+// 3b. Non-blocking hardware-signaled poll: returns 1 if the NPU job AND its sync_fd fence have already
+//     signaled (transitions slot to SLOT_IN_SYNTH and closes out_fd -> 0 VkSemaphore wait, 0 queue splits),
+//     0 if still queued/running on MDLA (leaves slot untouched in ring!), or -1 if stale/failed.
+int npu_fg_poll_signaled(int slot_idx, uint64_t frame_id,
+                         VkBuffer *out_buf_out, VkDeviceSize *out_bytes_out,
+                         bool *need_foreign_acquire_out);
+
 // 4. Mark slot consumed by GPU after synthesis submit (retires once GPU seq finishes).
 void npu_fg_release_slot(int slot_idx, uint64_t retire_vk_seq);
 #endif

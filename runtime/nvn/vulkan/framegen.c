@@ -107,6 +107,16 @@ static struct {
     VkPipelineLayout pack_pl;
     VkPipeline pack_pipe;
 
+    // v95b 480x270 MRT unpack pipeline (foreign AHB SSBO read ONCE -> AFBC RGBA16F hardware textures)
+    VkDescriptorSetLayout unpack_dsl;
+    VkPipelineLayout unpack_pl;
+    VkPipeline unpack_pipe;
+    FgImg npu_f0[2];      // 480x270 RGBA16F (flow_xy, conf, cut) double-buffered for sync_lag=1
+    FgImg npu_f1[2];      // 480x270 RGBA16F (tang_xy, detail_gain, edge_w) double-buffered
+    int npu_bank;
+    bool npu_tex_valid;
+    uint64_t npu_unpacked_src_frame;
+
     // Unified NPU warp + Edge-SR/AA + HUD re-composite graphics pass
     VkDescriptorSetLayout synth_dsl;
     VkPipelineLayout synth_pl;
@@ -155,10 +165,6 @@ static struct {
     int pending_kick_curr_idx;
     bool pending_kick_have_prev;
 
-    // Dummy 64B buffer bound to binding 4 when running LSFG HUD-only re-composite (mode 2)
-    VkBuffer dummy_buf;
-    VmaAllocation dummy_mem;
-
     // v93 MediaTek NPU SR upscaler (scene_upscale replacement for SGSR1 on 10-bit HDR RS_SCENE)
     VkDescriptorSetLayout up_dsl;
     VkPipelineLayout up_pl;
@@ -173,19 +179,12 @@ static struct {
     uint64_t up_last_kick_frame;
     uint64_t up_log_count;
 
-    // Per-frame shared NPU J(cur_frame - 1) fetch cache (1 NPU job serves BOTH NPU-SR upscaler & NPU-LSFG!)
-    bool fetched_valid;
-    uint64_t fetched_for_frame;
-    int fetched_slot;
-    VkBuffer fetched_buf;
-    VkDeviceSize fetched_bytes;
-
     PFN_vkGetSemaphoreFdKHR pfn_get_sem_fd;
 } N;
 
 static bool fg_img_ensure(FgImg *im, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags extra_usage) {
     if (im->tex.image && im->tex.width == w && im->tex.height == h && im->tex.format == fmt) return true;
-    if (im->view) { vkDestroyImageView(g_vk.dev, im->view, NULL); im->view = VK_NULL_HANDLE; }
+    if (im->view) { vk_rp_forget_view(im->view); vkDestroyImageView(g_vk.dev, im->view, NULL); im->view = VK_NULL_HANDLE; }
     if (im->tex.image) {
         vk_views_forget(&im->tex);
         vmaDestroyImage(g_vk.vma, im->tex.image, im->tex.mem);
@@ -246,8 +245,26 @@ static const char k_l2s_frag_src[] =
     "  o = vec4(s, dot(s, vec3(0.299, 0.587, 0.114)));\n"
     "}\n";
 
-// v95 Same-frame hierarchical symmetric-midpoint motion estimation (60x34 coarse +-6 = +-276 screen px -> 240x135 fine + parabolic subpixel).
-// Fragment shader writing directly to 120x68 RGBA16F color attachment (uses only COMBINED_IMAGE_SAMPLER, AFBC-friendly, <0.10 ms on Mali-G925).
+// v95b One-time 480x270 MRT unpack from foreign AHB SSBO -> double-buffered AFBC RGBA16F hardware textures.
+// Cuts uncached foreign DRAM traffic from 470-665 MB/frame down to 2.07 MB/frame (-99.6%).
+static const char k_npu_unpack_frag_src[] =
+    "#version 450\n"
+    "layout(std430, set = 0, binding = 0) readonly buffer NpuOut { uvec4 data[]; } npu_buf;\n"
+    "layout(push_constant) uniform P { uvec4 dim; } pc;\n"
+    "layout(location = 0) out vec4 o_f0;\n"
+    "layout(location = 1) out vec4 o_f1;\n"
+    "void main() {\n"
+    "  uvec2 p = min(uvec2(gl_FragCoord.xy), pc.dim.xy - 1u);\n"
+    "  uvec4 v = npu_buf.data[p.y * pc.dim.x + p.x];\n"
+    "  vec4 f0 = vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y));\n"
+    "  vec4 f1 = vec4(unpackHalf2x16(v.z), unpackHalf2x16(v.w));\n"
+    "  f1.w = clamp(f1.w, 0.0, 1.0) * (1.0 - smoothstep(1.35, 1.85, f0.w));\n"
+    "  o_f0 = f0;\n"
+    "  o_f1 = f1;\n"
+    "}\n";
+
+// v95b Streamlined same-frame hierarchical symmetric-midpoint motion estimation (60x34 coarse +-6 = +-276 screen px -> 240x135 fine + parabolic subpixel).
+// Fragment shader writing directly to 120x68 RGBA16F color attachment (uses only COMBINED_IMAGE_SAMPLER, AFBC-friendly, ~2.2x fewer taps than v95).
 static const char k_me_hier_frag_src[] =
     "#version 450\n"
     "layout(set = 0, binding = 0) uniform sampler2D t_c0;\n"
@@ -258,6 +275,12 @@ static const char k_me_hier_frag_src[] =
     "const vec2 kMvDim = vec2(120.0, 68.0);\n"
     "const vec2 kCoarseInv = vec2(1.0 / 60.0, 1.0 / 34.0);\n"
     "const vec2 kFineInv = vec2(1.0 / 240.0, 1.0 / 135.0);\n"
+    "const ivec2 kC1[18] = ivec2[18](\n"
+    "  ivec2(-2, 0), ivec2( 2, 0), ivec2(-4, 0), ivec2( 4, 0), ivec2(-6, 0), ivec2( 6, 0),\n"
+    "  ivec2( 0,-2), ivec2( 0, 2), ivec2( 0,-4), ivec2( 0, 4),\n"
+    "  ivec2(-3,-2), ivec2( 3,-2), ivec2(-3, 2), ivec2( 3, 2),\n"
+    "  ivec2(-6,-3), ivec2( 6,-3), ivec2(-6, 3), ivec2( 6, 3)\n"
+    ");\n"
     "float sad4(vec4 a, vec4 b) {\n"
     "  vec4 d = abs(a - b);\n"
     "  return (d.r + d.g + d.b) * 0.25 + d.a * 0.50;\n"
@@ -290,13 +313,11 @@ static const char k_me_hier_frag_src[] =
     "  vec2 uv = gl_FragCoord.xy / kMvDim;\n"
     "  vec2 best_c = vec2(0.0);\n"
     "  float best_cost = patch_sad_coarse(uv, vec2(0.0));\n"
-    "  for (int dy = -4; dy <= 4; dy += 2) {\n"
-    "    for (int dx = -6; dx <= 6; dx += 2) {\n"
-    "      if (dx == 0 && dy == 0) continue;\n"
-    "      vec2 dv = vec2(float(dx), float(dy)) * kCoarseInv;\n"
-    "      float c = patch_sad_coarse(uv, dv) + 0.0015 * length(vec2(float(dx), float(dy)));\n"
-    "      if (c < best_cost) { best_cost = c; best_c = dv; }\n"
-    "    }\n"
+    "  for (int i = 0; i < 18; i++) {\n"
+    "    vec2 d = vec2(kC1[i]);\n"
+    "    vec2 dv = d * kCoarseInv;\n"
+    "    float c = patch_sad_coarse(uv, dv) + 0.0015 * length(d);\n"
+    "    if (c < best_cost) { best_cost = c; best_c = dv; }\n"
     "  }\n"
     "  vec2 c0_base = best_c;\n"
     "  for (int dy = -1; dy <= 1; dy++) {\n"
@@ -320,19 +341,26 @@ static const char k_me_hier_frag_src[] =
     "      if (c < fcost) { fcost = c; best_f = dv; }\n"
     "    }\n"
     "  }\n"
-    "  fbase = best_f;\n"
-    "  for (int dy = -1; dy <= 1; dy++) {\n"
-    "    for (int dx = -1; dx <= 1; dx++) {\n"
-    "      if (dx == 0 && dy == 0) continue;\n"
-    "      vec2 dv = fbase + vec2(float(dx), float(dy)) * kFineInv;\n"
-    "      float c = patch_sad_fine(uv, dv) + 0.0005 * length(dv / kFineInv);\n"
-    "      if (c < fcost) { fcost = c; best_f = dv; }\n"
-    "    }\n"
+    "  vec2 vx = vec2(kFineInv.x, 0.0), vy = vec2(0.0, kFineInv.y);\n"
+    "  float cxm = patch_sad_fine(uv, best_f - vx);\n"
+    "  float cxp = patch_sad_fine(uv, best_f + vx);\n"
+    "  float cym = patch_sad_fine(uv, best_f - vy);\n"
+    "  float cyp = patch_sad_fine(uv, best_f + vy);\n"
+    "  int moved = 0;\n"
+    "  vec2 step_d = vec2(0.0);\n"
+    "  float step_c = fcost;\n"
+    "  if (cxm + 0.0005 * length((best_f - vx) / kFineInv) < step_c) { step_c = cxm; step_d = -vx; moved = 1; }\n"
+    "  if (cxp + 0.0005 * length((best_f + vx) / kFineInv) < step_c) { step_c = cxp; step_d =  vx; moved = 1; }\n"
+    "  if (cym + 0.0005 * length((best_f - vy) / kFineInv) < step_c) { step_c = cym; step_d = -vy; moved = 1; }\n"
+    "  if (cyp + 0.0005 * length((best_f + vy) / kFineInv) < step_c) { step_c = cyp; step_d =  vy; moved = 1; }\n"
+    "  if (moved != 0) {\n"
+    "    best_f += step_d;\n"
+    "    fcost = step_c;\n"
+    "    cxm = patch_sad_fine(uv, best_f - vx);\n"
+    "    cxp = patch_sad_fine(uv, best_f + vx);\n"
+    "    cym = patch_sad_fine(uv, best_f - vy);\n"
+    "    cyp = patch_sad_fine(uv, best_f + vy);\n"
     "  }\n"
-    "  float cxm = patch_sad_fine(uv, best_f - vec2(kFineInv.x, 0.0));\n"
-    "  float cxp = patch_sad_fine(uv, best_f + vec2(kFineInv.x, 0.0));\n"
-    "  float cym = patch_sad_fine(uv, best_f - vec2(0.0, kFineInv.y));\n"
-    "  float cyp = patch_sad_fine(uv, best_f + vec2(0.0, kFineInv.y));\n"
     "  float subx = clamp(0.5 * (cxm - cxp) / max(cxm - 2.0 * fcost + cxp, 1e-4), -0.45, 0.45);\n"
     "  float suby = clamp(0.5 * (cym - cyp) / max(cym - 2.0 * fcost + cyp, 1e-4), -0.45, 0.45);\n"
     "  best_f += vec2(subx, suby) * kFineInv;\n"
@@ -373,30 +401,11 @@ static const char k_npu_synth_frag_src[] =
     "layout(set = 0, binding = 1) uniform sampler2D t_curr;\n"
     "layout(set = 0, binding = 2) uniform sampler2D t_final;\n"
     "layout(set = 0, binding = 3) uniform sampler2D t_clean_out;\n"
-    "layout(std430, set = 0, binding = 4) readonly buffer NpuOut { uvec4 data[]; } npu_buf;\n"
-    "layout(set = 0, binding = 5) uniform sampler2D t_mv;\n"
+    "layout(set = 0, binding = 4) uniform sampler2D t_npu0;\n"
+    "layout(set = 0, binding = 5) uniform sampler2D t_npu1;\n"
+    "layout(set = 0, binding = 6) uniform sampler2D t_mv;\n"
     "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
     "layout(location = 0) out vec4 o;\n"
-    "void load_npu(ivec2 p, ivec2 lim, out vec4 f0, out vec4 f1) {\n"
-    "  ivec2 q = clamp(p, ivec2(0), lim - 1);\n"
-    "  uvec4 v = npu_buf.data[uint(q.y) * uint(lim.x) + uint(q.x)];\n"
-    "  f0 = vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y));\n"
-    "  f1 = vec4(unpackHalf2x16(v.z), unpackHalf2x16(v.w));\n"
-    "}\n"
-    "void sample_npu_bilerp(vec2 uv, out vec4 f0, out vec4 f1) {\n"
-    "  vec2 gsz = pc.a.zw;\n"
-    "  ivec2 lim = ivec2(gsz);\n"
-    "  vec2 gp = uv * gsz - 0.5;\n"
-    "  ivec2 p0 = ivec2(floor(gp));\n"
-    "  vec2 fr = fract(gp);\n"
-    "  vec4 a0, a1, b0, b1, c0, c1, d0, d1;\n"
-    "  load_npu(p0, lim, a0, a1);\n"
-    "  load_npu(p0 + ivec2(1, 0), lim, b0, b1);\n"
-    "  load_npu(p0 + ivec2(0, 1), lim, c0, c1);\n"
-    "  load_npu(p0 + ivec2(1, 1), lim, d0, d1);\n"
-    "  f0 = mix(mix(a0, b0, fr.x), mix(c0, d0, fr.x), fr.y);\n"
-    "  f1 = mix(mix(a1, b1, fr.x), mix(c1, d1, fr.x), fr.y);\n"
-    "}\n"
     "vec3 apply_hud_sep(vec3 scene_rgb, vec2 uv) {\n"
     "  if (pc.b.z < 0.5) return scene_rgb;\n"
     "  vec3 fin = textureLod(t_final, uv, 0.0).rgb;\n"
@@ -427,8 +436,6 @@ static const char k_npu_synth_frag_src[] =
     "    o = vec4(apply_hud_sep(gen_rgb, uv), 1.0);\n"
     "    return;\n"
     "  }\n"
-    "  vec4 f0 = vec4(0.0), f1 = vec4(0.0);\n"
-    "  if (has_npu) sample_npu_bilerp(uv, f0, f1);\n"
     "  vec3 scene_rgb;\n"
     "  if (mode == 1) {\n"
     "    float t = pc.b.x;\n"
@@ -438,16 +445,24 @@ static const char k_npu_synth_frag_src[] =
     "    vec3 bc0 = textureLod(t_prev, clamp(uv - t * mv0.xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
     "    vec3 bc1 = textureLod(t_curr, clamp(uv + (1.0 - t) * mv0.xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
     "    float best_e = length(bc1 - bc0);\n"
-    "    vec2 n_offs[4] = vec2[4](vec2(-mv_step.x, 0.0), vec2(mv_step.x, 0.0), vec2(0.0, -mv_step.y), vec2(0.0, mv_step.y));\n"
-    "    for (int i = 0; i < 4; i++) {\n"
-    "      vec4 cand = textureLod(t_mv, clamp(uv + n_offs[i], vec2(0.0), vec2(1.0)), 0.0);\n"
-    "      vec3 cc0 = textureLod(t_prev, clamp(uv - t * cand.xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
-    "      vec3 cc1 = textureLod(t_curr, clamp(uv + (1.0 - t) * cand.xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
-    "      float ce = length(cc1 - cc0) + 0.008;\n"
-    "      if (ce < best_e) { best_e = ce; best_mv = cand; bc0 = cc0; bc1 = cc1; }\n"
+    "    vec4 mL = textureLod(t_mv, clamp(uv + vec2(-mv_step.x, 0.0), vec2(0.0), vec2(1.0)), 0.0);\n"
+    "    vec4 mR = textureLod(t_mv, clamp(uv + vec2( mv_step.x, 0.0), vec2(0.0), vec2(1.0)), 0.0);\n"
+    "    vec4 mU = textureLod(t_mv, clamp(uv + vec2(0.0, -mv_step.y), vec2(0.0), vec2(1.0)), 0.0);\n"
+    "    vec4 mD = textureLod(t_mv, clamp(uv + vec2(0.0,  mv_step.y), vec2(0.0), vec2(1.0)), 0.0);\n"
+    "    vec2 dmax2 = max(max(abs(mL.xy - mv0.xy), abs(mR.xy - mv0.xy)), max(abs(mU.xy - mv0.xy), abs(mD.xy - mv0.xy)));\n"
+    "    if (max(dmax2.x, dmax2.y) > 0.0025 && best_e > 0.025) {\n"
+    "      vec4 cands[4] = vec4[4](mL, mR, mU, mD);\n"
+    "      for (int i = 0; i < 4; i++) {\n"
+    "        vec3 cc0 = textureLod(t_prev, clamp(uv - t * cands[i].xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
+    "        vec3 cc1 = textureLod(t_curr, clamp(uv + (1.0 - t) * cands[i].xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
+    "        float ce = length(cc1 - cc0) + 0.008;\n"
+    "        if (ce < best_e) { best_e = ce; best_mv = cands[i]; bc0 = cc0; bc1 = cc1; }\n"
+    "      }\n"
     "    }\n"
     "    vec2 v = best_mv.xy;\n"
-    "    if (has_npu && length(v * pc.a.zw) < 3.5) {\n"
+    "    vec2 vg = v * pc.a.zw;\n"
+    "    if (has_npu && best_e > 0.020 && dot(vg, vg) < 12.25) {\n"
+    "      vec4 f0 = textureLod(t_npu0, uv, 0.0);\n"
     "      vec2 npu_uv = clamp(f0.xy, vec2(-6.0), vec2(6.0)) / pc.a.zw;\n"
     "      vec2 delta = clamp(npu_uv - v, -1.25 / pc.a.zw, 1.25 / pc.a.zw);\n"
     "      vec2 v_ref = v + delta * 0.40 * best_mv.w;\n"
@@ -456,7 +471,7 @@ static const char k_npu_synth_frag_src[] =
     "      if (length(rc1 - rc0) < best_e) { bc0 = rc0; bc1 = rc1; }\n"
     "    }\n"
     "    vec3 w_rgb = mix(bc0, bc1, clamp(t + best_mv.z, 0.0, 1.0));\n"
-    "    if (best_mv.w < 0.999) {\n"
+    "    if (best_mv.w < 0.98) {\n"
     "      vec3 u0 = textureLod(t_prev, uv, 0.0).rgb;\n"
     "      vec3 u1 = textureLod(t_curr, uv, 0.0).rgb;\n"
     "      scene_rgb = mix(mix(u0, u1, t), w_rgb, best_mv.w);\n"
@@ -468,6 +483,7 @@ static const char k_npu_synth_frag_src[] =
     "  }\n"
     "  float sr_amt = pc.b.y;\n"
     "  if (has_npu && sr_amt > 0.001) {\n"
+    "    vec4 f1 = textureLod(t_npu1, uv, 0.0);\n"
     "    float edge_w = clamp(f1.w, 0.0, 1.0);\n"
     "    vec2 tang = f1.xy;\n"
     "    float tlen = length(tang);\n"
@@ -488,14 +504,13 @@ static const char k_npu_synth_frag_src[] =
     "  o = vec4(apply_hud_sep(scene_rgb, uv), 1.0);\n"
     "}\n";
 
-// v93 Perceptual-HDR NPU-Guided 12-Tap Edge-Directed Super-Resolution (replaces SGSR1 in scene_upscale).
+// v95b Perceptual-HDR NPU-Guided 12-Tap Edge-Directed Super-Resolution (replaces SGSR1 in scene_upscale).
 // Runs directly on linear HDR RS_SCENE (VK_FORMAT_B10G11R11_UFLOAT_PACK32 / RGBA16F / RGBA8) -> RS_OUT BEFORE HUD.
-// Perceptual sqrt(G) luma restores sharp reconstruction in dark shadows/Depths while preserving >1.0 HDR highlights,
-// and fuses MediaTek NPU 890 2-scale CNN edge tangent + detail gain with instantaneous Frame-N gradients (0% ghosting).
+// Samples pre-unpacked 480x270 AFBC RGBA16F NPU edge-tangent texture via 1 hardware TMU bilinear tap (0 SSBO loads!).
 static const char k_npu_upscale_hdr_frag_src[] =
     "#version 450\n"
     "layout(set = 0, binding = 0) uniform sampler2D t_src;\n"
-    "layout(std430, set = 0, binding = 1) readonly buffer NpuOut { uvec4 data[]; } npu_buf;\n"
+    "layout(set = 0, binding = 1) uniform sampler2D t_npu1;\n"
     "layout(push_constant) uniform P { vec4 a; vec4 b; vec4 c; } pc;\n"
     "layout(location = 0) out vec4 o;\n"
     "const float kEdgeThr = 11.0 / 255.0;\n"
@@ -511,26 +526,6 @@ static const char k_npu_upscale_hdr_frag_src[] =
     "  float x = clamp(fma(edgeDis * edgeDis, clamp(c * c * data.x, 0.0, 1.0) * 0.72 - 1.0, dx * dx + dy * dy), 0.0, 4.0);\n"
     "  float w = fastLanczos2(x);\n"
     "  return vec2(w, w * c);\n"
-    "}\n"
-    "void load_npu(ivec2 p, ivec2 lim, out vec4 f0, out vec4 f1) {\n"
-    "  ivec2 q = clamp(p, ivec2(0), lim - 1);\n"
-    "  uvec4 v = npu_buf.data[uint(q.y) * uint(lim.x) + uint(q.x)];\n"
-    "  f0 = vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y));\n"
-    "  f1 = vec4(unpackHalf2x16(v.z), unpackHalf2x16(v.w));\n"
-    "}\n"
-    "void sample_npu_bilerp(vec2 uv, out vec4 f0, out vec4 f1) {\n"
-    "  vec2 gsz = pc.b.zw;\n"
-    "  ivec2 lim = ivec2(gsz);\n"
-    "  vec2 gp = uv * gsz - 0.5;\n"
-    "  ivec2 p0 = ivec2(floor(gp));\n"
-    "  vec2 fr = fract(gp);\n"
-    "  vec4 a0, a1, b0, b1, c0, c1, d0, d1;\n"
-    "  load_npu(p0, lim, a0, a1);\n"
-    "  load_npu(p0 + ivec2(1, 0), lim, b0, b1);\n"
-    "  load_npu(p0 + ivec2(0, 1), lim, c0, c1);\n"
-    "  load_npu(p0 + ivec2(1, 1), lim, d0, d1);\n"
-    "  f0 = mix(mix(a0, b0, fr.x), mix(c0, d0, fr.x), fr.y);\n"
-    "  f1 = mix(mix(a1, b1, fr.x), mix(c1, d1, fr.x), fr.y);\n"
     "}\n"
     "void main() {\n"
     "  vec4 vi = pc.a;\n"
@@ -565,16 +560,10 @@ static const char k_npu_upscale_hdr_frag_src[] =
     "    float sharp = pc.c.y;\n"
     "    float aaBlend = 0.0;\n"
     "    if (pc.c.x > 0.5) {\n"
-    "      vec4 f0, f1;\n"
-    "      sample_npu_bilerp(uv, f0, f1);\n"
-    "      float cut_damp = 1.0 - smoothstep(0.55, 1.25, f0.w);\n"
-    "      vec2 flow_uv = (clamp(f0.xy, vec2(-12.0), vec2(12.0)) * cut_damp) / pc.b.zw;\n"
-    "      vec2 uv_mc = clamp(uv - flow_uv, vec2(0.0), vec2(1.0));\n"
-    "      vec4 f0m, f1m;\n"
-    "      sample_npu_bilerp(uv_mc, f0m, f1m);\n"
+    "      vec4 f1m = textureLod(t_npu1, uv, 0.0);\n"
     "      vec2 ndir = f1m.xy;\n"
     "      float nlen = length(ndir);\n"
-    "      float econf = clamp(f1m.w, 0.0, 1.0) * cut_damp;\n"
+    "      float econf = clamp(f1m.w, 0.0, 1.0);\n"
     "      if (nlen > 1.0e-4 && econf > 0.06) {\n"
     "        ndir /= nlen;\n"
     "        if (dot(ndir, ldir) < 0.0) ndir = -ndir;\n"
@@ -657,6 +646,45 @@ static VkPipeline make_fs_pipe_src(const char *fs_name, const char *fs_src, VkPi
     return p;
 }
 
+static VkPipeline make_fs_pipe_mrt2(const char *fs_name, const char *fs_src, VkPipelineLayout pl,
+                                    VkFormat fmt0, VkFormat fmt1) {
+    VkShaderModule vs = vk_builtin_shader("post.vert");
+    VkShaderModule fs = vk_compile_glsl(fs_src, STAGE_FRAGMENT, fs_name);
+    if (!fs) return VK_NULL_HANDLE;
+    VkPipelineShaderStageCreateInfo st[2] = {
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs, .pName = "main"},
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "main"},
+    };
+    VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                                                 .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
+    VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1.0f};
+    VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                                               .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineColorBlendAttachmentState ba[2] = {{.colorWriteMask = 0xFu}, {.colorWriteMask = 0xFu}};
+    VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                                              .attachmentCount = 2, .pAttachments = ba};
+    VkDynamicState dyns[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo ds = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+                                           .dynamicStateCount = 2, .pDynamicStates = dyns};
+    VkFormat fmts[2] = {fmt0, fmt1};
+    VkPipelineRenderingCreateInfo ri = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+                                        .colorAttachmentCount = 2, .pColorAttachmentFormats = fmts};
+    VkRenderPass rp = g_vk.dyn_render ? VK_NULL_HANDLE : vk_rp_compat(2, fmts, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT);
+    VkGraphicsPipelineCreateInfo pi = {
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .pNext = g_vk.dyn_render ? &ri : NULL,
+        .stageCount = 2, .pStages = st, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+        .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms,
+        .pColorBlendState = &cb, .pDynamicState = &ds, .layout = pl, .renderPass = rp,
+    };
+    VkPipeline p = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p));
+    vkDestroyShaderModule(g_vk.dev, fs, NULL);
+    return p;
+}
+
 static bool ensure_fg_pipelines(void) {
     if (N.synth_pipe) return true;
     N.pfn_get_sem_fd = (PFN_vkGetSemaphoreFdKHR)vkGetDeviceProcAddr(g_vk.dev, "vkGetSemaphoreFdKHR");
@@ -698,17 +726,32 @@ static bool ensure_fg_pipelines(void) {
         vkDestroyShaderModule(g_vk.dev, cs, NULL);
     }
 
-    // 3. Synthesis + AI Edge-SR/AA + HUD Re-Composition pipeline
+    // 2b. v95b 480x270 MRT unpack pipeline (reads foreign AHB SSBO once -> 2x AFBC RGBA16F textures)
     {
-        VkDescriptorSetLayoutBinding bs[6] = {
+        VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+        VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b};
+        VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &dci, NULL, &N.unpack_dsl));
+        VkPushConstantRange pcr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
+        VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
+                                          .pSetLayouts = &N.unpack_dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr};
+        VK_CHECK(vkCreatePipelineLayout(g_vk.dev, &lci, NULL, &N.unpack_pl));
+        N.unpack_pipe = make_fs_pipe_mrt2("npu_unpack.frag", k_npu_unpack_frag_src, N.unpack_pl,
+                                          VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT);
+        if (!N.unpack_pipe) return false;
+    }
+
+    // 3. Synthesis + AI Edge-SR/AA + HUD Re-Composition pipeline (100% COMBINED_IMAGE_SAMPLER, 0 SSBO!)
+    {
+        VkDescriptorSetLayoutBinding bs[7] = {
             {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
             {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
             {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
             {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
-            {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+            {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
             {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+            {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
         };
-        VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 6, .pBindings = bs};
+        VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 7, .pBindings = bs};
         VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &dci, NULL, &N.synth_dsl));
         VkPushConstantRange pcr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32};
         VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
@@ -718,7 +761,7 @@ static bool ensure_fg_pipelines(void) {
         if (!N.synth_pipe) return false;
     }
 
-    // 3b. v95 Same-frame hierarchical motion estimation graphics pipeline (60x34 + 240x135 -> 120x68 RGBA16F MV)
+    // 3b. v95b Same-frame hierarchical motion estimation graphics pipeline (60x34 + 240x135 -> 120x68 RGBA16F MV)
     {
         VkDescriptorSetLayoutBinding bs[4] = {
             {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
@@ -735,18 +778,11 @@ static bool ensure_fg_pipelines(void) {
         if (!N.me_pipe) return false;
     }
 
-    // 4. Dummy 64B SSBO for mode 2 (LSFG HUD re-composite) & NPU-SR warmup frame
-    {
-        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 64, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
-        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-        VK_CHECK(vmaCreateBuffer(g_vk.vma, &bi, &ai, &N.dummy_buf, &N.dummy_mem, NULL));
-    }
-
-    // 5. v93 NPU-Guided 10-bit HDR Super-Resolution descriptor layout & pipeline layout (pipelines cached per VkFormat)
+    // 4. v95b NPU-Guided 10-bit HDR Super-Resolution descriptor layout & pipeline layout (100% COMBINED_IMAGE_SAMPLER)
     {
         VkDescriptorSetLayoutBinding bs[2] = {
             {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
-            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+            {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
         };
         VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = bs};
         VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &dci, NULL, &N.up_dsl));
@@ -770,8 +806,9 @@ static bool ensure_fg_pipelines(void) {
         }
     }
     N.ring_inited = false;
-    N.fetched_slot = -1;
-    N.fetched_for_frame = UINT64_MAX;
+    N.npu_bank = 0;
+    N.npu_tex_valid = false;
+    N.npu_unpacked_src_frame = 0;
     N.up_grid_frame[0] = N.up_grid_frame[1] = UINT64_MAX;
     N.pyr_frame[0] = N.pyr_frame[1] = UINT64_MAX;
     N.up_last_kick_frame = UINT64_MAX;
@@ -911,9 +948,50 @@ static bool run_me_hier_pass(VkCommandBuffer cb, int prev_b, int curr_b) {
     return true;
 }
 
+static void run_npu_unpack_pass(VkCommandBuffer cb, VkBuffer npu_buf, VkDeviceSize npu_bytes, int bank) {
+    vk_full_barrier(cb);
+    VkRenderingAttachmentInfo ca[2] = {
+        {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = N.npu_f0[bank].view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        },
+        {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = N.npu_f1[bank].view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        },
+    };
+    VkFormat fmts[2] = {VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT};
+    VkRenderingInfo ri = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = {{0, 0}, {N.grid_w, N.grid_h}},
+        .layerCount = 1, .colorAttachmentCount = 2, .pColorAttachments = ca,
+    };
+    vk_begin_rendering(cb, &ri, fmts, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT);
+    VkDescriptorSet ds = vk_alloc_set(N.unpack_dsl);
+    VkDescriptorBufferInfo bi = {npu_buf, 0, npu_bytes};
+    VkWriteDescriptorSet w = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0,
+        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi,
+    };
+    vkUpdateDescriptorSets(g_vk.dev, 1, &w, 0, NULL);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, N.unpack_pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, N.unpack_pl, 0, 1, &ds, 0, NULL);
+    VkViewport vp = {0, 0, (float)N.grid_w, (float)N.grid_h, 0, 1};
+    VkRect2D sc = {{0, 0}, {N.grid_w, N.grid_h}};
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    uint32_t dim[4] = {N.grid_w, N.grid_h, 0, 0};
+    vkCmdPushConstants(cb, N.unpack_pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, dim);
+    vk_ss_forget();
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vk_end_rendering(cb);
+}
+
 static void run_synth_pass(VkCommandBuffer cb, VkImageView v_prev, VkImageView v_curr,
                            VkImageView v_final, VkImageView v_clean_out,
-                           VkBuffer npu_buf, VkDeviceSize npu_bytes, VkImageView v_mv,
+                           VkImageView v_npu0, VkImageView v_npu1, VkImageView v_mv,
                            FgImg *dst, float timestep, float sr_strength, bool hud_sep, int fg_mode, bool has_npu) {
     vk_full_barrier(cb);
     VkRenderingAttachmentInfo ca = {
@@ -929,30 +1007,23 @@ static void run_synth_pass(VkCommandBuffer cb, VkImageView v_prev, VkImageView v
     vk_begin_rendering(cb, &ri, &dst->tex.format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT);
     VkDescriptorSet ds = vk_alloc_set(N.synth_dsl);
     VkSampler smp = vk_default_sampler(true);
-    VkDescriptorImageInfo ii[5] = {
+    VkDescriptorImageInfo ii[7] = {
         {smp, v_prev, VK_IMAGE_LAYOUT_GENERAL},
         {smp, v_curr, VK_IMAGE_LAYOUT_GENERAL},
         {smp, v_final, VK_IMAGE_LAYOUT_GENERAL},
         {smp, v_clean_out, VK_IMAGE_LAYOUT_GENERAL},
+        {smp, v_npu0 ? v_npu0 : v_curr, VK_IMAGE_LAYOUT_GENERAL},
+        {smp, v_npu1 ? v_npu1 : v_curr, VK_IMAGE_LAYOUT_GENERAL},
         {smp, v_mv ? v_mv : v_curr, VK_IMAGE_LAYOUT_GENERAL},
     };
-    VkDescriptorBufferInfo bi = {npu_buf ? npu_buf : N.dummy_buf, 0, npu_buf ? npu_bytes : 64};
-    VkWriteDescriptorSet w[6];
-    for (int i = 0; i < 4; i++) {
+    VkWriteDescriptorSet w[7];
+    for (int i = 0; i < 7; i++) {
         w[i] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = (uint32_t)i,
             .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[i],
         };
     }
-    w[4] = (VkWriteDescriptorSet){
-        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 4,
-        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi,
-    };
-    w[5] = (VkWriteDescriptorSet){
-        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 5,
-        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[4],
-    };
-    vkUpdateDescriptorSets(g_vk.dev, 6, w, 0, NULL);
+    vkUpdateDescriptorSets(g_vk.dev, 7, w, 0, NULL);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, N.synth_pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, N.synth_pl, 0, 1, &ds, 0, NULL);
     VkViewport vp = {0, 0, (float)dst->tex.width, (float)dst->tex.height, 0, 1};
@@ -986,61 +1057,79 @@ static void fg_ring_init(void) {
     }
 }
 
-static void fg_retire_frame_npu_result(uint64_t retire_seq) {
-    if (N.fetched_slot >= 0) {
-        npu_fg_release_slot(N.fetched_slot, retire_seq);
-        N.fetched_slot = -1;
+// v95b: Poll all in-flight NPU slots without blocking or splitting vk_cmd().
+// Unpacks only the freshest hardware-signaled job ONCE at 480x270 into double-buffered AFBC RGBA16F textures
+// (retiring older signaled slots at 0 GPU cost and leaving still-running MDLA slots untouched in the 4-slot ring).
+static void fg_poll_and_unpack_npu(VkCommandBuffer cb, uint64_t cur_frame) {
+    if (!N.unpack_pipe || cur_frame == 0ull) return;
+    int best_slot = -1;
+    uint64_t best_f = 0;
+    VkBuffer best_buf = VK_NULL_HANDLE;
+    VkDeviceSize best_bytes = 0;
+    bool best_acq = false;
+    for (int i = 0; i < 4; i++) {
+        int slot = N.slot_ring[i];
+        if (slot < 0) continue;
+        uint64_t f = N.slot_ring_frame[i];
+        if (f >= cur_frame) continue;
+        if (cur_frame - f > 3ull) {
+            N.slot_ring[i] = -1;
+            npu_fg_release_slot(slot, 0);
+            continue;
+        }
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkDeviceSize bytes = 0;
+        bool need_acq = false;
+        int rc = npu_fg_poll_signaled(slot, f, &buf, &bytes, &need_acq);
+        if (rc < 0) {
+            N.slot_ring[i] = -1;
+        } else if (rc == 1) {
+            N.slot_ring[i] = -1;
+            if (best_slot < 0 || f > best_f) {
+                if (best_slot >= 0) npu_fg_release_slot(best_slot, 0);
+                best_slot = slot;
+                best_f = f;
+                best_buf = buf;
+                best_bytes = bytes;
+                best_acq = need_acq;
+            } else {
+                npu_fg_release_slot(slot, 0);
+            }
+        }
     }
-    N.fetched_valid = false;
-    N.fetched_for_frame = UINT64_MAX;
-    N.fetched_buf = VK_NULL_HANDLE;
-    N.fetched_bytes = 0;
-}
+    if (best_slot < 0) return;
 
-static bool fg_acquire_frame_npu_result(uint64_t cur_frame, double wait_ms,
-                                        VkBuffer *out_buf, VkDeviceSize *out_bytes,
-                                        VkSemaphore *out_wait_sem, bool *out_need_acq) {
-    if (N.fetched_for_frame == cur_frame && N.fetched_valid) {
-        *out_buf = N.fetched_buf;
-        *out_bytes = N.fetched_bytes;
-        *out_wait_sem = VK_NULL_HANDLE;
-        *out_need_acq = false;
-        return true;
+    int nb = N.npu_bank ^ 1;
+    if (!fg_img_ensure(&N.npu_f0[nb], N.grid_w, N.grid_h, VK_FORMAT_R16G16B16A16_SFLOAT, 0) ||
+        !fg_img_ensure(&N.npu_f1[nb], N.grid_w, N.grid_h, VK_FORMAT_R16G16B16A16_SFLOAT, 0)) {
+        npu_fg_release_slot(best_slot, 0);
+        return;
     }
-    if (N.fetched_slot >= 0 && N.fetched_for_frame != cur_frame) {
-        fg_retire_frame_npu_result(vk_pending_seq());
+    if (best_acq && g_vk.queue_foreign) {
+        VkBufferMemoryBarrier acq = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            .srcAccessMask = 0,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
+            .dstQueueFamilyIndex = g_vk.qfam,
+            .buffer = best_buf,
+            .offset = 0,
+            .size = best_bytes,
+        };
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0, 0, NULL, 1, &acq, 0, NULL);
     }
-    if (cur_frame < 1ull) return false;
-    uint64_t f1 = cur_frame - 1ull;
-    int i1 = (int)(f1 & 3ull);
-    int slot1 = N.slot_ring[i1];
-    if (slot1 < 0 || N.slot_ring_frame[i1] != f1) return false;
-    N.slot_ring[i1] = -1;
-
-    VkBuffer buf = VK_NULL_HANDLE;
-    VkDeviceSize bytes = 0;
-    VkSemaphore wsem = VK_NULL_HANDLE;
-    bool nacq = false;
-    if (!npu_fg_fetch_result(slot1, f1, wait_ms, &buf, &bytes, &wsem, &nacq)) {
-        npu_fg_release_slot(slot1, 0);
-        return false;
-    }
-    N.fetched_valid = true;
-    N.fetched_for_frame = cur_frame;
-    N.fetched_slot = slot1;
-    N.fetched_buf = buf;
-    N.fetched_bytes = bytes;
-    *out_buf = buf;
-    *out_bytes = bytes;
-    *out_wait_sem = wsem;
-    *out_need_acq = nacq;
-    return true;
+    run_npu_unpack_pass(cb, best_buf, best_bytes, nb);
+    npu_fg_release_slot(best_slot, vk_pending_seq());
+    N.npu_bank = nb;
+    N.npu_tex_valid = true;
+    N.npu_unpacked_src_frame = best_f;
 }
 
 static void fg_ring_release_all(void) {
     fg_ring_init();
     N.pending_kick_kind = 0;
-    fg_retire_frame_npu_result(vk_pending_seq());
+    N.npu_tex_valid = false;
     for (int i = 0; i < 4; i++) {
         if (N.slot_ring[i] >= 0) {
             npu_fg_release_slot(N.slot_ring[i], 0);
@@ -1153,35 +1242,11 @@ bool vk_fg_upscale_scene_npu(TexBackend *src, VkImageView src_view, TexBackend *
     if (!pipe) return false;
 
     bool npu_avail = ensure_npu_ready();
-    VkBuffer out_buf = VK_NULL_HANDLE;
-    VkDeviceSize out_bytes = 0;
-    VkSemaphore wait_sem = VK_NULL_HANDLE;
-    bool need_acq = false;
-    bool has_npu = false;
-    if (npu_avail) {
-        double wait_ms = env_double("LARECOMP_NPU_SR_WAIT_MS", 2.0);
-        has_npu = fg_acquire_frame_npu_result(frame_id, wait_ms, &out_buf, &out_bytes, &wait_sem, &need_acq);
-    }
-
-    if (wait_sem != VK_NULL_HANDLE) {
-        // Flush prior game passes so the NPU upscale pass can wait cleanly on NPU's sync FD semaphore
-        vk_submit_extra(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
-    }
     VkCommandBuffer cb = vk_cmd();
-    if (has_npu && need_acq && g_vk.queue_foreign) {
-        VkBufferMemoryBarrier acq = {
-            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-            .srcAccessMask = 0,
-            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
-            .dstQueueFamilyIndex = g_vk.qfam,
-            .buffer = out_buf,
-            .offset = 0,
-            .size = out_bytes,
-        };
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                             0, 0, NULL, 1, &acq, 0, NULL);
+    if (npu_avail) {
+        fg_poll_and_unpack_npu(cb, frame_id);
     }
+    bool has_npu = npu_avail && N.npu_tex_valid && (frame_id <= N.npu_unpacked_src_frame + 4ull);
     vk_full_barrier(cb);
     VkRenderingAttachmentInfo ca = {
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
@@ -1195,13 +1260,16 @@ bool vk_fg_upscale_scene_npu(TexBackend *src, VkImageView src_view, TexBackend *
     };
     vk_begin_rendering(cb, &ri, &dst->format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT);
     VkDescriptorSet ds = vk_alloc_set(N.up_dsl);
-    VkDescriptorImageInfo ii = {vk_default_sampler(true), src_view, VK_IMAGE_LAYOUT_GENERAL};
-    VkDescriptorBufferInfo bi = {has_npu ? out_buf : N.dummy_buf, 0, has_npu ? out_bytes : 64};
+    VkSampler smp = vk_default_sampler(true);
+    VkDescriptorImageInfo ii[2] = {
+        {smp, src_view, VK_IMAGE_LAYOUT_GENERAL},
+        {smp, has_npu ? N.npu_f1[N.npu_bank].view : src_view, VK_IMAGE_LAYOUT_GENERAL},
+    };
     VkWriteDescriptorSet w[2] = {
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0,
-         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii},
+         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[0]},
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 1,
-         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi},
+         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[1]},
     };
     vkUpdateDescriptorSets(g_vk.dev, 2, w, 0, NULL);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
@@ -1222,9 +1290,6 @@ bool vk_fg_upscale_scene_npu(TexBackend *src, VkImageView src_view, TexBackend *
     vk_ss_forget();
     vkCmdDraw(cb, 3, 1, 0, 0);
     vk_end_rendering(cb);
-    if (wait_sem != VK_NULL_HANDLE) {
-        vk_submit_extra(wait_sem, VK_NULL_HANDLE, VK_NULL_HANDLE);
-    }
 
     // Lightweight 0.5 MiB NPU kick when Pre-HUD NPU-LSFG is OFF (if NPU-LSFG is ON, vk_fg_capture_clean_scene kicks it once!)
     if (npu_avail && !use_npu_for_kick() && N.up_last_kick_frame != frame_id) {
@@ -1590,43 +1655,20 @@ TexBackend *vk_fg_npu_sr_apply(TexBackend *b) {
     if (!N.clean_valid_this_frame || !ensure_npu_ready()) return b;
     uint64_t cur_f = N.clean_last_frame_id;
     int cur = (int)(cur_f & 3ull);
-    VkBuffer out_buf = VK_NULL_HANDLE;
-    VkDeviceSize out_bytes = 0;
-    VkSemaphore wait_sem = VK_NULL_HANDLE;
-    bool need_acq = false;
-    double wait_ms = env_double("LARECOMP_NPU_WAIT_MS", 4.0);
-    if (!fg_acquire_frame_npu_result(cur_f + 1ull, wait_ms, &out_buf, &out_bytes, &wait_sem, &need_acq)) {
+    VkCommandBuffer cb = vk_cmd();
+    fg_poll_and_unpack_npu(cb, cur_f + 1ull);
+    if (!N.npu_tex_valid || (cur_f + 1ull > N.npu_unpacked_src_frame + 4ull)) {
         return b;
     }
     int out_bank = (int)(cur_f & 1ull);
     if (!fg_img_ensure(&N.sr_out[out_bank], b->width, b->height, VK_FORMAT_R8G8B8A8_UNORM, 0)) {
-        fg_retire_frame_npu_result(0);
         return b;
-    }
-    // Flush game HUD + sRGB pass before synth waits on NPU semaphore
-    if (wait_sem != VK_NULL_HANDLE) vk_submit_extra(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
-    VkCommandBuffer cb = vk_cmd();
-    if (need_acq && g_vk.queue_foreign) {
-        VkBufferMemoryBarrier acq = {
-            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-            .srcAccessMask = 0,
-            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
-            .dstQueueFamilyIndex = g_vk.qfam,
-            .buffer = out_buf,
-            .offset = 0,
-            .size = out_bytes,
-        };
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                             0, 0, NULL, 1, &acq, 0, NULL);
     }
     static const VkComponentMapping id = {0};
     VkImageView v_fin = vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
     run_synth_pass(cb, N.clean[cur].view, N.clean[cur].view, v_fin, N.clean[cur].view,
-                   out_buf, out_bytes, VK_NULL_HANDLE, &N.sr_out[out_bank], 0.0f, 0.35f, true, 0, true);
-    uint64_t retire_seq = vk_pending_seq();
-    if (wait_sem != VK_NULL_HANDLE) vk_submit_extra(wait_sem, VK_NULL_HANDLE, VK_NULL_HANDLE);
-    fg_retire_frame_npu_result(retire_seq);
+                   N.npu_f0[N.npu_bank].view, N.npu_f1[N.npu_bank].view, VK_NULL_HANDLE,
+                   &N.sr_out[out_bank], 0.0f, 0.35f, true, 0, true);
     N.clean_valid_this_frame = false;
     return &N.sr_out[out_bank].tex;
 }
@@ -1643,10 +1685,6 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
 #ifdef TOTK_LSFG
         if (F.chain) { teardown_lsfg(); LOG("[lsfg] off\n"); }
 #endif
-        if (N.fetched_slot >= 0 && N.fetched_for_frame == cur_frame) {
-            // Retire NPU slot used earlier by vk_fg_upscale_scene_npu() on this frame
-            fg_retire_frame_npu_result(vk_pending_seq());
-        }
         if (!npu_sr_standalone_on() && g_settings.upscaler != UPSCALE_NPU_SR) fg_ring_release_all();
         if (g_state >= 0) status("off");
         return 0;
@@ -1715,20 +1753,17 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
 
         // Sustained low-FPS hysteresis guard & silent 1-frame hitch bypass (0 ON/OFF chatter in heavy 1.2x towns!)
         if (N.paused_low_fps) {
-            fg_retire_frame_npu_result(vk_pending_seq());
             status("on, stabilizing low fps");
             return 0;
         }
         if (single_hitch) {
-            fg_retire_frame_npu_result(vk_pending_seq());
             return 0;
         }
 
-        // v94 Zero-Holdback Synthesis (-32.9 ms latency, -55.5 MiB VRAM):
-        // Interpolate Frame_(N - 0.5) directly between Clean_{N-1} and Clean_N guided by J(N-1)'s completed NPU tensor
-        // (with photometric consistency damping), composite live Frame-N HUD, and present real Final_N immediately!
+        // v95b Zero-Holdback Synthesis (-32.9 ms latency, -55.5 MiB VRAM, 0 SSBO reads at 2760x1256):
+        // Interpolate Frame_(N - 0.5) directly between Clean_{N-1} and Clean_N guided by same-frame ME + pre-unpacked AFBC NPU textures,
+        // composite live Frame-N HUD, and present real Final_N immediately!
         if (cur_frame < 1ull) {
-            fg_retire_frame_npu_result(vk_pending_seq());
             status("on, warming NPU 890 history");
             return 0;
         }
@@ -1739,7 +1774,6 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
             N.clean[i1].tex.width != N.clean[cur_idx].tex.width ||
             N.clean[i1].tex.height != N.clean[cur_idx].tex.height ||
             N.clean[cur_idx].tex.width != b->width || N.clean[cur_idx].tex.height != b->height) {
-            fg_retire_frame_npu_result(vk_pending_seq());
             if (N.slot_ring[i1] >= 0 && N.slot_ring_frame[i1] == f1) {
                 npu_fg_release_slot(N.slot_ring[i1], 0);
                 N.slot_ring[i1] = -1;
@@ -1748,22 +1782,17 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
             return 0;
         }
 
-        VkBuffer out_buf = VK_NULL_HANDLE;
-        VkDeviceSize out_bytes = 0;
-        VkSemaphore wait_sem = VK_NULL_HANDLE;
-        bool need_acq = false;
-        // v95 Non-blocking NPU fetch: primary same-frame hierarchical motion field runs deterministically on Mali (<0.12 ms),
-        // while NPU 890 contributes subpixel refinement + HDR edge detail when ready -> ZERO dropped generated frames ever!
-        double wait_ms = env_double("LARECOMP_NPU_WAIT_MS", 0.25);
-        bool has_npu = fg_acquire_frame_npu_result(cur_frame, wait_ms, &out_buf, &out_bytes, &wait_sem, &need_acq);
-
         uint32_t out_w = b->width, out_h = b->height;
         for (size_t g = 0; g < ng; g++) {
             if (!fg_img_ensure(&N.gen_out[out_bank][g], out_w, out_h, VK_FORMAT_R8G8B8A8_UNORM, 0)) {
-                fg_retire_frame_npu_result(vk_pending_seq());
                 return 0;
             }
         }
+
+        VkCommandBuffer cb = vk_cmd();
+        fg_poll_and_unpack_npu(cb, cur_frame);
+        bool has_npu = N.npu_tex_valid && (cur_frame <= N.npu_unpacked_src_frame + 4ull);
+
         // When Upscaler == MediaTek NPU SR, scene_upscale() already performed 10-bit HDR NPU-SR before HUD:
         // skip redundant post-HUD sr_out pass (0 double-sharpening + saves 1 full-screen 2760x1256 pass!).
         int sr_def = (g_settings.upscaler == UPSCALE_NPU_SR) ? 0 : 1;
@@ -1771,70 +1800,45 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
         bool do_sr_real = (sr_str > 0.0f) &&
                           fg_img_ensure(&N.sr_out[out_bank], out_w, out_h, VK_FORMAT_R8G8B8A8_UNORM, 0);
 
-        // Only split command buffer if NPU sync fence is still pending on Mali (almost never with 1-frame pipeline!)
-        if (has_npu && wait_sem != VK_NULL_HANDLE) vk_submit_extra(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
-        VkCommandBuffer cb = vk_cmd();
-        if (has_npu && need_acq && g_vk.queue_foreign) {
-            VkBufferMemoryBarrier acq = {
-                .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-                .srcAccessMask = 0,
-                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
-                .dstQueueFamilyIndex = g_vk.qfam,
-                .buffer = out_buf,
-                .offset = 0,
-                .size = out_bytes,
-            };
-            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                 0, 0, NULL, 1, &acq, 0, NULL);
-        }
-
-        // v95: Compute exact 0-frame-lag same-frame hierarchical motion field between (Clean_{N-1}, Clean_N)
+        // v95b: Compute exact 0-frame-lag same-frame hierarchical motion field between (Clean_{N-1}, Clean_N)
         int p_prev = (int)(f1 & 1ull), p_curr = (int)(cur_frame & 1ull);
         bool have_mv = (N.pyr_frame[p_prev] == f1 && N.pyr_frame[p_curr] == cur_frame) &&
                        run_me_hier_pass(cb, p_prev, p_curr);
         if (!have_mv) {
-            fg_retire_frame_npu_result(vk_pending_seq());
             status("on, warming motion pyramid");
             return 0;
         }
 
+        VkImageView v_n0 = has_npu ? N.npu_f0[N.npu_bank].view : VK_NULL_HANDLE;
+        VkImageView v_n1 = has_npu ? N.npu_f1[N.npu_bank].view : VK_NULL_HANDLE;
         static const VkComponentMapping id = {0};
         VkImageView v_fin = vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
         for (size_t g = 0; g < ng; g++) {
             float ts = (float)(g + 1) / (float)(ng + 1);
             run_synth_pass(cb, N.clean[i1].view, N.clean[cur_idx].view, v_fin, N.clean[cur_idx].view,
-                           has_npu ? out_buf : VK_NULL_HANDLE, has_npu ? out_bytes : 0, N.mv_img.view,
+                           v_n0, v_n1, N.mv_img.view,
                            &N.gen_out[out_bank][g], ts, sr_str, true, 1, has_npu);
             gen[g] = &N.gen_out[out_bank][g].tex;
         }
         if (real_override) {
             if (do_sr_real) {
                 run_synth_pass(cb, N.clean[cur_idx].view, N.clean[cur_idx].view, v_fin, N.clean[cur_idx].view,
-                               out_buf, out_bytes, N.mv_img.view, &N.sr_out[out_bank], 0.0f, sr_str, true, 0, true);
+                               v_n0, v_n1, N.mv_img.view, &N.sr_out[out_bank], 0.0f, sr_str, true, 0, true);
                 *real_override = &N.sr_out[out_bank].tex;
             } else {
                 *real_override = NULL;  // present live Final_N (`b`) directly with 0-frame holdback!
             }
         }
-        uint64_t retire_seq = vk_pending_seq();
-        if (has_npu && wait_sem != VK_NULL_HANDLE) vk_submit_extra(wait_sem, VK_NULL_HANDLE, VK_NULL_HANDLE);
-        if (has_npu) fg_retire_frame_npu_result(retire_seq);
 
         *hold = period / (double)(ng + 1);
         NpuFgStats st;
         npu_fg_get_stats(&st);
         char s[160];
-        snprintf(s, sizeof s, "generating: %zux NPU-LSFG v95 (%s %ux%u+ME, HUD-sep%s)",
+        snprintf(s, sizeof s, "generating: %zux NPU-LSFG v95b (%s %ux%u+ME, HUD-sep%s)",
                  ng + 1, st.device_name, st.grid_w, st.grid_h,
                  g_settings.upscaler == UPSCALE_NPU_SR ? "+NPU-SR-HDR" : sr_str > 0 ? "+SR" : "");
         status(s);
         return (int)ng;
-    }
-
-    // Retire any NPU slot fetched by vk_fg_upscale_scene_npu() when Lossless.dll handles FrameGen
-    if (N.fetched_slot >= 0 && N.fetched_for_frame == cur_frame) {
-        fg_retire_frame_npu_result(vk_pending_seq());
     }
 
     // ---- Path 2: Lossless.dll (upgraded with Pre-HUD Scene Separation when LARECOMP_LSFG_PRE_HUD=1) ----
@@ -1897,7 +1901,7 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
         for (size_t g = 0; g < ng; g++) {
             if (fg_img_ensure(&N.gen_out[out_bank][g], b->width, b->height, VK_FORMAT_R8G8B8A8_UNORM, 0)) {
                 run_synth_pass(cb, F.out_view[g], F.out_view[g], v_fin, N.clean[cur].view,
-                               VK_NULL_HANDLE, 0, VK_NULL_HANDLE, &N.gen_out[out_bank][g], 0.5f, 0.0f, true, 2, false);
+                               VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, &N.gen_out[out_bank][g], 0.5f, 0.0f, true, 2, false);
                 gen[g] = &N.gen_out[out_bank][g].tex;
             } else {
                 gen[g] = &F.out[g];

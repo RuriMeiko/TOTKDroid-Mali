@@ -1200,9 +1200,17 @@ int npu_fg_acquire_slot(uint64_t frame_id, VkBuffer *in_buf_out, VkDeviceSize *i
             if (G.slots[i].out_fd >= 0) { close(G.slots[i].out_fd); G.slots[i].out_fd = -1; }
             G.slots[i].state = SLOT_FREE;
         } else if (G.slots[i].state == SLOT_READY && G.slots[i].frame_id + 3u < frame_id) {
-            // Reclaim orphaned unconsumed NPU slot from skipped presents or mode switches (no FD leak)
-            if (G.slots[i].out_fd >= 0) { close(G.slots[i].out_fd); G.slots[i].out_fd = -1; }
-            G.slots[i].state = SLOT_FREE;
+            // Reclaim orphaned unconsumed NPU slot only once MDLA fence has signaled (no mid-flight DMA reuse / FD leak)
+            if (G.slots[i].out_fd < 0) {
+                G.slots[i].state = SLOT_FREE;
+            } else {
+                struct pollfd pfd = {.fd = G.slots[i].out_fd, .events = POLLIN};
+                if (poll(&pfd, 1, 0) != 0) {
+                    close(G.slots[i].out_fd);
+                    G.slots[i].out_fd = -1;
+                    G.slots[i].state = SLOT_FREE;
+                }
+            }
         }
         if (idx < 0 && G.slots[i].state == SLOT_FREE) idx = i;
     }
@@ -1303,6 +1311,53 @@ bool npu_fg_fetch_result(int slot_idx, uint64_t frame_id, double wait_ms,
     return true;
 }
 
+int npu_fg_poll_signaled(int slot_idx, uint64_t frame_id,
+                         VkBuffer *out_buf_out, VkDeviceSize *out_bytes_out,
+                         bool *need_foreign_acquire_out) {
+    if (!G.ready || slot_idx < 0 || slot_idx >= NPU_FG_SLOTS) return -1;
+    if (need_foreign_acquire_out) *need_foreign_acquire_out = false;
+    pthread_mutex_lock(&G.mu);
+    NpuSlot *s = &G.slots[slot_idx];
+    if (s->frame_id != frame_id) {
+        pthread_mutex_unlock(&G.mu);
+        return -1;
+    }
+    if (s->state == SLOT_QUEUED || s->state == SLOT_RUNNING) {
+        pthread_mutex_unlock(&G.mu);
+        return 0;
+    }
+    if (s->state != SLOT_READY || !s->npu_ok) {
+        G.stats.jobs_missed_deadline++;
+        pthread_mutex_unlock(&G.mu);
+        return -1;
+    }
+    if (s->out_fd >= 0) {
+        struct pollfd pfd = {.fd = s->out_fd, .events = POLLIN};
+        int pr = poll(&pfd, 1, 0);
+        if (pr == 0) {
+            pthread_mutex_unlock(&G.mu);
+            return 0;
+        }
+        if (pr < 0 || (pfd.revents & (POLLERR | POLLHUP))) {
+            close(s->out_fd);
+            s->out_fd = -1;
+            s->npu_ok = false;
+            s->state = SLOT_FREE;
+            G.stats.jobs_missed_deadline++;
+            pthread_mutex_unlock(&G.mu);
+            return -1;
+        }
+        close(s->out_fd);
+        s->out_fd = -1;
+    }
+    s->state = SLOT_IN_SYNTH;
+    *out_buf_out = s->out_t.vk_buf;
+    *out_bytes_out = s->out_t.padded_bytes;
+    if (need_foreign_acquire_out) *need_foreign_acquire_out = true;
+    pthread_mutex_unlock(&G.mu);
+    return 1;
+}
+
 void npu_fg_release_slot(int slot_idx, uint64_t retire_vk_seq) {
     if (!G.ready || slot_idx < 0 || slot_idx >= NPU_FG_SLOTS) return;
     pthread_mutex_lock(&G.mu);
@@ -1310,6 +1365,17 @@ void npu_fg_release_slot(int slot_idx, uint64_t retire_vk_seq) {
     if (s->state == SLOT_IN_SYNTH || s->state == SLOT_PACKING) {
         s->retire_vk_seq = retire_vk_seq;
         if (retire_vk_seq == 0) s->state = SLOT_FREE;
+    } else if (s->state == SLOT_READY && retire_vk_seq == 0) {
+        if (s->out_fd < 0) {
+            s->state = SLOT_FREE;
+        } else {
+            struct pollfd pfd = {.fd = s->out_fd, .events = POLLIN};
+            if (poll(&pfd, 1, 0) != 0) {
+                close(s->out_fd);
+                s->out_fd = -1;
+                s->state = SLOT_FREE;
+            }
+        }
     }
     pthread_mutex_unlock(&G.mu);
 }
