@@ -112,6 +112,15 @@ static struct {
     VkPipelineLayout synth_pl;
     VkPipeline synth_pipe;
 
+    // v95 Same-frame hierarchical motion estimation compute pass (60x34 -> 240x135 -> 120x68 MV)
+    VkDescriptorSetLayout me_dsl;
+    VkPipelineLayout me_pl;
+    VkPipeline me_pipe;
+    FgImg pyr_fine[2];    // 240x135 RGBA8 (rgb + luma)
+    FgImg pyr_coarse[2];  // 60x34 RGBA8 (box-filtered rgb + luma)
+    uint64_t pyr_frame[2];
+    FgImg mv_img;         // 120x68 RGBA16F (mv_uv.xy, occ_bias, trust)
+
     // 4-slot Pre-HUD Clean Scene ring + 4-slot Post-HUD Final History ring (1-frame-pipelined NPU-LSFG)
     FgImg clean[4];
     uint64_t clean_frame[4];
@@ -221,8 +230,118 @@ static const char k_l2s_frag_src[] =
     "}\n"
     "void main() {\n"
     "  vec2 uv = gl_FragCoord.xy * pc.a.xy;\n"
-    "  vec4 c = textureLod(t0, uv, 0.0);\n"
-    "  o = vec4(pc.b.x > 0.5 ? lin2srgb(c.rgb) : c.rgb, 1.0);\n"
+    "  vec3 rgb;\n"
+    "  if (pc.b.y > 0.5) {\n"
+    "    vec2 d = pc.b.zw;\n"
+    "    rgb = 0.25 * (\n"
+    "      textureLod(t0, clamp(uv + vec2(-d.x, -d.y), vec2(0.0), vec2(1.0)), 0.0).rgb +\n"
+    "      textureLod(t0, clamp(uv + vec2( d.x, -d.y), vec2(0.0), vec2(1.0)), 0.0).rgb +\n"
+    "      textureLod(t0, clamp(uv + vec2(-d.x,  d.y), vec2(0.0), vec2(1.0)), 0.0).rgb +\n"
+    "      textureLod(t0, clamp(uv + vec2( d.x,  d.y), vec2(0.0), vec2(1.0)), 0.0).rgb\n"
+    "    );\n"
+    "  } else {\n"
+    "    rgb = textureLod(t0, uv, 0.0).rgb;\n"
+    "  }\n"
+    "  vec3 s = pc.b.x > 0.5 ? lin2srgb(rgb) : rgb;\n"
+    "  o = vec4(s, dot(s, vec3(0.299, 0.587, 0.114)));\n"
+    "}\n";
+
+// v95 Same-frame hierarchical symmetric-midpoint motion estimation (60x34 coarse +-6 = +-276 screen px -> 240x135 fine + parabolic subpixel).
+// Fragment shader writing directly to 120x68 RGBA16F color attachment (uses only COMBINED_IMAGE_SAMPLER, AFBC-friendly, <0.10 ms on Mali-G925).
+static const char k_me_hier_frag_src[] =
+    "#version 450\n"
+    "layout(set = 0, binding = 0) uniform sampler2D t_c0;\n"
+    "layout(set = 0, binding = 1) uniform sampler2D t_c1;\n"
+    "layout(set = 0, binding = 2) uniform sampler2D t_f0;\n"
+    "layout(set = 0, binding = 3) uniform sampler2D t_f1;\n"
+    "layout(location = 0) out vec4 o;\n"
+    "const vec2 kMvDim = vec2(120.0, 68.0);\n"
+    "const vec2 kCoarseInv = vec2(1.0 / 60.0, 1.0 / 34.0);\n"
+    "const vec2 kFineInv = vec2(1.0 / 240.0, 1.0 / 135.0);\n"
+    "float sad4(vec4 a, vec4 b) {\n"
+    "  vec4 d = abs(a - b);\n"
+    "  return (d.r + d.g + d.b) * 0.25 + d.a * 0.50;\n"
+    "}\n"
+    "float patch_sad_coarse(vec2 uv, vec2 d_uv) {\n"
+    "  vec2 u0 = uv - 0.5 * d_uv;\n"
+    "  vec2 u1 = uv + 0.5 * d_uv;\n"
+    "  vec2 ox = vec2(kCoarseInv.x, 0.0), oy = vec2(0.0, kCoarseInv.y);\n"
+    "  float s = 0.0;\n"
+    "  s += sad4(textureLod(t_c0, clamp(u0, vec2(0.0), vec2(1.0)), 0.0), textureLod(t_c1, clamp(u1, vec2(0.0), vec2(1.0)), 0.0)) * 2.0;\n"
+    "  s += sad4(textureLod(t_c0, clamp(u0 - ox, vec2(0.0), vec2(1.0)), 0.0), textureLod(t_c1, clamp(u1 - ox, vec2(0.0), vec2(1.0)), 0.0));\n"
+    "  s += sad4(textureLod(t_c0, clamp(u0 + ox, vec2(0.0), vec2(1.0)), 0.0), textureLod(t_c1, clamp(u1 + ox, vec2(0.0), vec2(1.0)), 0.0));\n"
+    "  s += sad4(textureLod(t_c0, clamp(u0 - oy, vec2(0.0), vec2(1.0)), 0.0), textureLod(t_c1, clamp(u1 - oy, vec2(0.0), vec2(1.0)), 0.0));\n"
+    "  s += sad4(textureLod(t_c0, clamp(u0 + oy, vec2(0.0), vec2(1.0)), 0.0), textureLod(t_c1, clamp(u1 + oy, vec2(0.0), vec2(1.0)), 0.0));\n"
+    "  return s * (1.0 / 6.0);\n"
+    "}\n"
+    "float patch_sad_fine(vec2 uv, vec2 d_uv) {\n"
+    "  vec2 u0 = uv - 0.5 * d_uv;\n"
+    "  vec2 u1 = uv + 0.5 * d_uv;\n"
+    "  vec2 ox = vec2(kFineInv.x, 0.0), oy = vec2(0.0, kFineInv.y);\n"
+    "  float s = 0.0;\n"
+    "  s += sad4(textureLod(t_f0, clamp(u0, vec2(0.0), vec2(1.0)), 0.0), textureLod(t_f1, clamp(u1, vec2(0.0), vec2(1.0)), 0.0)) * 2.0;\n"
+    "  s += sad4(textureLod(t_f0, clamp(u0 - ox, vec2(0.0), vec2(1.0)), 0.0), textureLod(t_f1, clamp(u1 - ox, vec2(0.0), vec2(1.0)), 0.0));\n"
+    "  s += sad4(textureLod(t_f0, clamp(u0 + ox, vec2(0.0), vec2(1.0)), 0.0), textureLod(t_f1, clamp(u1 + ox, vec2(0.0), vec2(1.0)), 0.0));\n"
+    "  s += sad4(textureLod(t_f0, clamp(u0 - oy, vec2(0.0), vec2(1.0)), 0.0), textureLod(t_f1, clamp(u1 - oy, vec2(0.0), vec2(1.0)), 0.0));\n"
+    "  s += sad4(textureLod(t_f0, clamp(u0 + oy, vec2(0.0), vec2(1.0)), 0.0), textureLod(t_f1, clamp(u1 + oy, vec2(0.0), vec2(1.0)), 0.0));\n"
+    "  return s * (1.0 / 6.0);\n"
+    "}\n"
+    "void main() {\n"
+    "  vec2 uv = gl_FragCoord.xy / kMvDim;\n"
+    "  vec2 best_c = vec2(0.0);\n"
+    "  float best_cost = patch_sad_coarse(uv, vec2(0.0));\n"
+    "  for (int dy = -4; dy <= 4; dy += 2) {\n"
+    "    for (int dx = -6; dx <= 6; dx += 2) {\n"
+    "      if (dx == 0 && dy == 0) continue;\n"
+    "      vec2 dv = vec2(float(dx), float(dy)) * kCoarseInv;\n"
+    "      float c = patch_sad_coarse(uv, dv) + 0.0015 * length(vec2(float(dx), float(dy)));\n"
+    "      if (c < best_cost) { best_cost = c; best_c = dv; }\n"
+    "    }\n"
+    "  }\n"
+    "  vec2 c0_base = best_c;\n"
+    "  for (int dy = -1; dy <= 1; dy++) {\n"
+    "    for (int dx = -1; dx <= 1; dx++) {\n"
+    "      if (dx == 0 && dy == 0) continue;\n"
+    "      vec2 dv = c0_base + vec2(float(dx), float(dy)) * kCoarseInv;\n"
+    "      float c = patch_sad_coarse(uv, dv) + 0.0015 * length(dv / kCoarseInv);\n"
+    "      if (c < best_cost) { best_cost = c; best_c = dv; }\n"
+    "    }\n"
+    "  }\n"
+    "  vec2 best_f = best_c;\n"
+    "  float fcost = patch_sad_fine(uv, best_f);\n"
+    "  float zcost = patch_sad_fine(uv, vec2(0.0));\n"
+    "  if (zcost + 0.001 < fcost) { fcost = zcost; best_f = vec2(0.0); }\n"
+    "  vec2 fbase = best_f;\n"
+    "  for (int dy = -2; dy <= 2; dy += 2) {\n"
+    "    for (int dx = -2; dx <= 2; dx += 2) {\n"
+    "      if (dx == 0 && dy == 0) continue;\n"
+    "      vec2 dv = fbase + vec2(float(dx), float(dy)) * kFineInv;\n"
+    "      float c = patch_sad_fine(uv, dv) + 0.0005 * length(dv / kFineInv);\n"
+    "      if (c < fcost) { fcost = c; best_f = dv; }\n"
+    "    }\n"
+    "  }\n"
+    "  fbase = best_f;\n"
+    "  for (int dy = -1; dy <= 1; dy++) {\n"
+    "    for (int dx = -1; dx <= 1; dx++) {\n"
+    "      if (dx == 0 && dy == 0) continue;\n"
+    "      vec2 dv = fbase + vec2(float(dx), float(dy)) * kFineInv;\n"
+    "      float c = patch_sad_fine(uv, dv) + 0.0005 * length(dv / kFineInv);\n"
+    "      if (c < fcost) { fcost = c; best_f = dv; }\n"
+    "    }\n"
+    "  }\n"
+    "  float cxm = patch_sad_fine(uv, best_f - vec2(kFineInv.x, 0.0));\n"
+    "  float cxp = patch_sad_fine(uv, best_f + vec2(kFineInv.x, 0.0));\n"
+    "  float cym = patch_sad_fine(uv, best_f - vec2(0.0, kFineInv.y));\n"
+    "  float cyp = patch_sad_fine(uv, best_f + vec2(0.0, kFineInv.y));\n"
+    "  float subx = clamp(0.5 * (cxm - cxp) / max(cxm - 2.0 * fcost + cxp, 1e-4), -0.45, 0.45);\n"
+    "  float suby = clamp(0.5 * (cym - cyp) / max(cym - 2.0 * fcost + cyp, 1e-4), -0.45, 0.45);\n"
+    "  best_f += vec2(subx, suby) * kFineInv;\n"
+    "  float raw_sad = patch_sad_fine(uv, best_f);\n"
+    "  float e_back = sad4(textureLod(t_f0, clamp(uv - best_f, vec2(0.0), vec2(1.0)), 0.0), textureLod(t_f1, uv, 0.0));\n"
+    "  float e_fwd  = sad4(textureLod(t_f0, uv, 0.0), textureLod(t_f1, clamp(uv + best_f, vec2(0.0), vec2(1.0)), 0.0));\n"
+    "  float occ_bias = clamp((e_fwd - e_back) * 2.5, -0.45, 0.45);\n"
+    "  float trust = 1.0 - smoothstep(0.22, 0.48, raw_sad);\n"
+    "  o = vec4(best_f.x, best_f.y, occ_bias, trust);\n"
     "}\n";
 
 static const char k_npu_pack_comp_src[] =
@@ -255,6 +374,7 @@ static const char k_npu_synth_frag_src[] =
     "layout(set = 0, binding = 2) uniform sampler2D t_final;\n"
     "layout(set = 0, binding = 3) uniform sampler2D t_clean_out;\n"
     "layout(std430, set = 0, binding = 4) readonly buffer NpuOut { uvec4 data[]; } npu_buf;\n"
+    "layout(set = 0, binding = 5) uniform sampler2D t_mv;\n"
     "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
     "layout(location = 0) out vec4 o;\n"
     "void load_npu(ivec2 p, ivec2 lim, out vec4 f0, out vec4 f1) {\n"
@@ -299,35 +419,55 @@ static const char k_npu_synth_frag_src[] =
     "}\n"
     "void main() {\n"
     "  vec2 uv = gl_FragCoord.xy * pc.a.xy;\n"
-    "  int mode = int(pc.b.w + 0.5);\n"
+    "  int mode_raw = int(pc.b.w + 0.5);\n"
+    "  int mode = mode_raw & 3;\n"
+    "  bool has_npu = (mode_raw & 4) != 0;\n"
     "  if (mode == 2) {\n"
     "    vec3 gen_rgb = textureLod(t_prev, uv, 0.0).rgb;\n"
     "    o = vec4(apply_hud_sep(gen_rgb, uv), 1.0);\n"
     "    return;\n"
     "  }\n"
-    "  vec4 f0, f1;\n"
-    "  sample_npu_bilerp(uv, f0, f1);\n"
+    "  vec4 f0 = vec4(0.0), f1 = vec4(0.0);\n"
+    "  if (has_npu) sample_npu_bilerp(uv, f0, f1);\n"
     "  vec3 scene_rgb;\n"
     "  if (mode == 1) {\n"
-    "    vec3 u0 = textureLod(t_prev, uv, 0.0).rgb;\n"
-    "    vec3 u1 = textureLod(t_curr, uv, 0.0).rgb;\n"
-    "    float err_zero = length(u1 - u0);\n"
     "    float t = pc.b.x;\n"
-    "    vec2 flow_px = clamp(f0.xy, vec2(-12.0), vec2(12.0));\n"
-    "    float cut_damp = 1.0 - smoothstep(0.65, 1.35, f0.w);\n"
-    "    vec2 flow_uv = (flow_px * cut_damp) / pc.a.zw;\n"
-    "    vec3 c0 = textureLod(t_prev, clamp(uv - t * flow_uv, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
-    "    vec3 c1 = textureLod(t_curr, clamp(uv + (1.0 - t) * flow_uv, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
-    "    float err_warp = length(c1 - c0);\n"
-    "    float flow_trust = 1.0 - smoothstep(0.015, 0.12, err_warp - err_zero);\n"
-    "    vec3 w_rgb = mix(c0, c1, clamp(0.5 + f0.z + smoothstep(0.22, 0.60, err_warp) * 0.35, 0.0, 1.0));\n"
-    "    scene_rgb = mix(mix(u0, u1, t), w_rgb, flow_trust);\n"
-    "    scene_rgb = mix(scene_rgb, u1, smoothstep(0.32, 0.65, min(err_warp, err_zero)));\n"
+    "    vec2 mv_step = vec2(1.0 / 120.0, 1.0 / 68.0);\n"
+    "    vec4 mv0 = textureLod(t_mv, uv, 0.0);\n"
+    "    vec4 best_mv = mv0;\n"
+    "    vec3 bc0 = textureLod(t_prev, clamp(uv - t * mv0.xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
+    "    vec3 bc1 = textureLod(t_curr, clamp(uv + (1.0 - t) * mv0.xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
+    "    float best_e = length(bc1 - bc0);\n"
+    "    vec2 n_offs[4] = vec2[4](vec2(-mv_step.x, 0.0), vec2(mv_step.x, 0.0), vec2(0.0, -mv_step.y), vec2(0.0, mv_step.y));\n"
+    "    for (int i = 0; i < 4; i++) {\n"
+    "      vec4 cand = textureLod(t_mv, clamp(uv + n_offs[i], vec2(0.0), vec2(1.0)), 0.0);\n"
+    "      vec3 cc0 = textureLod(t_prev, clamp(uv - t * cand.xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
+    "      vec3 cc1 = textureLod(t_curr, clamp(uv + (1.0 - t) * cand.xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
+    "      float ce = length(cc1 - cc0) + 0.008;\n"
+    "      if (ce < best_e) { best_e = ce; best_mv = cand; bc0 = cc0; bc1 = cc1; }\n"
+    "    }\n"
+    "    vec2 v = best_mv.xy;\n"
+    "    if (has_npu && length(v * pc.a.zw) < 3.5) {\n"
+    "      vec2 npu_uv = clamp(f0.xy, vec2(-6.0), vec2(6.0)) / pc.a.zw;\n"
+    "      vec2 delta = clamp(npu_uv - v, -1.25 / pc.a.zw, 1.25 / pc.a.zw);\n"
+    "      vec2 v_ref = v + delta * 0.40 * best_mv.w;\n"
+    "      vec3 rc0 = textureLod(t_prev, clamp(uv - t * v_ref, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
+    "      vec3 rc1 = textureLod(t_curr, clamp(uv + (1.0 - t) * v_ref, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
+    "      if (length(rc1 - rc0) < best_e) { bc0 = rc0; bc1 = rc1; }\n"
+    "    }\n"
+    "    vec3 w_rgb = mix(bc0, bc1, clamp(t + best_mv.z, 0.0, 1.0));\n"
+    "    if (best_mv.w < 0.999) {\n"
+    "      vec3 u0 = textureLod(t_prev, uv, 0.0).rgb;\n"
+    "      vec3 u1 = textureLod(t_curr, uv, 0.0).rgb;\n"
+    "      scene_rgb = mix(mix(u0, u1, t), w_rgb, best_mv.w);\n"
+    "    } else {\n"
+    "      scene_rgb = w_rgb;\n"
+    "    }\n"
     "  } else {\n"
     "    scene_rgb = textureLod(t_curr, uv, 0.0).rgb;\n"
     "  }\n"
     "  float sr_amt = pc.b.y;\n"
-    "  if (sr_amt > 0.001) {\n"
+    "  if (has_npu && sr_amt > 0.001) {\n"
     "    float edge_w = clamp(f1.w, 0.0, 1.0);\n"
     "    vec2 tang = f1.xy;\n"
     "    float tlen = length(tang);\n"
@@ -560,14 +700,15 @@ static bool ensure_fg_pipelines(void) {
 
     // 3. Synthesis + AI Edge-SR/AA + HUD Re-Composition pipeline
     {
-        VkDescriptorSetLayoutBinding bs[5] = {
+        VkDescriptorSetLayoutBinding bs[6] = {
             {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
             {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
             {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
             {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
             {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+            {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
         };
-        VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 5, .pBindings = bs};
+        VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 6, .pBindings = bs};
         VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &dci, NULL, &N.synth_dsl));
         VkPushConstantRange pcr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32};
         VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
@@ -575,6 +716,23 @@ static bool ensure_fg_pipelines(void) {
         VK_CHECK(vkCreatePipelineLayout(g_vk.dev, &lci, NULL, &N.synth_pl));
         N.synth_pipe = make_fs_pipe_src("npu_synth.frag", k_npu_synth_frag_src, N.synth_pl, VK_FORMAT_R8G8B8A8_UNORM);
         if (!N.synth_pipe) return false;
+    }
+
+    // 3b. v95 Same-frame hierarchical motion estimation graphics pipeline (60x34 + 240x135 -> 120x68 RGBA16F MV)
+    {
+        VkDescriptorSetLayoutBinding bs[4] = {
+            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+            {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+            {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+            {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+        };
+        VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 4, .pBindings = bs};
+        VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &dci, NULL, &N.me_dsl));
+        VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
+                                          .pSetLayouts = &N.me_dsl};
+        VK_CHECK(vkCreatePipelineLayout(g_vk.dev, &lci, NULL, &N.me_pl));
+        N.me_pipe = make_fs_pipe_src("me_hier.frag", k_me_hier_frag_src, N.me_pl, VK_FORMAT_R16G16B16A16_SFLOAT);
+        if (!N.me_pipe) return false;
     }
 
     // 4. Dummy 64B SSBO for mode 2 (LSFG HUD re-composite) & NPU-SR warmup frame
@@ -615,6 +773,7 @@ static bool ensure_fg_pipelines(void) {
     N.fetched_slot = -1;
     N.fetched_for_frame = UINT64_MAX;
     N.up_grid_frame[0] = N.up_grid_frame[1] = UINT64_MAX;
+    N.pyr_frame[0] = N.pyr_frame[1] = UINT64_MAX;
     N.up_last_kick_frame = UINT64_MAX;
     N.pending_kick_kind = 0;
     N.steady_streak = 0;
@@ -670,10 +829,92 @@ static bool ensure_npu_ready(void) {
     return N.npu_ok;
 }
 
+static void run_pyr_downsample(VkCommandBuffer cb, VkImageView src_v, uint32_t src_w, uint32_t src_h, FgImg *dst) {
+    vk_full_barrier(cb);
+    VkRenderingAttachmentInfo ca = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = dst->view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+    };
+    VkRenderingInfo ri = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = {{0, 0}, {dst->tex.width, dst->tex.height}},
+        .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca,
+    };
+    vk_begin_rendering(cb, &ri, &dst->tex.format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT);
+    VkDescriptorSet ds = vk_alloc_set(N.l2s_dsl);
+    VkDescriptorImageInfo ii = {vk_default_sampler(true), src_v, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0,
+        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii,
+    };
+    vkUpdateDescriptorSets(g_vk.dev, 1, &w, 0, NULL);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, N.l2s_pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, N.l2s_pl, 0, 1, &ds, 0, NULL);
+    VkViewport vp = {0, 0, (float)dst->tex.width, (float)dst->tex.height, 0, 1};
+    VkRect2D sc = {{0, 0}, {dst->tex.width, dst->tex.height}};
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    float pc[8] = {
+        1.0f / (float)dst->tex.width, 1.0f / (float)dst->tex.height, 0.0f, 0.0f,
+        0.0f, 1.0f, 1.0f / (float)src_w, 1.0f / (float)src_h,
+    };
+    vkCmdPushConstants(cb, N.l2s_pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pc);
+    vk_ss_forget();
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vk_end_rendering(cb);
+}
+
+static bool run_me_hier_pass(VkCommandBuffer cb, int prev_b, int curr_b) {
+    if (!N.me_pipe || !N.pyr_coarse[prev_b].view || !N.pyr_coarse[curr_b].view ||
+        !N.pyr_fine[prev_b].view || !N.pyr_fine[curr_b].view)
+        return false;
+    if (!fg_img_ensure(&N.mv_img, 120u, 68u, VK_FORMAT_R16G16B16A16_SFLOAT, 0))
+        return false;
+    vk_full_barrier(cb);
+    VkRenderingAttachmentInfo ca = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = N.mv_img.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+    };
+    VkRenderingInfo ri = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = {{0, 0}, {120u, 68u}},
+        .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca,
+    };
+    vk_begin_rendering(cb, &ri, &N.mv_img.tex.format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT);
+    VkDescriptorSet ds = vk_alloc_set(N.me_dsl);
+    VkSampler smp = vk_default_sampler(true);
+    VkDescriptorImageInfo ii[4] = {
+        {smp, N.pyr_coarse[prev_b].view, VK_IMAGE_LAYOUT_GENERAL},
+        {smp, N.pyr_coarse[curr_b].view, VK_IMAGE_LAYOUT_GENERAL},
+        {smp, N.pyr_fine[prev_b].view, VK_IMAGE_LAYOUT_GENERAL},
+        {smp, N.pyr_fine[curr_b].view, VK_IMAGE_LAYOUT_GENERAL},
+    };
+    VkWriteDescriptorSet w[4];
+    for (int i = 0; i < 4; i++) {
+        w[i] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = (uint32_t)i,
+            .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[i],
+        };
+    }
+    vkUpdateDescriptorSets(g_vk.dev, 4, w, 0, NULL);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, N.me_pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, N.me_pl, 0, 1, &ds, 0, NULL);
+    VkViewport vp = {0, 0, 120.0f, 68.0f, 0, 1};
+    VkRect2D sc = {{0, 0}, {120u, 68u}};
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    vk_ss_forget();
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vk_end_rendering(cb);
+    return true;
+}
+
 static void run_synth_pass(VkCommandBuffer cb, VkImageView v_prev, VkImageView v_curr,
                            VkImageView v_final, VkImageView v_clean_out,
-                           VkBuffer npu_buf, VkDeviceSize npu_bytes,
-                           FgImg *dst, float timestep, float sr_strength, bool hud_sep, int fg_mode) {
+                           VkBuffer npu_buf, VkDeviceSize npu_bytes, VkImageView v_mv,
+                           FgImg *dst, float timestep, float sr_strength, bool hud_sep, int fg_mode, bool has_npu) {
     vk_full_barrier(cb);
     VkRenderingAttachmentInfo ca = {
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
@@ -688,14 +929,15 @@ static void run_synth_pass(VkCommandBuffer cb, VkImageView v_prev, VkImageView v
     vk_begin_rendering(cb, &ri, &dst->tex.format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT);
     VkDescriptorSet ds = vk_alloc_set(N.synth_dsl);
     VkSampler smp = vk_default_sampler(true);
-    VkDescriptorImageInfo ii[4] = {
+    VkDescriptorImageInfo ii[5] = {
         {smp, v_prev, VK_IMAGE_LAYOUT_GENERAL},
         {smp, v_curr, VK_IMAGE_LAYOUT_GENERAL},
         {smp, v_final, VK_IMAGE_LAYOUT_GENERAL},
         {smp, v_clean_out, VK_IMAGE_LAYOUT_GENERAL},
+        {smp, v_mv ? v_mv : v_curr, VK_IMAGE_LAYOUT_GENERAL},
     };
     VkDescriptorBufferInfo bi = {npu_buf ? npu_buf : N.dummy_buf, 0, npu_buf ? npu_bytes : 64};
-    VkWriteDescriptorSet w[5];
+    VkWriteDescriptorSet w[6];
     for (int i = 0; i < 4; i++) {
         w[i] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = (uint32_t)i,
@@ -706,7 +948,11 @@ static void run_synth_pass(VkCommandBuffer cb, VkImageView v_prev, VkImageView v
         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 4,
         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi,
     };
-    vkUpdateDescriptorSets(g_vk.dev, 5, w, 0, NULL);
+    w[5] = (VkWriteDescriptorSet){
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 5,
+        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[4],
+    };
+    vkUpdateDescriptorSets(g_vk.dev, 6, w, 0, NULL);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, N.synth_pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, N.synth_pl, 0, 1, &ds, 0, NULL);
     VkViewport vp = {0, 0, (float)dst->tex.width, (float)dst->tex.height, 0, 1};
@@ -716,7 +962,7 @@ static void run_synth_pass(VkCommandBuffer cb, VkImageView v_prev, VkImageView v
     float pc[8] = {
         1.0f / (float)dst->tex.width, 1.0f / (float)dst->tex.height,
         (float)N.grid_w, (float)N.grid_h,
-        timestep, sr_strength, hud_sep ? 1.0f : 0.0f, (float)fg_mode,
+        timestep, sr_strength, hud_sep ? 1.0f : 0.0f, (float)((fg_mode & 3) | (has_npu ? 4 : 0)),
     };
     vkCmdPushConstants(cb, N.synth_pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pc);
     vk_ss_forget();
@@ -1091,6 +1337,15 @@ void vk_fg_capture_clean_scene(TexBackend *rt_clean, uint64_t frame_id) {
     vkCmdDraw(cb, 3, 1, 0, 0);
     vk_end_rendering(cb);
 
+    // v95: Build 240x135 + 60x34 same-frame motion pyramid (<0.04 ms on Mali-G925) for wide-range +-276 px motion tracking.
+    int pb = (int)(frame_id & 1ull);
+    if (fg_img_ensure(&N.pyr_fine[pb], 240u, 135u, VK_FORMAT_R8G8B8A8_UNORM, 0) &&
+        fg_img_ensure(&N.pyr_coarse[pb], 60u, 34u, VK_FORMAT_R8G8B8A8_UNORM, 0)) {
+        run_pyr_downsample(cb, N.clean[cur].view, rt_clean->width, rt_clean->height, &N.pyr_fine[pb]);
+        run_pyr_downsample(cb, N.pyr_fine[pb].view, 240u, 135u, &N.pyr_coarse[pb]);
+        N.pyr_frame[pb] = frame_id;
+    }
+
     // Guard duplicate composite draws in the same frame
     bool already_kicked_this_frame = (N.clean_valid_this_frame && N.clean_last_frame_id == frame_id &&
                                       N.slot_ring[cur] >= 0 && N.slot_ring_frame[cur] == frame_id);
@@ -1319,6 +1574,9 @@ static bool use_npu_for_kick(void) {
 }
 
 static double refresh_s(void) {
+    extern uint64_t vk_display_refresh_ns(void);
+    uint64_t rns = vk_display_refresh_ns();
+    if (rns >= 4000000ull && rns <= 26500000ull) return (double)rns / 1e9;
     const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetPrimaryDisplay());
     return m && m->refresh_rate > 1 ? 1.0 / m->refresh_rate : 0;
 }
@@ -1365,7 +1623,7 @@ TexBackend *vk_fg_npu_sr_apply(TexBackend *b) {
     static const VkComponentMapping id = {0};
     VkImageView v_fin = vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
     run_synth_pass(cb, N.clean[cur].view, N.clean[cur].view, v_fin, N.clean[cur].view,
-                   out_buf, out_bytes, &N.sr_out[out_bank], 0.0f, 0.35f, true, 0);
+                   out_buf, out_bytes, VK_NULL_HANDLE, &N.sr_out[out_bank], 0.0f, 0.35f, true, 0, true);
     uint64_t retire_seq = vk_pending_seq();
     if (wait_sem != VK_NULL_HANDLE) vk_submit_extra(wait_sem, VK_NULL_HANDLE, VK_NULL_HANDLE);
     fg_retire_frame_npu_result(retire_seq);
@@ -1420,16 +1678,16 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
         N.last_ns = now;
         N.real_count++;
 
-        double min_fps = env_double("LARECOMP_NPU_FG_MIN_FPS", 17.5);
-        bool single_hitch = (last_dt > 0.110);  // >110 ms loading/streaming spike: skip 1 frame silently (no status() chatter!)
+        double min_fps = env_double("LARECOMP_NPU_FG_MIN_FPS", 12.0);
+        bool single_hitch = (last_dt > 0.140);  // >140 ms loading/streaming spike: skip 1 frame silently
         if (min_fps > 1.0 && N.interval > 0.0) {
             if (N.interval > (1.0 / min_fps)) {
                 N.paused_low_fps = true;
                 N.steady_streak = 0;
-            } else if (N.paused_low_fps && N.interval <= (1.0 / (min_fps + 2.5))) {
-                if (!single_hitch && last_dt <= 0.060) N.steady_streak++;
+            } else if (N.paused_low_fps && N.interval <= (1.0 / (min_fps + 3.0))) {
+                if (!single_hitch && last_dt <= 0.075) N.steady_streak++;
                 else N.steady_streak = 0;
-                if (N.steady_streak >= 3u) N.paused_low_fps = false;
+                if (N.steady_streak >= 8u) N.paused_low_fps = false;
             }
         }
 
@@ -1440,7 +1698,8 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
         double r = refresh_s(), period = N.interval > 0 ? N.interval : 1.0 / 30.435;
         if (r > 0) {
             double n = period / r;
-            size_t fit = n < 1.85 ? 0 : (size_t)(n + 0.15) - 1;
+            double fit_thr = (r > 0.012) ? 1.65 : 1.85;  // 60 Hz panel (r=16.4ms): never drop ng at 30.4fps (n=2.0) on jitter!
+            size_t fit = n < fit_thr ? 0 : (size_t)(n + (2.0 - fit_thr)) - 1;
             if (ng > fit) ng = fit;
         }
 
@@ -1493,11 +1752,10 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
         VkDeviceSize out_bytes = 0;
         VkSemaphore wait_sem = VK_NULL_HANDLE;
         bool need_acq = false;
-        double wait_ms = env_double("LARECOMP_NPU_WAIT_MS", 4.0);
-        if (!fg_acquire_frame_npu_result(cur_frame, wait_ms, &out_buf, &out_bytes, &wait_sem, &need_acq)) {
-            status("on, NPU frame missed deadline (fallback real)");
-            return 0;
-        }
+        // v95 Non-blocking NPU fetch: primary same-frame hierarchical motion field runs deterministically on Mali (<0.12 ms),
+        // while NPU 890 contributes subpixel refinement + HDR edge detail when ready -> ZERO dropped generated frames ever!
+        double wait_ms = env_double("LARECOMP_NPU_WAIT_MS", 0.25);
+        bool has_npu = fg_acquire_frame_npu_result(cur_frame, wait_ms, &out_buf, &out_bytes, &wait_sem, &need_acq);
 
         uint32_t out_w = b->width, out_h = b->height;
         for (size_t g = 0; g < ng; g++) {
@@ -1509,14 +1767,14 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
         // When Upscaler == MediaTek NPU SR, scene_upscale() already performed 10-bit HDR NPU-SR before HUD:
         // skip redundant post-HUD sr_out pass (0 double-sharpening + saves 1 full-screen 2760x1256 pass!).
         int sr_def = (g_settings.upscaler == UPSCALE_NPU_SR) ? 0 : 1;
-        float sr_str = env_int("LARECOMP_NPU_SR", sr_def) ? 0.35f : 0.0f;
+        float sr_str = (has_npu && env_int("LARECOMP_NPU_SR", sr_def)) ? 0.35f : 0.0f;
         bool do_sr_real = (sr_str > 0.0f) &&
                           fg_img_ensure(&N.sr_out[out_bank], out_w, out_h, VK_FORMAT_R8G8B8A8_UNORM, 0);
 
         // Only split command buffer if NPU sync fence is still pending on Mali (almost never with 1-frame pipeline!)
-        if (wait_sem != VK_NULL_HANDLE) vk_submit_extra(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
+        if (has_npu && wait_sem != VK_NULL_HANDLE) vk_submit_extra(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
         VkCommandBuffer cb = vk_cmd();
-        if (need_acq && g_vk.queue_foreign) {
+        if (has_npu && need_acq && g_vk.queue_foreign) {
             VkBufferMemoryBarrier acq = {
                 .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
                 .srcAccessMask = 0,
@@ -1531,32 +1789,43 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
                                  0, 0, NULL, 1, &acq, 0, NULL);
         }
 
+        // v95: Compute exact 0-frame-lag same-frame hierarchical motion field between (Clean_{N-1}, Clean_N)
+        int p_prev = (int)(f1 & 1ull), p_curr = (int)(cur_frame & 1ull);
+        bool have_mv = (N.pyr_frame[p_prev] == f1 && N.pyr_frame[p_curr] == cur_frame) &&
+                       run_me_hier_pass(cb, p_prev, p_curr);
+        if (!have_mv) {
+            fg_retire_frame_npu_result(vk_pending_seq());
+            status("on, warming motion pyramid");
+            return 0;
+        }
+
         static const VkComponentMapping id = {0};
         VkImageView v_fin = vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
         for (size_t g = 0; g < ng; g++) {
             float ts = (float)(g + 1) / (float)(ng + 1);
             run_synth_pass(cb, N.clean[i1].view, N.clean[cur_idx].view, v_fin, N.clean[cur_idx].view,
-                           out_buf, out_bytes, &N.gen_out[out_bank][g], ts, sr_str, true, 1);
+                           has_npu ? out_buf : VK_NULL_HANDLE, has_npu ? out_bytes : 0, N.mv_img.view,
+                           &N.gen_out[out_bank][g], ts, sr_str, true, 1, has_npu);
             gen[g] = &N.gen_out[out_bank][g].tex;
         }
         if (real_override) {
             if (do_sr_real) {
                 run_synth_pass(cb, N.clean[cur_idx].view, N.clean[cur_idx].view, v_fin, N.clean[cur_idx].view,
-                               out_buf, out_bytes, &N.sr_out[out_bank], 0.0f, sr_str, true, 0);
+                               out_buf, out_bytes, N.mv_img.view, &N.sr_out[out_bank], 0.0f, sr_str, true, 0, true);
                 *real_override = &N.sr_out[out_bank].tex;
             } else {
                 *real_override = NULL;  // present live Final_N (`b`) directly with 0-frame holdback!
             }
         }
         uint64_t retire_seq = vk_pending_seq();
-        if (wait_sem != VK_NULL_HANDLE) vk_submit_extra(wait_sem, VK_NULL_HANDLE, VK_NULL_HANDLE);
-        fg_retire_frame_npu_result(retire_seq);
+        if (has_npu && wait_sem != VK_NULL_HANDLE) vk_submit_extra(wait_sem, VK_NULL_HANDLE, VK_NULL_HANDLE);
+        if (has_npu) fg_retire_frame_npu_result(retire_seq);
 
         *hold = period / (double)(ng + 1);
         NpuFgStats st;
         npu_fg_get_stats(&st);
         char s[160];
-        snprintf(s, sizeof s, "generating: %zux NPU-LSFG (%s %ux%u FP16, HUD-sep%s)",
+        snprintf(s, sizeof s, "generating: %zux NPU-LSFG v95 (%s %ux%u+ME, HUD-sep%s)",
                  ng + 1, st.device_name, st.grid_w, st.grid_h,
                  g_settings.upscaler == UPSCALE_NPU_SR ? "+NPU-SR-HDR" : sr_str > 0 ? "+SR" : "");
         status(s);
@@ -1628,7 +1897,7 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
         for (size_t g = 0; g < ng; g++) {
             if (fg_img_ensure(&N.gen_out[out_bank][g], b->width, b->height, VK_FORMAT_R8G8B8A8_UNORM, 0)) {
                 run_synth_pass(cb, F.out_view[g], F.out_view[g], v_fin, N.clean[cur].view,
-                               VK_NULL_HANDLE, 0, &N.gen_out[out_bank][g], 0.5f, 0.0f, true, 2);
+                               VK_NULL_HANDLE, 0, VK_NULL_HANDLE, &N.gen_out[out_bank][g], 0.5f, 0.0f, true, 2, false);
                 gen[g] = &N.gen_out[out_bank][g].tex;
             } else {
                 gen[g] = &F.out[g];

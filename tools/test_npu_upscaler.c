@@ -402,8 +402,152 @@ static void test_zero_holdback_photometric(void) {
     assert(fabsf(cut.g - 0.95f) < 1e-4f);
 }
 
+// v95 Pure-C mirror of k_me_hier_comp_src + bidirectional t=0.5 warp:
+// Verifies a +16 fine-px (~+184 screen-px at 2760x1256!) 30-FPS camera pan places moving pillars at the
+// EXACT +8.0 px midpoint (PSNR > 30 dB) instead of duplicating u1 (< 16 dB) or ghosting!
+static float sample_bilerp_1c(const float *img, int w, int h, float u, float v) {
+    float x = clampf(u, 0.0f, 1.0f) * (float)w - 0.5f;
+    float y = clampf(v, 0.0f, 1.0f) * (float)h - 0.5f;
+    int x0 = (int)floorf(x), y0 = (int)floorf(y);
+    float fx = x - (float)x0, fy = y - (float)y0;
+    int ix0 = x0 < 0 ? 0 : (x0 >= w ? w - 1 : x0);
+    int ix1 = x0 + 1 < 0 ? 0 : (x0 + 1 >= w ? w - 1 : x0 + 1);
+    int iy0 = y0 < 0 ? 0 : (y0 >= h ? h - 1 : y0);
+    int iy1 = y0 + 1 < 0 ? 0 : (y0 + 1 >= h ? h - 1 : y0 + 1);
+    float a = img[iy0 * w + ix0], b = img[iy0 * w + ix1];
+    float c = img[iy1 * w + ix0], d = img[iy1 * w + ix1];
+    return (a + (b - a) * fx) + ((c + (d - c) * fx) - (a + (b - a) * fx)) * fy;
+}
+
+static float synth_pillar_luma(float x_px, float y_px) {
+    // Rich textured Room-of-Awakening stone pillars + diagonal relief so block matching is unambiguous
+    float bg = 0.18f + 0.08f * sinf(x_px * 0.13f + y_px * 0.09f) + 0.05f * cosf(x_px * 0.27f - y_px * 0.17f);
+    float p1 = (x_px >= 60.0f && x_px <= 78.0f) ? (0.72f + 0.12f * sinf(y_px * 0.35f)) : bg;
+    float p2 = (x_px >= 130.0f && x_px <= 146.0f) ? (0.82f - 0.10f * cosf(y_px * 0.40f)) : p1;
+    return clampf(p2, 0.02f, 0.98f);
+}
+
+static void test_hierarchical_motion_pan_no_duplication(double *psnr_v95_out, double *psnr_dup_out, double *mid_err_px_out) {
+    const int fw = 240, fh = 135, cw = 60, ch = 34;
+    const float pan_fpx = 16.0f;  // +16 fine px = +184 screen px on 2760x1256!
+    float *f0 = (float *)malloc((size_t)fw * fh * sizeof(float));
+    float *f1 = (float *)malloc((size_t)fw * fh * sizeof(float));
+    float *fgt = (float *)malloc((size_t)fw * fh * sizeof(float));
+    float *c0 = (float *)malloc((size_t)cw * ch * sizeof(float));
+    float *c1 = (float *)malloc((size_t)cw * ch * sizeof(float));
+    assert(f0 && f1 && fgt && c0 && c1);
+
+    for (int y = 0; y < fh; y++) {
+        for (int x = 0; x < fw; x++) {
+            float fx = (float)x + 0.5f, fy = (float)y + 0.5f;
+            f0[y * fw + x]  = synth_pillar_luma(fx, fy);
+            fgt[y * fw + x] = synth_pillar_luma(fx - 0.5f * pan_fpx, fy);
+            f1[y * fw + x]  = synth_pillar_luma(fx - pan_fpx, fy);
+        }
+    }
+    for (int y = 0; y < ch; y++) {
+        for (int x = 0; x < cw; x++) {
+            float u = ((float)x + 0.5f) / (float)cw, v = ((float)y + 0.5f) / (float)ch;
+            float s0 = 0.0f, s1 = 0.0f;
+            for (int oy = -1; oy <= 1; oy += 2) {
+                for (int ox = -1; ox <= 1; ox += 2) {
+                    float du = (float)ox / (float)fw, dv = (float)oy / (float)fh;
+                    s0 += sample_bilerp_1c(f0, fw, fh, u + du, v + dv);
+                    s1 += sample_bilerp_1c(f1, fw, fh, u + du, v + dv);
+                }
+            }
+            c0[y * cw + x] = 0.25f * s0;
+            c1[y * cw + x] = 0.25f * s1;
+        }
+    }
+
+    double mse_v95 = 0.0, mse_dup = 0.0, err_dx_sum = 0.0;
+    int count = 0;
+    const float cinv_x = 1.0f / (float)cw, cinv_y = 1.0f / (float)ch;
+    const float finv_x = 1.0f / (float)fw, finv_y = 1.0f / (float)fh;
+
+    // Evaluate across interior region where pillars move from x=60..146 -> x=76..162 (midpoint x=68..154)
+    for (int gy = 14; gy < 54; gy += 2) {
+        for (int gx = 28; gx < 92; gx += 2) {
+            float uvx = ((float)gx + 0.5f) / 120.0f;
+            float uvy = ((float)gy + 0.5f) / 68.0f;
+
+            // Coarse search (matches k_me_hier_comp_src)
+            float bcx = 0.0f, bcy = 0.0f, best_c = 1e9f;
+            for (int dy = -4; dy <= 4; dy += 2) {
+                for (int dx = -6; dx <= 6; dx += 2) {
+                    float dvx = (float)dx * cinv_x, dvy = (float)dy * cinv_y;
+                    float u0x = uvx - 0.5f * dvx, u0y = uvy - 0.5f * dvy;
+                    float u1x = uvx + 0.5f * dvx, u1y = uvy + 0.5f * dvy;
+                    float s = 2.0f * fabsf(sample_bilerp_1c(c0, cw, ch, u0x, u0y) - sample_bilerp_1c(c1, cw, ch, u1x, u1y))
+                            + fabsf(sample_bilerp_1c(c0, cw, ch, u0x - cinv_x, u0y) - sample_bilerp_1c(c1, cw, ch, u1x - cinv_x, u1y))
+                            + fabsf(sample_bilerp_1c(c0, cw, ch, u0x + cinv_x, u0y) - sample_bilerp_1c(c1, cw, ch, u1x + cinv_x, u1y))
+                            + fabsf(sample_bilerp_1c(c0, cw, ch, u0x, u0y - cinv_y) - sample_bilerp_1c(c1, cw, ch, u1x, u1y - cinv_y))
+                            + fabsf(sample_bilerp_1c(c0, cw, ch, u0x, u0y + cinv_y) - sample_bilerp_1c(c1, cw, ch, u1x, u1y + cinv_y));
+                    float cost = s / 6.0f + 0.0015f * hypotf((float)dx, (float)dy);
+                    if (cost < best_c) { best_c = cost; bcx = dvx; bcy = dvy; }
+                }
+            }
+            float cbx = bcx, cby = bcy;
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    if (!dx && !dy) continue;
+                    float dvx = cbx + (float)dx * cinv_x, dvy = cby + (float)dy * cinv_y;
+                    float u0x = uvx - 0.5f * dvx, u0y = uvy - 0.5f * dvy;
+                    float u1x = uvx + 0.5f * dvx, u1y = uvy + 0.5f * dvy;
+                    float s = 2.0f * fabsf(sample_bilerp_1c(c0, cw, ch, u0x, u0y) - sample_bilerp_1c(c1, cw, ch, u1x, u1y))
+                            + fabsf(sample_bilerp_1c(c0, cw, ch, u0x - cinv_x, u0y) - sample_bilerp_1c(c1, cw, ch, u1x - cinv_x, u1y))
+                            + fabsf(sample_bilerp_1c(c0, cw, ch, u0x + cinv_x, u0y) - sample_bilerp_1c(c1, cw, ch, u1x + cinv_x, u1y))
+                            + fabsf(sample_bilerp_1c(c0, cw, ch, u0x, u0y - cinv_y) - sample_bilerp_1c(c1, cw, ch, u1x, u1y - cinv_y))
+                            + fabsf(sample_bilerp_1c(c0, cw, ch, u0x, u0y + cinv_y) - sample_bilerp_1c(c1, cw, ch, u1x, u1y + cinv_y));
+                    float cost = s / 6.0f + 0.0015f * hypotf(dvx / cinv_x, dvy / cinv_y);
+                    if (cost < best_c) { best_c = cost; bcx = dvx; bcy = dvy; }
+                }
+            }
+            // Fine search on 240x135
+            float bfx = bcx, bfy = bcy, best_f = 1e9f;
+            for (int pass = 0; pass < 2; pass++) {
+                int step = pass == 0 ? 2 : 1;
+                float fbx = bfx, fby = bfy;
+                for (int dy = -step; dy <= step; dy += step) {
+                    for (int dx = -step; dx <= step; dx += step) {
+                        float dvx = fbx + (float)dx * finv_x, dvy = fby + (float)dy * finv_y;
+                        float u0x = uvx - 0.5f * dvx, u0y = uvy - 0.5f * dvy;
+                        float u1x = uvx + 0.5f * dvx, u1y = uvy + 0.5f * dvy;
+                        float s = 2.0f * fabsf(sample_bilerp_1c(f0, fw, fh, u0x, u0y) - sample_bilerp_1c(f1, fw, fh, u1x, u1y))
+                                + fabsf(sample_bilerp_1c(f0, fw, fh, u0x - finv_x, u0y) - sample_bilerp_1c(f1, fw, fh, u1x - finv_x, u1y))
+                                + fabsf(sample_bilerp_1c(f0, fw, fh, u0x + finv_x, u0y) - sample_bilerp_1c(f1, fw, fh, u1x + finv_x, u1y))
+                                + fabsf(sample_bilerp_1c(f0, fw, fh, u0x, u0y - finv_y) - sample_bilerp_1c(f1, fw, fh, u1x, u1y - finv_y))
+                                + fabsf(sample_bilerp_1c(f0, fw, fh, u0x, u0y + finv_y) - sample_bilerp_1c(f1, fw, fh, u1x, u1y + finv_y));
+                        float cost = s / 6.0f + 0.0005f * hypotf(dvx / finv_x, dvy / finv_y);
+                        if (cost < best_f) { best_f = cost; bfx = dvx; bfy = dvy; }
+                    }
+                }
+            }
+            float p_est = 0.5f * (sample_bilerp_1c(f0, fw, fh, uvx - 0.5f * bfx, uvy - 0.5f * bfy)
+                                + sample_bilerp_1c(f1, fw, fh, uvx + 0.5f * bfx, uvy + 0.5f * bfy));
+            float p_gt  = sample_bilerp_1c(fgt, fw, fh, uvx, uvy);
+            float p_dup = sample_bilerp_1c(f1, fw, fh, uvx, uvy);
+            mse_v95 += (double)(p_est - p_gt) * (double)(p_est - p_gt);
+            mse_dup += (double)(p_dup - p_gt) * (double)(p_dup - p_gt);
+            err_dx_sum += fabs((double)(bfx * (float)fw * 0.5f) - (double)(pan_fpx * 0.5f));
+            count++;
+        }
+    }
+    free(f0); free(f1); free(fgt); free(c0); free(c1);
+    double psnr_v95 = 10.0 * log10(1.0 / (mse_v95 / (double)count + 1e-12));
+    double psnr_dup = 10.0 * log10(1.0 / (mse_dup / (double)count + 1e-12));
+    double mid_err  = err_dx_sum / (double)count;
+    assert(mid_err < 0.6);       // Exact +8.0 px midpoint (NOT 0 px or +16 px duplicate!)
+    assert(psnr_v95 > 30.0);     // Crisp motion-warped frame at t=0.5!
+    assert(psnr_v95 > psnr_dup + 15.0);  // Crushes frame duplication by >15 dB!
+    *psnr_v95_out = psnr_v95;
+    *psnr_dup_out = psnr_dup;
+    *mid_err_px_out = mid_err;
+}
+
 int main(void) {
-    double b0, s0, n0, b1, s1, n1, b2, s2, n2;
+    double b0, s0, n0, b1, s1, n1, b2, s2, n2, pan_v95, pan_dup, pan_err;
     // Exact Find X8 1x -> Screen scale ratio: 2000x896 -> 2760x1256 (1.38x x 1.40x)
     eval_psnr_mode(0, 200, 90, 276, 126, &b0, &s0, &n0);
     double max_hdr = eval_psnr_mode(1, 200, 90, 276, 126, &b1, &s1, &n1);
@@ -411,6 +555,7 @@ int main(void) {
     test_scene_cut_zero_ghosting();
     test_shared_slot_lifecycle();
     test_zero_holdback_photometric();
+    test_hierarchical_motion_pan_no_duplication(&pan_v95, &pan_dup, &pan_err);
 
     // Dark Depths linear HDR: SGSR1 falls back to bilinear (0 dB gain), while NPU SR reconstructs crisp edges!
     assert(fabs(s0 - b0) < 0.01);  // SGSR1 misses dark linear Depths edges!
@@ -423,7 +568,8 @@ int main(void) {
 
     printf("test_npu_upscaler: PASS (Depths_PSNR bil=%.2f sgsr1=%.2f npu_sr=%.2f dB; "
            "HDR_PSNR bil=%.2f sgsr1=%.2f npu_sr=%.2f dB max=%.2f; "
-           "Cable_PSNR bil=%.2f sgsr1=%.2f npu_sr=%.2f dB; cut_ghost=0; zero_holdback=PASS; 1000f_slots=0_leak)\n",
-           b0, s0, n0, b1, s1, n1, max_hdr, b2, s2, n2);
+           "Cable_PSNR bil=%.2f sgsr1=%.2f npu_sr=%.2f dB; "
+           "v95_Pan184px_PSNR=%.2fdB vs dup=%.2fdB err=%.2fpx; cut_ghost=0; zero_holdback=PASS; 1000f_slots=0_leak)\n",
+           b0, s0, n0, b1, s1, n1, max_hdr, b2, s2, n2, pan_v95, pan_dup, pan_err);
     return 0;
 }

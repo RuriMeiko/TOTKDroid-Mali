@@ -21,7 +21,7 @@ Sau **mỗi** vòng sửa code, sửa lỗi đồ họa, phát hiện RE, hoặc
 ## 4. Kỷ luật Build, Deploy Hotlib, Nhiệt độ & Git
 - Build nhanh: `ninja -C /home/ruri-meiko/TOTKDroid/android/totkrecompandroid/app/.cxx/Debug/25161n66/arm64-v8a main` + `llvm-strip` ra `android/out/libmain-vXX-native-mali9400.so`.
 - Deploy hotlib qua `code_cache/hotlib/libmain.so` với `chmod 0555` và bắt buộc kiểm tra `MD5_MATCH`. Luôn dọn `/data/local/tmp/libmain.so`, `files/env.txt` và file tạm ở `/tmp/`.
-- **Tuyệt đối không** sửa/xóa save game hoặc `files/totkrecompandroid.ini`.
-- **Không tự ý `am force-stop` / `am start`** cướp màn hình khi người dùng đang chơi trực tiếp trên máy (chỉ cập nhật `hotlib` để lần mở sau tự nhận nếu app đang chạy, trừ khi người dùng yêu cầu chạy test).
+- **Quyền ưu tiên cao nhất từ Chat:** Chỉ thị trực tiếp của người dùng trong chat có quyền cao nhất — **được phép ghi đè `files/totkrecompandroid.ini`**, đổi cấu hình trực tiếp, hoặc chạy `am force-stop` / `am start` ngay khi người dùng yêu cầu. Khi người dùng **không** yêu cầu trong chat, không tự ý sửa `files/totkrecompandroid.ini` hay `am force-stop` / `am start` lúc đang chơi.
+- **Bảo vệ Save Game:** **Tuyệt đối không** sửa/xóa save game chính (`files/save/`) trừ khi người dùng chỉ định đích danh thao tác save đó trong chat.
 - An toàn nhiệt khi benchmark: chỉ chạy khi `BAT < 42.5 °C && SKIN < 46.0 °C`; ngắt ngay nếu `BAT >= 43.0 °C || SKIN >= 47.0 °C`.
 - **Git & Bản quyền:** Tuyệt đối không `git push` lên `origin` khi chưa được yêu cầu; tuyệt đối không commit dump game (`main.bin`, `main.nso`, RomFS, keys, save) lên Git.

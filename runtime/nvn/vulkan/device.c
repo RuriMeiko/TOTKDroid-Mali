@@ -1799,7 +1799,7 @@ void vk_frame_end(const char *shot_path) {
     if (g_display_timing && frame_is_game && g_fg_real_desired_ns) {
         present_timing_feedback();
         ptime = (VkPresentTimeGOOGLE){.presentID = ++pt.id, .desiredPresentTime = g_fg_real_desired_ns};
-        pt.fg_ignore_id = pt.id + 2;
+        pt.fg_ignore_id = pt.id;
         pt.resync = true;
         ptinfo = (VkPresentTimesInfoGOOGLE){.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1,
                                             .pTimes = &ptime};
@@ -1807,7 +1807,7 @@ void vk_frame_end(const char *shot_path) {
     } else if (g_display_timing && g_gen_desired_ns) {
         present_timing_feedback();
         ptime = (VkPresentTimeGOOGLE){.presentID = ++pt.id, .desiredPresentTime = g_gen_desired_ns};
-        pt.fg_ignore_id = pt.id + 2;
+        pt.fg_ignore_id = pt.id;
         ptinfo = (VkPresentTimesInfoGOOGLE){.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1,
                                             .pTimes = &ptime};
         pi.pNext = &ptinfo;
@@ -2099,24 +2099,39 @@ void backend_present(NvnTexture *t) {
         int ng = vk_fg_frame(b, total_frames, &hold, gen, &fg_real_override);
         if (g_fg_layout[2] <= 0 || g_fg_layout[3] <= 0) ng = 0;  // (no game frame placed yet)
         static uint64_t last_shown;
-        // v94 Zero-Sleep Hardware-Timed FG Pacing:
-        // Never block the Vulkan render thread with plat_sleep_until_ns when VK_GOOGLE_display_timing is available
-        // (even in Mode 0/2/5 where g_frame_grid_ns == 0 — avoids the self-inflicted 30 -> 8.5 FPS sleep death spiral!).
-        // Present gen[0] immediately for the upcoming vsync v0 and schedule Final_N at v0 + ng * step_r * refresh!
-        bool hw_timed = false;
-        uint64_t v0 = 0, step_r = 1;
+        // v95 Monotonic Vsync-Grid Hardware-Timed FG Pacing:
+        // 1. When g_frame_grid_ns is valid (Frame rate = 30 or 40/45): anchor gen[g] directly to
+        //    present_slot(g_frame_grid_ns, false) and let Final_N commit present_slot(g_frame_grid_ns, true)
+        //    so every generated + real frame gets exact uniform vsync spacing (1:1 at 60 Hz, 2:2 at 120 Hz)
+        //    with ZERO pt.delay thrashing and ZERO 1:3 judder!
+        // 2. When g_frame_grid_ns == 0 (Auto / 60 / Unlocked): advance monotonically from fg_free_slot
+        //    after GPU latency (now + pt.delay) so gen[0] and Final_N never collide in the past and CPU never sleeps.
+        static uint64_t fg_free_slot;
+        bool hw_timed = false, grid_valid = false;
+        uint64_t v0 = 0, step_r = 1, game_at = 0;
         if (g_display_timing && g_vk.swapchain && ng && hold > 0) {
             if (!pt.refresh) vk_refresh_cycle_poll();
             if (pt.refresh) {
                 hw_timed = true;
-                if (pt.delay > 2 * pt.refresh) pt.delay = 2 * pt.refresh;
+                uint64_t now = plat_now_ns(), gg = g_frame_grid_ns;
+                grid_valid = gg && gg + 200000000ull > now && gg < now + 200000000ull;
                 uint64_t r = pt.refresh, share = (uint64_t)(hold * 1e9);
                 step_r = (share + r / 2) / r;
                 if (step_r < 1) step_r = 1;
-                v0 = plat_now_ns() + r / 4;
-                if (pt.anchor) {
-                    uint64_t d = (v0 >= pt.anchor ? v0 - pt.anchor : r - (pt.anchor - v0) % r) % r;
-                    if (d) v0 += r - d;
+                if (grid_valid) {
+                    game_at = present_slot(gg, false);
+                } else {
+                    uint64_t min_v0 = now + (pt.delay >= r ? pt.delay : 2 * r);
+                    if (pt.anchor) {
+                        uint64_t d = (min_v0 >= pt.anchor ? min_v0 - pt.anchor : r - (pt.anchor - min_v0) % r) % r;
+                        if (d) min_v0 += r - d;
+                    }
+                    if (fg_free_slot && fg_free_slot + step_r * r >= min_v0 && fg_free_slot < min_v0 + 4 * r) {
+                        v0 = fg_free_slot + step_r * r;
+                    } else {
+                        v0 = min_v0;
+                    }
+                    fg_free_slot = v0 + (uint64_t)ng * step_r * r;
                 }
             }
         }
@@ -2127,13 +2142,21 @@ void backend_present(NvnTexture *t) {
             vk_present_draw(vk_cmd(), gen[g], g_fg_layout[0], g_fg_layout[1], g_fg_layout[2], g_fg_layout[3], g_fg_pv);
             menu_render_again((void *)vk_cmd());
             if (hw_timed && pt.refresh) {
-                g_gen_desired_ns = (g == 0) ? 0 : (v0 + (uint64_t)g * step_r * pt.refresh - pt.refresh / 2);
+                uint64_t r = pt.refresh;
+                if (grid_valid) {
+                    uint64_t share = (uint64_t)(hold * 1e9);
+                    uint64_t lead = (((uint64_t)(ng - g) * share) + r / 2) / r;
+                    if (lead < 1) lead = 1;
+                    g_gen_desired_ns = game_at - lead * r - r / 2;
+                } else {
+                    g_gen_desired_ns = v0 + (uint64_t)g * step_r * r - r / 2;
+                }
             }
             vk_frame_end(NULL);
             fg_gen_presented++;
             last_shown = SDL_GetTicksNS();
         }
-        if (hw_timed && fg_gen_presented > 0 && pt.refresh) {
+        if (hw_timed && !grid_valid && fg_gen_presented > 0 && pt.refresh) {
             g_fg_real_desired_ns = v0 + (uint64_t)fg_gen_presented * step_r * pt.refresh - pt.refresh / 2;
         } else if (!hw_timed && ng && hold > 0) {
             plat_sleep_until_ns(last_shown + (uint64_t)(hold * 1e9));
