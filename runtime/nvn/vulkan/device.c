@@ -1313,7 +1313,7 @@ static void create_swapchain(void) {
 #endif
     for (uint32_t i = 0; i < nf; i++)
         if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; break; }
-    uint32_t count = caps.minImageCount + 1;
+    uint32_t count = caps.minImageCount + 3;
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = 8;  // (asked for: the driver may make more, up to VK_MAX_SWAP_IMAGES)
     if (count < caps.minImageCount) count = caps.minImageCount;
@@ -1366,8 +1366,11 @@ static void create_swapchain(void) {
 #endif
 }
 
+static void vk_present_deferred_cancel(void);
+
 static void recreate_swapchain(void) {
 #ifdef __ANDROID__
+    vk_present_deferred_cancel();
     WdMark wd_mark = vk_wd_enter(WD_R_SWAPCHAIN, 0);  // (freeze watchdog: vkDeviceWaitIdle waits for all the GPU's work)
 #endif
     vkDeviceWaitIdle(g_vk.dev);
@@ -1449,6 +1452,7 @@ static bool android_surface_ready(void) {  // false: no window to draw into now
     if (!aw) { surface_lost = true; return false; }
     android_frame_rate(aw);
     if (aw == surface_aw && !surface_lost) return true;
+    vk_present_deferred_cancel();
     WdMark wd_mark = vk_wd_enter(WD_R_SWAPCHAIN, 1);  // (freeze watchdog)
     vkDeviceWaitIdle(g_vk.dev);
     for (uint32_t i = 0; i < g_vk.sc_count; i++) vk_rp_forget_view(g_vk.sc_views[i]), vkDestroyImageView(g_vk.dev, g_vk.sc_views[i], NULL);
@@ -1467,7 +1471,8 @@ static bool android_surface_ready(void) {  // false: no window to draw into now
 
 // ================================================================== frames (start screen and game)
 // Acquire semaphores rotate per frame in flight; a slot is reused once the submission that waited on it is done.
-#define FRAMES 3
+// 8 slots cover 4 full game frames under 2x FrameGen (2 presents per game frame).
+#define FRAMES 8
 static VkSemaphore acquire_sem[FRAMES], done_sem[VK_MAX_SWAP_IMAGES];
 static uint64_t slot_seq[FRAMES];
 static int slot;
@@ -1493,6 +1498,9 @@ static void image_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, V
 
 typedef struct { uint32_t image; VkSemaphore acquired; bool ok; } Frame;
 static Frame cur_frame;
+#ifdef __ANDROID__
+static struct { uint64_t wait_ns, acq_ns, sub_ns, pres_ns, des_ns; } g_fprof;
+#endif
 
 // Acquire the next window image and begin rendering into it (cleared to `clear`). Returns false when there is
 // nothing to draw into (minimised window).
@@ -1513,12 +1521,12 @@ bool vk_frame_begin(const float clear[4]) {
     if (!acquire_sem[slot]) acquire_sem[slot] = binary_semaphore();
 #ifdef __ANDROID__
     bool timing = vk_timing_trace_on();
-    uint64_t trace_start = timing ? SDL_GetTicksNS() : 0;
+    uint64_t trace_start = SDL_GetTicksNS();
+    g_fprof.wait_ns = g_fprof.acq_ns = g_fprof.sub_ns = g_fprof.pres_ns = g_fprof.des_ns = 0;
 #endif
     vk_wait_seq(slot_seq[slot]);
 #ifdef __ANDROID__
-    if (timing) vk_timing_trace_wait(VK_TIMING_SLOT, SDL_GetTicksNS() - trace_start);
-    trace_start = timing ? SDL_GetTicksNS() : 0;
+    { uint64_t t_now = SDL_GetTicksNS(); g_fprof.wait_ns = t_now - trace_start; if (timing) vk_timing_trace_wait(VK_TIMING_SLOT, g_fprof.wait_ns); trace_start = t_now; }
 #endif
     // At most a second for a window image: with no limit a compositor that kept every buffer held the game's frame there
     // until the app went to the background (the surface's loss ends the wait) - TOTK froze until another window came
@@ -1549,7 +1557,8 @@ bool vk_frame_begin(const float clear[4]) {
         if (r == VK_TIMEOUT || r == VK_NOT_READY) { LOG("[vk] still no window image: frame skipped\n"); return false; }
     }
 #ifdef __ANDROID__
-    if (timing) vk_timing_trace_wait(VK_TIMING_ACQUIRE, SDL_GetTicksNS() - trace_start);
+    g_fprof.acq_ns = SDL_GetTicksNS() - trace_start;
+    if (timing) vk_timing_trace_wait(VK_TIMING_ACQUIRE, g_fprof.acq_ns);
     if (r == VK_ERROR_SURFACE_LOST_KHR) { surface_lost = true; return false; }  // (made again at the next frame)
 #endif
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { LOG("[vk] acquire failed: %d\n", r); return false; }
@@ -1729,14 +1738,19 @@ static void present_timing_feedback(void) {
         pt.cooldown_id = pt.id + 12;
         return;
     }
-    uint64_t max_delay = 4 * pt.refresh;
+    extern bool vk_fg_wants_headroom(void);
+    uint64_t max_delay = vk_fg_wants_headroom() ? (2 * pt.refresh) : (4 * pt.refresh);
     if (max_delay > 50000000ull) {  // cap at <= 50 ms (49.3 ms @ 60 Hz, 32.9 ms @ 120 Hz; never 65.7 ms)
         uint64_t cap = (50000000ull / pt.refresh) * pt.refresh;
         if (cap < 2 * pt.refresh) cap = 2 * pt.refresh;
         max_delay = cap;
     }
     uint64_t prev = pt.delay;
-    if (pt.seen >= 24 && pt.late >= 3) {  // sustained lateness: add 1 refresh (up to max_delay) + cooldown in-flight presents
+    if (pt.delay > max_delay) {
+        pt.delay = max_delay;
+        pt.seen = pt.late = pt.early = 0, pt.min_margin = ~0ull;
+        pt.cooldown_id = pt.id + 12;
+    } else if (pt.seen >= 24 && pt.late >= 3) {  // sustained lateness: add 1 refresh (up to max_delay) + cooldown in-flight presents
         if (pt.delay < max_delay) pt.delay += pt.refresh;
         pt.no_lower_until = plat_now_ns() + 60000000000ull;
         pt.seen = pt.late = pt.early = 0, pt.min_margin = ~0ull;
@@ -1793,7 +1807,13 @@ void vk_frame_end(const char *shot_path) {
     uint32_t img = cur_frame.image;
     if (!done_sem[img]) done_sem[img] = binary_semaphore();
     uint64_t seq = vk_pending_seq();
+#ifdef __ANDROID__
+    uint64_t t_sub0 = SDL_GetTicksNS();
+#endif
     vk_submit_extra(cur_frame.acquired, done_sem[img], VK_NULL_HANDLE);
+#ifdef __ANDROID__
+    g_fprof.sub_ns = SDL_GetTicksNS() - t_sub0;
+#endif
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &done_sem[img],
                            .swapchainCount = 1, .pSwapchains = &g_vk.swapchain, .pImageIndices = &img};
 #ifdef __ANDROID__
@@ -1837,7 +1857,8 @@ void vk_frame_end(const char *shot_path) {
     g_gen_desired_ns = 0;
     g_fg_real_desired_ns = 0;
     g_fg_real_grid_ns = 0;
-    uint64_t trace_start = vk_timing_trace_on() ? SDL_GetTicksNS() : 0;
+    if (pi.pNext == &ptinfo) g_fprof.des_ns = ptime.desiredPresentTime;
+    uint64_t trace_start = SDL_GetTicksNS();
 #endif
 #ifdef __ANDROID__
     WdMark wd_mark = vk_wd_enter(WD_R_QUEUE_PRESENT, seq);  // (freeze watchdog)
@@ -1848,7 +1869,8 @@ void vk_frame_end(const char *shot_path) {
 #endif
     if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) g_presented_images++;
 #ifdef __ANDROID__
-    if (trace_start) vk_timing_trace_wait(VK_TIMING_PRESENT, SDL_GetTicksNS() - trace_start);
+    g_fprof.pres_ns = SDL_GetTicksNS() - trace_start;
+    if (vk_timing_trace_on()) vk_timing_trace_wait(VK_TIMING_PRESENT, g_fprof.pres_ns);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) recreate_swapchain();  // (SUBOPTIMAL: every frame of an unrotated swapchain)
     else if (r == VK_ERROR_SURFACE_LOST_KHR) surface_lost = true;
 #else
@@ -2076,6 +2098,162 @@ static const char *menu_shot_path(uint64_t fno) {
     return NULL;
 }
 
+static void draw_frame_stamp(VkCommandBuffer cb, uint64_t fno) {
+    VkClearAttachment ca[2] = {{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0,
+                                .clearValue.color.float32 = {1, 1, 1, 1}},
+                               {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0,
+                                .clearValue.color.float32 = {0, 0, 0, 1}}};
+    VkClearRect on[18], off[18];
+    int non = 0, noff = 0;
+    for (int i = 0; i < 18; i++) {
+        bool w = i == 0 ? true : i == 17 ? false : ((fno >> (i - 1)) & 1);
+        VkClearRect r = {.rect = {{i * 32, 0}, {32, 32}}, .baseArrayLayer = 0, .layerCount = 1};
+        if (w) on[non++] = r; else off[noff++] = r;
+    }
+    if (non) vkCmdClearAttachments(cb, 1, &ca[0], non, on);
+    if (noff) vkCmdClearAttachments(cb, 1, &ca[1], noff, off);
+}
+
+static bool frame_stamp_on(void) {
+    static int stamp = -1;
+    if (stamp < 0) stamp = getenv("LARECOMP_FRAME_STAMP") && atoi(getenv("LARECOMP_FRAME_STAMP")) != 0;
+    return stamp != 0;
+}
+
+static void update_present_layout(double *vx_out, double *vy_out, double *vw_out, double *vh_out, float pv_out[8]) {
+    double dw = g_vk.sc_extent.width, dh = g_vk.sc_extent.height;
+    extern void widescreen_frame_end(uint64_t frame);
+    widescreen_frame_end(total_frames);
+    extern void widescreen_set_factor(float f);
+    extern bool widescreen_allowed(void);
+    OutScale os;
+    extern void widescreen_set_shape(float f);
+    widescreen_set_shape((float)((dw / dh) / (16.0 / 9.0)));
+    {
+        static double last_dw, last_dh;
+        if (dw != last_dw || dh != last_dh)
+            LOG("[widescreen] frame %llu: window %.0f x %.0f\n", (unsigned long long)total_frames, dw, dh);
+        last_dw = dw, last_dh = dh;
+    }
+    output_scale(dw, dh, widescreen_allowed(), SDL_GetTicksNS() / 1e9, -1, &os);
+    {
+        static double last_shape = -1;
+        if (os.shape != last_shape && getenv("LARECOMP_LOG_ASPECT"))
+            LOG("[widescreen] frame %llu: output shape %.3f (allowed %d), image %.0fx%.0f at %.0f,%.0f\n",
+                (unsigned long long)total_frames, os.shape, widescreen_allowed(), os.vw, os.vh, os.vx, os.vy);
+        last_shape = os.shape;
+    }
+#ifdef __ANDROID__
+    static int matrix_trace = -1;
+    static uint64_t matrix_last;
+    if (matrix_trace < 0) matrix_trace = getenv("LARECOMP_BENCHMARK_CONFIG") != NULL;
+    if (matrix_trace) {
+        uint64_t now = plat_now_ns();
+        if (now - matrix_last >= 2000000000ull) {
+            matrix_last = now;
+            LOG("[matrix-scale] monotonic-ns %llu frame %llu res %d upscale %d aa %d aspect %d render %.0fx%.0f dynamic %.2f\n",
+                (unsigned long long)now, (unsigned long long)total_frames, g_settings.res_mode,
+                g_settings.upscaler, g_settings.antialias, g_settings.aspect,
+                os.sx * 1920.0, os.sy * 1080.0, output_scale_dynamic_factor());
+        }
+    }
+#endif
+    double sx = os.sx, sy = os.sy, vx = os.vx, vy = os.vy, vw = os.vw, vh = os.vh, shape = os.shape;
+    extern void widescreen_present_crop(uint64_t, double, float *, double *, double *, double *, double *);
+    float crop[4];
+    widescreen_present_crop(total_frames, shape, crop, &vx, &vy, &vw, &vh);
+#ifndef LARECOMP_NO_FFMPEG
+    extern bool movie_showing_opening(void);
+    if (shape > 1.001 && movie_showing_opening()) {
+        double fitted = os.vh * (16.0 / 9.0);
+        vx = os.vx + (os.vw - fitted) * 0.5;
+        vw = fitted;
+        crop[0] = crop[1] = 0;
+        crop[2] = crop[3] = 1;
+        shape = 1;
+    }
+#endif
+    widescreen_set_factor((float)shape);
+    renderer_set_scale((float)sx, (float)sy);
+    renderer_set_scene_scale((float)os.scene_sx, (float)os.scene_sy);
+    float pv[8] = {renderer_origin_lower_left() ? 1.0f : 0.0f, 0, 0, 0, crop[0], crop[1], crop[2], crop[3]};
+    memcpy(g_shot_crop, crop, sizeof crop);
+#ifdef __ANDROID__
+    g_fg_layout[0] = (float)vx, g_fg_layout[1] = (float)vy, g_fg_layout[2] = (float)vw, g_fg_layout[3] = (float)vh;
+    memcpy(g_fg_pv, pv, sizeof pv);
+#endif
+    *vx_out = vx; *vy_out = vy; *vw_out = vw; *vh_out = vh;
+    memcpy(pv_out, pv, sizeof pv);
+}
+
+#ifdef __ANDROID__
+// v96h Half-Frame Staggered Real Present:
+// Presents gen[0] at end-of-frame and defers Final_N by ~14.5 ms (half a 30fps period) into mid-Frame-(N+1)
+// or render-thread idle wait. Eliminates back-to-back vkQueuePresentKHR stalls (18-39 ms on Mali-G925 WSI
+// when gpu > 26 ms) while keeping 0-frame added latency and exact 60.87 Hz metronomic queueBuffer cadence!
+typedef struct {
+    bool pending;
+    TexBackend *tex;
+    float layout[4];
+    float pv[8];
+    uint64_t due_ns;
+    uint64_t desired_ns;
+    uint64_t grid_ns;
+    uint64_t frame_no;
+    bool stamp;
+} DeferredReal;
+static DeferredReal g_def_real;
+
+static void vk_present_deferred_cancel(void) {
+    g_def_real.pending = false;
+    g_def_real.tex = NULL;
+}
+
+uint64_t vk_present_deferred_due_ns(void) {
+    return g_def_real.pending ? g_def_real.due_ns : 0;
+}
+
+static void vk_present_deferred_flush(bool force) {
+    if (!g_def_real.pending) return;
+    if (!force && plat_now_ns() < g_def_real.due_ns) return;
+    static bool in_flush = false;
+    if (in_flush) return;
+    in_flush = true;
+    DeferredReal d = g_def_real;
+    g_def_real.pending = false;
+    static const float black[4] = {0, 0, 0, 1};
+    uint64_t p_now = plat_now_ns();
+    if (d.tex && d.tex->image && vk_frame_begin(black)) {
+        VkCommandBuffer cb = vk_cmd();
+        vk_present_draw(cb, d.tex, d.layout[0], d.layout[1], d.layout[2], d.layout[3], d.pv);
+        menu_render_again((void *)cb);
+        if (d.stamp) draw_frame_stamp(cb, d.frame_no);
+        frame_is_game = true;
+        g_fg_real_desired_ns = d.desired_ns;
+        g_fg_real_grid_ns = d.grid_ns;
+        vk_frame_end(NULL);
+        static int def_prof = -1;
+        if (def_prof < 0) def_prof = getenv("LARECOMP_VK_PROF") && atoi(getenv("LARECOMP_VK_PROF")) != 0;
+        if (def_prof && (g_fprof.pres_ns > 15000000ull || g_fprof.acq_ns > 15000000ull)) {
+            static int def_log = 0;
+            if (def_log++ < 25) {
+                LOG("[fg-def-stall] f=%llu force=%d | wait=%.1f acq=%.1f sub=%.1f pres=%.1f dt=%+.1f\n",
+                    (unsigned long long)d.frame_no, force ? 1 : 0,
+                    g_fprof.wait_ns / 1e6, g_fprof.acq_ns / 1e6, g_fprof.sub_ns / 1e6, g_fprof.pres_ns / 1e6,
+                    g_fprof.des_ns ? ((int64_t)g_fprof.des_ns - (int64_t)p_now) / 1e6 : 0.0);
+            }
+        }
+    }
+    in_flush = false;
+}
+
+void vk_present_deferred_poll(void) {
+    if (__builtin_expect(g_def_real.pending, 0)) vk_present_deferred_flush(false);
+}
+#else
+static void vk_present_deferred_cancel(void) {}
+#endif
+
 void backend_represent(void) {
     if (g_last_presented) backend_present(g_last_presented);
     else SDL_Delay(16);
@@ -2093,8 +2271,13 @@ void backend_present(NvnTexture *t) {
     vk_end_pass();
 #ifdef __ANDROID__
     vk_bc_shadows_resolve(NULL, NULL, NULL, 0);  // (BC textures drawn into: decoded, as before anything outside a pass)
+    vk_present_deferred_flush(true);  // guarantee previous real_(N-1) goes out strictly before gen_N
 #endif
     static const float black[4] = {0, 0, 0, 1};
+    static long win_shot = -1;
+    if (win_shot < 0) win_shot = getenv("LARECOMP_WINDOW_SHOT") ? atol(getenv("LARECOMP_WINDOW_SHOT")) : 0;
+    bool shot = win_shot && (long)total_frames + 1 == win_shot;
+    const char *mshot = shot ? "build/window.png" : menu_shot_path(total_frames + 1);
     uint64_t t0 = SDL_GetTicksNS();
 #ifdef __ANDROID__
     // Frame generation (framegen.c, NPU-LSFG / LSFG): the frames between the last game frame and this one, recorded into this
@@ -2102,12 +2285,19 @@ void backend_present(NvnTexture *t) {
     // layout and upscaling, the overlay as last drawn: menu_render_again) - held for an equal share of the game's frame
     // interval (FIFO shows each at least a refresh)
     TexBackend *fg_real_override = NULL;
+    TexBackend *b_present = NULL;
     int fg_gen_presented = 0;
+    bool real_deferred = false;
+    uint64_t fg_ns = 0, g0_wait = 0, g0_acq = 0, g0_sub = 0, g0_pres = 0, g0_des = 0;
+    uint64_t p_now_before = plat_now_ns();
     {
         extern int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen[3], TexBackend **real_override);
+        extern TexBackend *vk_fg_snapshot_real(TexBackend *b, uint64_t frame_id);
         TexBackend *gen[3];
         double hold = 0;
         int ng = vk_fg_frame(b, total_frames, &hold, gen, &fg_real_override);
+        fg_ns = SDL_GetTicksNS() - t0;
+        b_present = fg_real_override ? fg_real_override : vk_fg_npu_sr_apply(b);
         if (g_fg_layout[2] <= 0 || g_fg_layout[3] <= 0) ng = 0;  // (no game frame placed yet)
         static uint64_t last_shown;
         // v95 Monotonic Vsync-Grid Hardware-Timed FG Pacing:
@@ -2127,32 +2317,38 @@ void backend_present(NvnTexture *t) {
                 uint64_t now = plat_now_ns(), gg = g_frame_grid_ns;
                 grid_valid = gg && gg + 200000000ull > now && gg < now + 200000000ull;
                 uint64_t r = pt.refresh, share = (uint64_t)(hold * 1e9);
+                if (grid_valid) {
+                    // v96h: Lock step_r to the target cap cadence (e.g. 32.88 ms / 2 = 16.44 ms -> 2 refreshes @ 120 Hz,
+                    // 1 @ 60 Hz) instead of drifty EMA hold! Otherwise a single 45 ms hitch bumps step_r 2 -> 3 (49.3 ms
+                    // per pair = 20.2 game fps), creating a self-sustaining positive feedback loop that trips OS 30fps guard.
+                    uint64_t cap_ns = (g_settings.fps_mode == 1) ? 32880000ull
+                                    : (g_settings.fps_mode == 3) ? 49320000ull
+                                    : (uint64_t)(hold * 1e9 * (double)(ng + 1));
+                    share = cap_ns / (uint64_t)(ng + 1);
+                }
                 step_r = (share + r / 2) / r;
                 if (step_r < 1) step_r = 1;
                 if (grid_valid) {
                     grid_gg = gg;
                     game_at = present_slot(gg, false);
-                    // v95c: Lock gen[] spacing to the vsync-grid span (immune to EMA hold drift)
-                    // and enforce >= 1.5 refreshes (~12.3 ms @ 120 Hz) GPU runway before gen[0]
-                    // so a slightly late frame (39-45 ms) glides 3:2 instead of missing vsync into 3:1.
-                    uint64_t span_r = (pt.last_slot && game_at > pt.last_slot)
-                                          ? (game_at - pt.last_slot + r / 2) / r
-                                          : (uint64_t)(ng + 1) * step_r;
-                    if (span_r < (uint64_t)(ng + 1)) span_r = (uint64_t)(ng + 1);
-                    grid_lead_r = (span_r + (uint64_t)(ng + 1) / 2) / (uint64_t)(ng + 1);
-                    if (grid_lead_r < 1) grid_lead_r = 1;
-                    if (grid_lead_r > step_r + 1) grid_lead_r = step_r + 1;
+                    grid_lead_r = step_r;
                     uint64_t total_lead_ns = (uint64_t)ng * grid_lead_r * r;
-                    uint64_t min_gen0 = now + r + r / 2;
-                    if (game_at < min_gen0 + total_lead_ns) {
-                        uint64_t deficit = min_gen0 + total_lead_ns - game_at;
-                        uint64_t shift_r = (deficit + r - 1) / r;
-                        if (shift_r <= 2) {
-                            game_at += shift_r * r;
+                    uint64_t min_gen0 = now + r;
+                    if (pt.last_slot && pt.last_slot < now + 100000000ull &&
+                        pt.last_slot + grid_lead_r * r > min_gen0 + r / 4) {
+                        min_gen0 = pt.last_slot + grid_lead_r * r;
+                    }
+                    uint64_t max_game_at = now + total_lead_ns + 25000000ull;
+                    if (game_at + r / 4 < min_gen0 + total_lead_ns || game_at > max_game_at) {
+                        uint64_t gen0_at = min_gen0;
+                        if (pt.anchor) {
+                            uint64_t d = (gen0_at >= pt.anchor ? gen0_at - pt.anchor : r - (pt.anchor - gen0_at) % r) % r;
+                            if (d < r / 4) gen0_at -= d;
+                            else gen0_at += r - d;
+                        }
+                        if (gen0_at <= now + 25000000ull) {
+                            game_at = gen0_at + total_lead_ns;
                         } else {
-                            // v95d: Frame arrived >16.4 ms behind grid (hitch/throttle). Never queue gen[0]+Final_N
-                            // in the past 0.22 ms apart (SurfaceFlinger drops gen[0] -> 16 fps HWC). Skip gen[] for
-                            // this single late frame and resync present_slot cleanly on the next frame.
                             ng = 0;
                             pt.resync = true;
                         }
@@ -2174,11 +2370,38 @@ void backend_present(NvnTexture *t) {
         }
         g_fg_real_desired_ns = 0;
         g_fg_real_grid_ns = 0;
+        static int stagger_env = -1;
+        if (stagger_env < 0) stagger_env = !getenv("LARECOMP_FG_STAGGER") || atoi(getenv("LARECOMP_FG_STAGGER")) != 0;
+        TexBackend *real_snap = NULL;
+        if (stagger_env && ng == 1 && !shot && !mshot && vk_async_on() && g_vk.swapchain && b_present) {
+            real_snap = vk_fg_snapshot_real(b_present, total_frames);
+        }
+        extern bool vk_fg_has_direct_gen(void);
+        extern bool vk_fg_draw_direct_gen(VkCommandBuffer cb, float vx, float vy, float vw, float vh, const float pv[8]);
         for (int g = 0; g < ng; g++) {
             if (!hw_timed && g && hold > 0) plat_sleep_until_ns(last_shown + (uint64_t)(hold * 1e9));
             if (!vk_frame_begin(black)) break;
-            vk_present_draw(vk_cmd(), gen[g], g_fg_layout[0], g_fg_layout[1], g_fg_layout[2], g_fg_layout[3], g_fg_pv);
-            menu_render_again((void *)vk_cmd());
+            if (real_snap && g == 0) {
+                double vx, vy, vw, vh;
+                float pv[8];
+                update_present_layout(&vx, &vy, &vw, &vh, pv);
+                if (vk_fg_has_direct_gen()) {
+                    vk_fg_draw_direct_gen(vk_cmd(), (float)vx, (float)vy, (float)vw, (float)vh, pv);
+                } else {
+                    vk_present_draw(vk_cmd(), gen[g], (float)vx, (float)vy, (float)vw, (float)vh, pv);
+                }
+                static long menu_at = -1;
+                if (menu_at < 0) menu_at = getenv("LARECOMP_MENU_AT") ? atol(getenv("LARECOMP_MENU_AT")) : 0;
+                if (menu_at && (long)total_frames + 1 == menu_at) { extern void menu_test_open(void); menu_test_open(); }
+                menu_render((void *)vk_cmd(), g_vk.sc_extent.width, g_vk.sc_extent.height);
+            } else {
+                if (g == 0 && vk_fg_has_direct_gen()) {
+                    vk_fg_draw_direct_gen(vk_cmd(), g_fg_layout[0], g_fg_layout[1], g_fg_layout[2], g_fg_layout[3], g_fg_pv);
+                } else {
+                    vk_present_draw(vk_cmd(), gen[g], g_fg_layout[0], g_fg_layout[1], g_fg_layout[2], g_fg_layout[3], g_fg_pv);
+                }
+                menu_render_again((void *)vk_cmd());
+            }
             if (hw_timed && pt.refresh) {
                 uint64_t r = pt.refresh;
                 if (grid_valid) {
@@ -2190,6 +2413,10 @@ void backend_present(NvnTexture *t) {
                 }
             }
             vk_frame_end(NULL);
+            if (g == 0) {
+                g0_wait = g_fprof.wait_ns; g0_acq = g_fprof.acq_ns;
+                g0_sub = g_fprof.sub_ns; g0_pres = g_fprof.pres_ns; g0_des = g_fprof.des_ns;
+            }
             fg_gen_presented++;
             last_shown = SDL_GetTicksNS();
         }
@@ -2200,127 +2427,79 @@ void backend_present(NvnTexture *t) {
             } else {
                 g_fg_real_desired_ns = v0 + (uint64_t)fg_gen_presented * step_r * pt.refresh - pt.refresh / 2;
             }
+        }
+        if (real_snap && fg_gen_presented == 1) {
+            uint64_t step_ns = (hw_timed && pt.refresh) ? (step_r * pt.refresh)
+                             : (hold > 0 ? (uint64_t)(hold * 1e9) : 16440000ull);
+            uint64_t wait_ns = step_ns > 2000000ull ? step_ns - 2000000ull : step_ns;
+            g_def_real = (DeferredReal){
+                .pending = true,
+                .tex = real_snap,
+                .due_ns = plat_now_ns() + wait_ns,
+                .desired_ns = g_fg_real_desired_ns,
+                .grid_ns = g_fg_real_grid_ns,
+                .frame_no = total_frames,
+                .stamp = frame_stamp_on(),
+            };
+            memcpy(g_def_real.layout, g_fg_layout, sizeof g_fg_layout);
+            memcpy(g_def_real.pv, g_fg_pv, sizeof g_fg_pv);
+            g_fg_real_desired_ns = 0;
+            g_fg_real_grid_ns = 0;
+            real_deferred = true;
         } else if (!hw_timed && ng && hold > 0) {
             plat_sleep_until_ns(last_shown + (uint64_t)(hold * 1e9));
         }
     }
-#endif
-#ifdef __ANDROID__
-    TexBackend *b_present = fg_real_override ? fg_real_override : vk_fg_npu_sr_apply(b);
 #else
     TexBackend *b_present = b;
+    bool real_deferred = false;
 #endif
-    bool have = vk_frame_begin(black);
-    uint64_t nd = SDL_GetTicksNS() - t0;
-    if (nd > 30000000) {
-        static int warned;
-        if (warned++ < 20) LOG("[vk] acquire blocked %llums\n", (unsigned long long)(nd / 1000000));
-    }
-    if (have) {
-        double dw = g_vk.sc_extent.width, dh = g_vk.sc_extent.height;
-        extern void widescreen_frame_end(uint64_t frame);
-        widescreen_frame_end(total_frames);
-        extern void widescreen_set_factor(float f);
-        extern bool widescreen_allowed(void);
-        // render scale + placement in the window: runtime/nvn/output_scale.c (Video tab "Internal resolution");
-        // no GPU timer here (-1): dynamic resolution goes by the frame time
-        OutScale os;
-        extern void widescreen_set_shape(float f);  // (the window's: the game's cameras widen from the start)
-        widescreen_set_shape((float)((dw / dh) / (16.0 / 9.0)));
-        {
-            static double last_dw, last_dh;
-            if (dw != last_dw || dh != last_dh)
-                LOG("[widescreen] frame %llu: window %.0f x %.0f\n", (unsigned long long)total_frames, dw, dh);
-            last_dw = dw, last_dh = dh;
+    bool have = real_deferred;
+    if (!real_deferred) {
+        have = vk_frame_begin(black);
+        uint64_t nd = SDL_GetTicksNS() - t0;
+        if (nd > 30000000) {
+            static int warned;
+            if (warned++ < 20) LOG("[vk] acquire blocked %llums\n", (unsigned long long)(nd / 1000000));
         }
-        output_scale(dw, dh, widescreen_allowed(), SDL_GetTicksNS() / 1e9, -1, &os);
-        {
-            static double last_shape = -1;
-            if (os.shape != last_shape && getenv("LARECOMP_LOG_ASPECT"))
-                LOG("[widescreen] frame %llu: output shape %.3f (allowed %d), image %.0fx%.0f at %.0f,%.0f\n",
-                    (unsigned long long)total_frames, os.shape, widescreen_allowed(), os.vw, os.vh, os.vx, os.vy);
-            last_shape = os.shape;
+        if (have) {
+            double vx, vy, vw, vh;
+            float pv[8];
+            update_present_layout(&vx, &vy, &vw, &vh, pv);
+            VkCommandBuffer cb = vk_cmd();
+            vk_present_draw(cb, b_present, (float)vx, (float)vy, (float)vw, (float)vh, pv);
+            static long menu_at = -1;
+            if (menu_at < 0) menu_at = getenv("LARECOMP_MENU_AT") ? atol(getenv("LARECOMP_MENU_AT")) : 0;
+            if (menu_at && (long)total_frames + 1 == menu_at) { extern void menu_test_open(void); menu_test_open(); }
+            menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
+            if (frame_stamp_on()) draw_frame_stamp(cb, total_frames);
+            frame_is_game = true;
+            vk_frame_end(mshot);
+            if (shot && getenv("LARECOMP_EXIT_AFTER_SHOT")) { fflush(stderr); _exit(0); }
+        } else {
+            renderer_submit();
         }
-#ifdef __ANDROID__
-        static int matrix_trace = -1;
-        static uint64_t matrix_last;
-        if (matrix_trace < 0) matrix_trace = getenv("LARECOMP_BENCHMARK_CONFIG") != NULL;
-        if (matrix_trace) {
-            uint64_t now = plat_now_ns();
-            if (now - matrix_last >= 2000000000ull) {
-                matrix_last = now;
-                LOG("[matrix-scale] monotonic-ns %llu frame %llu res %d upscale %d aa %d aspect %d render %.0fx%.0f dynamic %.2f\n",
-                    (unsigned long long)now, (unsigned long long)total_frames, g_settings.res_mode,
-                    g_settings.upscaler, g_settings.antialias, g_settings.aspect,
-                    os.sx * 1920.0, os.sy * 1080.0, output_scale_dynamic_factor());
-            }
-        }
-#endif
-        double sx = os.sx, sy = os.sy, vx = os.vx, vy = os.vy, vw = os.vw, vh = os.vh, shape = os.shape;
-        // interiors / dungeons: their 16:9 centre, or the part inside a room wider than one screen
-        extern void widescreen_present_crop(uint64_t, double, float *, double *, double *, double *, double *);
-        float crop[4];  // uv origin and size
-        widescreen_present_crop(total_frames, shape, crop, &vx, &vy, &vw, &vh);
-        // The opener is a complete 16:9 picture. Fit the final image and use its
-        // native layout proportions, including when it bypasses the UI pane path.
-#ifndef LARECOMP_NO_FFMPEG
-        extern bool movie_showing_opening(void);
-        if (shape > 1.001 && movie_showing_opening()) {
-            double fitted = os.vh * (16.0 / 9.0);
-            vx = os.vx + (os.vw - fitted) * 0.5;
-            vw = fitted;
-            crop[0] = crop[1] = 0;
-            crop[2] = crop[3] = 1;
-            shape = 1;
-        }
-#endif
-        widescreen_set_factor((float)shape);
-        renderer_set_scale((float)sx, (float)sy);
-        renderer_set_scene_scale((float)os.scene_sx, (float)os.scene_sy);
-        VkCommandBuffer cb = vk_cmd();
-        float pv[8] = {renderer_origin_lower_left() ? 1.0f : 0.0f, 0, 0, 0, crop[0], crop[1], crop[2], crop[3]};
-        memcpy(g_shot_crop, crop, sizeof crop);
-#ifdef __ANDROID__
-        g_fg_layout[0] = (float)vx, g_fg_layout[1] = (float)vy, g_fg_layout[2] = (float)vw, g_fg_layout[3] = (float)vh;
-        memcpy(g_fg_pv, pv, sizeof pv);  // (the next game frame's generated ones are drawn so: frame generation above)
-#endif
-        vk_present_draw(cb, b_present, (float)vx, (float)vy, (float)vw, (float)vh, pv);
-        static long menu_at = -1;
-        if (menu_at < 0) menu_at = getenv("LARECOMP_MENU_AT") ? atol(getenv("LARECOMP_MENU_AT")) : 0;
-        if (menu_at && (long)total_frames + 1 == menu_at) { extern void menu_test_open(void); menu_test_open(); }
-        menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
-        {   // (diagnosis) LARECOMP_FRAME_STAMP=1: the frame number ([fd] f=) as a row of 32 px blocks at the window's top
-            // left, to match a screen recording's frames to the log: white, 16 bits (LSB first, white = 1), black
-            static int stamp = -1;
-            if (stamp < 0) stamp = getenv("LARECOMP_FRAME_STAMP") && atoi(getenv("LARECOMP_FRAME_STAMP")) != 0;
-            if (stamp) {
-                VkClearAttachment ca[2] = {{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0,
-                                            .clearValue.color.float32 = {1, 1, 1, 1}},
-                                           {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0,
-                                            .clearValue.color.float32 = {0, 0, 0, 1}}};
-                VkClearRect on[18], off[18];
-                int non = 0, noff = 0;
-                for (int i = 0; i < 18; i++) {
-                    bool w = i == 0 ? true : i == 17 ? false : ((total_frames >> (i - 1)) & 1);
-                    VkClearRect r = {.rect = {{i * 32, 0}, {32, 32}}, .baseArrayLayer = 0, .layerCount = 1};
-                    if (w) on[non++] = r; else off[noff++] = r;
-                }
-                if (non) vkCmdClearAttachments(cb, 1, &ca[0], non, on);
-                if (noff) vkCmdClearAttachments(cb, 1, &ca[1], noff, off);
-            }
-        }
-        static long win_shot = -1;
-        if (win_shot < 0) win_shot = getenv("LARECOMP_WINDOW_SHOT") ? atol(getenv("LARECOMP_WINDOW_SHOT")) : 0;
-        bool shot = win_shot && (long)total_frames + 1 == win_shot;
-        const char *mshot = shot ? "build/window.png" : menu_shot_path(total_frames + 1);
-        frame_is_game = true;
-        vk_frame_end(mshot);
-        if (shot && getenv("LARECOMP_EXIT_AFTER_SHOT")) { fflush(stderr); _exit(0); }
-    } else {
-        renderer_submit();
     }
     extern void vk_prof_frame(uint64_t frame, uint64_t present_ns);
-    vk_prof_frame(total_frames, SDL_GetTicksNS() - t0);
+    uint64_t tot_pres_ns = SDL_GetTicksNS() - t0;
+#ifdef __ANDROID__
+    static int fgp_prof = -1;
+    if (fgp_prof < 0) fgp_prof = getenv("LARECOMP_VK_PROF") && atoi(getenv("LARECOMP_VK_PROF")) != 0;
+    if (fgp_prof && fg_gen_presented > 0 && tot_pres_ns > 18000000ull) {
+        static int fgp_log_title = 0, fgp_log_world = 0;
+        int *cnt = total_frames > 600 ? &fgp_log_world : &fgp_log_title;
+        if ((*cnt)++ < 25) {
+            LOG("[fg-stall] f=%llu tot=%.1fms fg=%.1f | g0: wait=%.1f acq=%.1f sub=%.1f pres=%.1f dt=%+.1f | real: wait=%.1f acq=%.1f sub=%.1f pres=%.1f dt=%+.1f | sc=%u r=%.2f dly=%.1f\n",
+                (unsigned long long)total_frames, tot_pres_ns / 1e6, fg_ns / 1e6,
+                g0_wait / 1e6, g0_acq / 1e6, g0_sub / 1e6, g0_pres / 1e6,
+                g0_des ? ((int64_t)g0_des - (int64_t)p_now_before) / 1e6 : 0.0,
+                g_fprof.wait_ns / 1e6, g_fprof.acq_ns / 1e6, g_fprof.sub_ns / 1e6, g_fprof.pres_ns / 1e6,
+                g_fprof.des_ns ? ((int64_t)g_fprof.des_ns - (int64_t)p_now_before) / 1e6 : 0.0,
+                g_vk.sc_count, pt.refresh / 1e6, pt.delay / 1e6);
+        }
+    }
+#endif
+    vk_prof_frame(total_frames, tot_pres_ns);
     frames++;
     total_frames++;
     g_frame_counter++;

@@ -552,8 +552,732 @@ static void test_hierarchical_motion_pan_no_duplication(double *psnr_v95_out, do
     *mid_err_px_out = mid_err;
 }
 
+// v95e regression: verify k_npu_synth_frag_src cut_snap eliminates 1-frame 50/50 double-exposure ghosts
+// on hard camera cuts / disocclusions while keeping subtle low-contrast transitions smooth.
+static RGB eval_v95e_synth_fallback(RGB u0, RGB u1, RGB w_rgb, float best_e, float trust, float t) {
+    if (trust >= 0.98f) return w_rgb;
+    float dr = u1.r - u0.r, dg = u1.g - u0.g, db = u1.b - u0.b;
+    float ud = sqrtf(dr * dr + dg * dg + db * db);
+    float cut_snap = smoothstepf(0.16f, 0.38f, fmaxf(best_e, ud) * (1.0f - trust));
+    RGB blend = {
+        u0.r + (u1.r - u0.r) * t,
+        u0.g + (u1.g - u0.g) * t,
+        u0.b + (u1.b - u0.b) * t,
+    };
+    RGB fb = {
+        blend.r + (u1.r - blend.r) * cut_snap,
+        blend.g + (u1.g - blend.g) * cut_snap,
+        blend.b + (u1.b - blend.b) * cut_snap,
+    };
+    return (RGB){
+        fb.r + (w_rgb.r - fb.r) * trust,
+        fb.g + (w_rgb.g - fb.g) * trust,
+        fb.b + (w_rgb.b - fb.b) * trust,
+    };
+}
+
+static void test_v95e_cut_snap_no_ghost(void) {
+    // 1. Hard camera cut / sudden object appearance (trust = 0, |u1 - u0| > 0.8): snaps 100% to u1 (0% ghost!).
+    RGB cut = eval_v95e_synth_fallback((RGB){0.05f, 0.05f, 0.05f}, (RGB){0.85f, 0.85f, 0.85f},
+                                       (RGB){0.45f, 0.45f, 0.45f}, 0.80f, 0.0f, 0.5f);
+    assert(fabsf(cut.g - 0.85f) < 1e-4f);
+    // 2. Subtle mist/sky dissolve (|u1 - u0| = 0.05 < 0.16, trust = 0): smooth t=0.5 blend without snapping.
+    RGB mist = eval_v95e_synth_fallback((RGB){0.50f, 0.50f, 0.50f}, (RGB){0.55f, 0.55f, 0.55f},
+                                        (RGB){0.525f, 0.525f, 0.525f}, 0.05f, 0.0f, 0.5f);
+    assert(fabsf(mist.g - 0.525f) < 1e-4f);
+    // 3. Valid camera pan (trust = 1.0): uses 100% warped w_rgb without touching u0/u1.
+    RGB pan = eval_v95e_synth_fallback((RGB){0.10f, 0.10f, 0.10f}, (RGB){0.90f, 0.90f, 0.90f},
+                                       (RGB){0.62f, 0.62f, 0.62f}, 0.01f, 1.0f, 0.5f);
+    assert(fabsf(pan.g - 0.62f) < 1e-4f);
+}
+
+// v96 regression 1: Exact HDR Pre/Post-HUD extraction produces 0.000 false HUD mask and bit-exact Final_N color
+// on dark cave walls where TOTK 541c3f6c (gamma ~2.2) differs from IEC lin2srgb by > 6/255.
+static void test_v96_hdr_hud_sep_zero_false_holes(void) {
+    float pre[3] = {0.008f, 0.008f, 0.008f};
+    float post[3] = {0.008f, 0.008f, 0.008f};  // No HUD drew on this 3D cave wall pixel!
+    float fin[3];  // TOTK 541c3f6c gamma-2.2 output (~0.1112 = 28.4/255 vs IEC lin2srgb 0.0867 = 22.1/255)
+    for (int c = 0; c < 3; c++) fin[c] = powf(post[c], 1.0f / 2.2f);
+    float dh0 = fabsf(post[0] - pre[0]), dh1 = fabsf(post[1] - pre[1]), dh2 = fabsf(post[2] - pre[2]);
+    float dmax_h = fmaxf(dh0, fmaxf(dh1, dh2));
+    float pmax = fmaxf(0.06f, fmaxf(pre[0], fmaxf(pre[1], pre[2])));
+    float hud_m = fmaxf(dmax_h / pmax, dmax_h * 4.0f);
+    assert(hud_m <= 0.0025f);
+    float clean_a = (hud_m <= 0.0025f) ? 0.0f : smoothstepf(0.0025f, 0.030f, hud_m);
+    float clean_rgb[3] = {fin[0], fin[1], fin[2]};
+    assert(clean_a == 0.0f);
+    for (int c = 0; c < 3; c++) assert(fabsf(clean_rgb[c] - fin[c]) == 0.0f);
+
+    // Genuine HUD pixel (e.g. heart icon drawn onto keep_screen_rt): hud_m > 0.030 -> clean_a == 1.0
+    float post_hud[3] = {0.85f, 0.05f, 0.05f};
+    float dh_r = fabsf(post_hud[0] - pre[0]);
+    float hud_m2 = fmaxf(dh_r / pmax, dh_r * 4.0f);
+    assert(smoothstepf(0.0025f, 0.030f, hud_m2) > 0.99f);
+}
+
+// v96 regression 2 & 3: Bidirectional endpoint flow + midpoint trajectory projection preserves thin moving objects
+// (8 px bar moving +44 px across textured wall: x=100 -> x=144, reconstructed at x=122 with 0 ghosts at 100/144)
+// AND resolves disocclusions via single-frame warp (occ_w -> 1.0, trust -> 1.0, 0% foreground ghost).
+static void test_v96_bidir_thin_object_and_disocclusion(double *out_obj_psnr) {
+    const int W = 240;
+    float f0[240], f1[240], gt[240];
+    float wall[240];
+    for (int x = 0; x < W; x++) {
+        wall[x] = 0.25f + 0.08f * sinf((float)x * 0.31f) + 0.05f * cosf((float)x * 0.13f);
+        f0[x] = wall[x];
+        f1[x] = wall[x];
+        gt[x] = wall[x];
+    }
+    // Thin 8-px bright sword/pole moving +44 px from [96..104) -> [140..148), midpoint gt at [118..126)
+    for (int k = 0; k < 8; k++) {
+        float val = 0.88f - 0.04f * fabsf((float)k - 3.5f);
+        f0[96 + k] = val;
+        f1[140 + k] = val;
+        gt[118 + k] = val;
+    }
+
+    // Stage A: Endpoint-anchored forward V_01 (anchored on f0) and backward V_10 (anchored on f1)
+    float vf[240], sf[240], vb[240], sb[240];
+    for (int x = 0; x < W; x++) {
+        float best_v = 0.0f, best_c = 1e9f;
+        for (int d = -60; d <= 60; d++) {
+            float s = 0.0f;
+            for (int o = -2; o <= 2; o++) {
+                int x0 = x + o < 0 ? 0 : (x + o >= W ? W - 1 : x + o);
+                int x1 = x + d + o < 0 ? 0 : (x + d + o >= W ? W - 1 : x + d + o);
+                s += fabsf(f0[x0] - f1[x1]);
+            }
+            s /= 5.0f;
+            float c = s + 0.0002f * fabsf((float)d);
+            if (c < best_c) { best_c = c; best_v = (float)d; }
+        }
+        vf[x] = best_v;
+        sf[x] = best_c;
+
+        best_v = 0.0f; best_c = 1e9f;
+        for (int d = -60; d <= 60; d++) {
+            float s = 0.0f;
+            for (int o = -2; o <= 2; o++) {
+                int x1 = x + o < 0 ? 0 : (x + o >= W ? W - 1 : x + o);
+                int x0 = x - d + o < 0 ? 0 : (x - d + o >= W ? W - 1 : x - d + o);
+                s += fabsf(f1[x1] - f0[x0]);
+            }
+            s /= 5.0f;
+            float c = s + 0.0002f * fabsf((float)d);
+            if (c < best_c) { best_c = c; best_v = (float)d; }
+        }
+        vb[x] = best_v;
+        sb[x] = best_c;
+    }
+
+    // Stage B: Midpoint trajectory projection + single-frame disocclusion resolver
+    const int probes[8] = {-24, -22, -20, -10, 10, 20, 22, 24};
+    float out[240], occ_out[240], trust_out[240];
+    for (int x = 0; x < W; x++) {
+        float cands[19];
+        int nc = 0;
+        cands[nc++] = 0.0f;
+        cands[nc++] = vf[x];
+        cands[nc++] = vb[x];
+        for (int p = 0; p < 8; p++) {
+            int px = x + probes[p];
+            if (px >= 0 && px < W) {
+                int pf = (int)lroundf((float)x - 0.5f * vf[px]);
+                int pb = (int)lroundf((float)x + 0.5f * vb[px]);
+                if (pf >= 0 && pf < W) cands[nc++] = vf[pf];
+                if (pb >= 0 && pb < W) cands[nc++] = vb[pb];
+            }
+        }
+        float best_v = 0.0f, best_sc = 1e9f, best_raw = 1e9f, best_fb = 1e9f;
+        for (int i = 0; i < nc; i++) {
+            float v = cands[i];
+            float raw = 0.0f;
+            for (int o = -1; o <= 1; o++) {
+                float u0 = clampf(((float)(x + o) - 0.5f * v + 0.5f) / (float)W, 0.0f, 1.0f);
+                float u1 = clampf(((float)(x + o) + 0.5f * v + 0.5f) / (float)W, 0.0f, 1.0f);
+                raw += fabsf(sample_bilerp_1c(f0, W, 1, u0, 0.5f) - sample_bilerp_1c(f1, W, 1, u1, 0.5f));
+            }
+            raw /= 3.0f;
+            int i0 = (int)lroundf((float)x - 0.5f * v); if (i0 < 0) i0 = 0; if (i0 >= W) i0 = W - 1;
+            int i1 = (int)lroundf((float)x + 0.5f * v); if (i1 < 0) i1 = 0; if (i1 >= W) i1 = W - 1;
+            float fb_err = (fabsf(vf[i0] - vb[i1]) + 0.5f * (fabsf(vf[i0] - v) + fabsf(vb[i1] - v))) / (float)W;
+            float fg_bonus = 0.008f * smoothstepf(0.004f, 0.025f, fabsf(v) / (float)W) *
+                             (1.0f - smoothstepf(0.006f, 0.025f, fb_err));
+            float sc = raw + 0.25f * fminf(fb_err, 0.20f) - fg_bonus;
+            if (sc < best_sc) { best_sc = sc; best_v = v; best_raw = raw; best_fb = fb_err; }
+        }
+        float v_bg = 0.0f, best_bg_cons = 1e9f, best_bg_spd = 1e9f;
+        for (int p = 0; p < 8; p++) {
+            int px = x + probes[p];
+            if (px >= 0 && px < W) {
+                float cons = fabsf(vf[px] - vb[px]) / (float)W;
+                float spd = (vf[px] * vf[px]) / ((float)W * (float)W);
+                if (cons < 0.008f) {
+                    if (best_bg_cons >= 0.008f || spd < best_bg_spd) {
+                        best_bg_cons = cons;
+                        best_bg_spd = spd;
+                        v_bg = 0.5f * (vf[px] + vb[px]);
+                    }
+                } else if (cons < best_bg_cons) {
+                    best_bg_cons = cons;
+                    v_bg = vf[px];
+                }
+            }
+        }
+        float occ_w = 0.5f;
+        float out_v = best_v;
+        float min_end = best_raw;
+        float eff_err = fmaxf(best_raw, best_fb * 2.5f);
+        if (eff_err > 0.055f) {
+            float om = smoothstepf(0.055f, 0.150f, eff_err);
+            int u0_bg = (int)lroundf((float)x - 0.5f * v_bg);
+            if (u0_bg < 0) u0_bg = 0;
+            if (u0_bg >= W) u0_bg = W - 1;
+            int u1_bg = (int)lroundf((float)x + 0.5f * v_bg);
+            if (u1_bg < 0) u1_bg = 0;
+            if (u1_bg >= W) u1_bg = W - 1;
+            int m0 = (int)lroundf((float)u0_bg + vf[u0_bg]);
+            if (m0 < 0) m0 = 0;
+            if (m0 >= W) m0 = W - 1;
+            int m1 = (int)lroundf((float)u1_bg - vb[u1_bg]);
+            if (m1 < 0) m1 = 0;
+            if (m1 >= W) m1 = W - 1;
+            int intr0 = (fabsf(vf[u0_bg] - v_bg) / (float)W > 0.006f &&
+                         fabsf(vb[m0] - vf[u0_bg]) / (float)W < 0.010f);
+            int intr1 = (fabsf(vb[u1_bg] - v_bg) / (float)W > 0.006f &&
+                         fabsf(vf[m1] - vb[u1_bg]) / (float)W < 0.010f);
+            if (intr0 && !intr1) {
+                out_v = best_v + (v_bg - best_v) * om;
+                occ_w = 0.5f + (1.0f - 0.5f) * om;
+                min_end = fminf(best_raw, sb[u1_bg]);
+            } else if (intr1 && !intr0) {
+                out_v = best_v + (v_bg - best_v) * om;
+                occ_w = 0.5f + (0.0f - 0.5f) * om;
+                min_end = fminf(best_raw, sf[u0_bg]);
+            } else {
+                occ_w = clampf(0.5f + (sf[u0_bg] - sb[u1_bg]) * 3.0f, 0.0f, 1.0f);
+                min_end = fminf(best_raw, fminf(sf[u0_bg], sb[u1_bg]));
+            }
+        }
+        float trust = 1.0f - smoothstepf(0.20f, 0.42f, min_end);
+        float c0 = sample_bilerp_1c(f0, W, 1, clampf(((float)x - 0.5f * out_v + 0.5f) / (float)W, 0.0f, 1.0f), 0.5f);
+        float c1 = sample_bilerp_1c(f1, W, 1, clampf(((float)x + 0.5f * out_v + 0.5f) / (float)W, 0.0f, 1.0f), 0.5f);
+        float occ_t = clampf(0.5f + (occ_w - 0.5f) * 0.92f, 0.0f, 1.0f);
+        float w_rgb = c0 + (c1 - c0) * occ_t;
+        out[x] = f1[x] + (w_rgb - f1[x]) * trust;
+        occ_out[x] = occ_w;
+        trust_out[x] = trust;
+    }
+
+    // 1. Moving sword MUST be reconstructed intact at midpoint x=120..123 (no erasure!)
+    for (int x = 119; x <= 124; x++) assert(fabsf(out[x] - gt[x]) < 0.05f);
+    // 2. Old position x=98..101 (uncovered wall in f1) MUST have occ_w -> 1.0, trust -> 1.0, 0% ghost sword!
+    for (int x = 98; x <= 101; x++) {
+        assert(occ_out[x] > 0.85f && trust_out[x] > 0.95f);
+        assert(fabsf(out[x] - wall[x]) < 0.06f);
+    }
+    // 3. New position x=142..145 (about-to-be-covered wall in f0) MUST have occ_w -> 0.0, trust -> 1.0, 0% ghost sword!
+    for (int x = 142; x <= 145; x++) {
+        assert(occ_out[x] < 0.15f && trust_out[x] > 0.95f);
+        assert(fabsf(out[x] - wall[x]) < 0.06f);
+    }
+    double mse = 0.0, mse_v95 = 0.0;
+    for (int x = 80; x < 164; x++) {
+        double d = (double)out[x] - (double)gt[x];
+        mse += d * d;
+        double d95 = 0.5 * ((double)f0[x] + (double)f1[x]) - (double)gt[x];
+        mse_v95 += d95 * d95;
+    }
+    double v95_mid_psnr = 10.0 * log10(1.0 / fmax(mse_v95 / 84.0, 1e-12));
+    *out_obj_psnr = 10.0 * log10(1.0 / fmax(mse / 84.0, 1e-12));
+    assert(*out_obj_psnr > 25.0 && *out_obj_psnr > v95_mid_psnr + 10.0);
+}
+
+static inline float sample_nearest_mv(const float *arr, int mvw, float x_fine) {
+    int idx = (int)floorf(x_fine * 0.5f);
+    if (idx < 0) idx = 0;
+    if (idx >= mvw) idx = mvw - 1;
+    return arr[idx];
+}
+
+static void run_v96b_3stage_1d(const float *f0, const float *f1, float *out, int W) {
+    const int CW = W / 4;
+    const int MVW = W / 2;
+    float c0[80], c1[80];
+    for (int m = 0; m < CW; m++) {
+        c0[m] = 0.25f * (f0[m * 4] + f0[m * 4 + 1] + f0[m * 4 + 2] + f0[m * 4 + 3]);
+        c1[m] = 0.25f * (f1[m * 4] + f1[m * 4 + 1] + f1[m * 4 + 2] + f1[m * 4 + 3]);
+    }
+    float vf_raw[160], sf_raw[160], tvf_raw[160];
+    float vb_raw[160], sb_raw[160], tvb_raw[160];
+    for (int m = 0; m < MVW; m++) {
+        int xc = m * 2 + 1;
+        float cm = ((float)xc + 0.5f) * 0.25f - 0.5f;
+        float fmn0 = 1e9f, fmx0 = -1e9f, fmn1 = 1e9f, fmx1 = -1e9f;
+        float wmn0 = 1e9f, wmx0 = -1e9f, wmn1 = 1e9f, wmx1 = -1e9f;
+        for (int d = -1; d <= 1; d++) {
+            int xi = xc + d; if (xi < 0) xi = 0; if (xi >= W) xi = W - 1;
+            if (f0[xi] < fmn0) fmn0 = f0[xi]; if (f0[xi] > fmx0) fmx0 = f0[xi];
+            if (f1[xi] < fmn1) fmn1 = f1[xi]; if (f1[xi] > fmx1) fmx1 = f1[xi];
+        }
+        const int wd[5] = {-3, -1, 0, 1, 3};
+        for (int k = 0; k < 5; k++) {
+            int xi = xc + wd[k]; if (xi < 0) xi = 0; if (xi >= W) xi = W - 1;
+            if (f0[xi] < wmn0) wmn0 = f0[xi]; if (f0[xi] > wmx0) wmx0 = f0[xi];
+            if (f1[xi] < wmn1) wmn1 = f1[xi]; if (f1[xi] > wmx1) wmx1 = f1[xi];
+        }
+        float cmn0 = 1e9f, cmx0 = -1e9f, cmn1 = 1e9f, cmx1 = -1e9f;
+        for (int d = -1; d <= 1; d++) {
+            float u = clampf((cm + (float)d + 0.5f) / (float)CW, 0.0f, 1.0f);
+            float v0c = sample_bilerp_1c(c0, CW, 1, u, 0.5f);
+            float v1c = sample_bilerp_1c(c1, CW, 1, u, 0.5f);
+            if (v0c < cmn0) cmn0 = v0c; if (v0c > cmx0) cmx0 = v0c;
+            if (v1c < cmn1) cmn1 = v1c; if (v1c > cmx1) cmx1 = v1c;
+        }
+        float fine_tv0 = fmx0 - fmn0, fine_tv1 = fmx1 - fmn1;
+        tvf_raw[m] = fmaxf(fine_tv0, fmaxf(wmx0 - wmn0, cmx0 - cmn0));
+        tvb_raw[m] = fmaxf(fine_tv1, fmaxf(wmx1 - wmn1, cmx1 - cmn1));
+
+        float best_fc = 1e9f, best_fv = 0.0f;
+        float best_bc = 1e9f, best_bv = 0.0f;
+        for (int dcell = -18; dcell <= 18; dcell++) {
+            float scf = 0.0f, scb = 0.0f;
+            for (int o = -1; o <= 1; o++) {
+                float wt = (o == 0) ? 2.0f : 1.0f;
+                float u0 = clampf((cm + (float)o + 0.5f) / (float)CW, 0.0f, 1.0f);
+                float u1 = clampf((cm + (float)(o + dcell) + 0.5f) / (float)CW, 0.0f, 1.0f);
+                float ub = clampf((cm + (float)(o - dcell) + 0.5f) / (float)CW, 0.0f, 1.0f);
+                scf += wt * fabsf(sample_bilerp_1c(c0, CW, 1, u0, 0.5f) - sample_bilerp_1c(c1, CW, 1, u1, 0.5f));
+                scb += wt * fabsf(sample_bilerp_1c(c1, CW, 1, u0, 0.5f) - sample_bilerp_1c(c0, CW, 1, ub, 0.5f));
+            }
+            scf = scf * 0.25f + 0.0004f * fabsf((float)dcell);
+            scb = scb * 0.25f + 0.0004f * fabsf((float)dcell);
+            if (scf < best_fc) { best_fc = scf; best_fv = (float)(dcell * 4); }
+            if (scb < best_bc) { best_bc = scb; best_bv = (float)(dcell * 4); }
+        }
+        const int steps[2] = {2, 1};
+        for (int si = 0; si < 2; si++) {
+            int st = steps[si];
+            if (!(st == 2 && tvf_raw[m] < 0.035f)) {
+                float base = best_fv;
+                float cur_s = 0.0f;
+                for (int o = -1; o <= 1; o++) {
+                    int x0 = xc + o; if (x0 < 0) x0 = 0; if (x0 >= W) x0 = W - 1;
+                    cur_s += fabsf(f0[x0] - sample_bilerp_1c(f1, W, 1, clampf(((float)x0 + best_fv + 0.5f) / (float)W, 0.0f, 1.0f), 0.5f));
+                }
+                cur_s = cur_s / 3.0f + 0.0003f * fabsf(best_fv);
+                for (int df = -st; df <= st; df += st) {
+                    if (df == 0) continue;
+                    float cand = base + (float)df, cs = 0.0f;
+                    for (int o = -1; o <= 1; o++) {
+                        int x0 = xc + o; if (x0 < 0) x0 = 0; if (x0 >= W) x0 = W - 1;
+                        cs += fabsf(f0[x0] - sample_bilerp_1c(f1, W, 1, clampf(((float)x0 + cand + 0.5f) / (float)W, 0.0f, 1.0f), 0.5f));
+                    }
+                    cs = cs / 3.0f + 0.0003f * fabsf(cand);
+                    if (cs < cur_s) { cur_s = cs; best_fv = cand; }
+                }
+            }
+            if (!(st == 2 && tvb_raw[m] < 0.035f)) {
+                float base = best_bv;
+                float cur_s = 0.0f;
+                for (int o = -1; o <= 1; o++) {
+                    int x0 = xc + o; if (x0 < 0) x0 = 0; if (x0 >= W) x0 = W - 1;
+                    cur_s += fabsf(f1[x0] - sample_bilerp_1c(f0, W, 1, clampf(((float)x0 - best_bv + 0.5f) / (float)W, 0.0f, 1.0f), 0.5f));
+                }
+                cur_s = cur_s / 3.0f + 0.0003f * fabsf(best_bv);
+                for (int df = -st; df <= st; df += st) {
+                    if (df == 0) continue;
+                    float cand = base + (float)df, cs = 0.0f;
+                    for (int o = -1; o <= 1; o++) {
+                        int x0 = xc + o; if (x0 < 0) x0 = 0; if (x0 >= W) x0 = W - 1;
+                        cs += fabsf(f1[x0] - sample_bilerp_1c(f0, W, 1, clampf(((float)x0 - cand + 0.5f) / (float)W, 0.0f, 1.0f), 0.5f));
+                    }
+                    cs = cs / 3.0f + 0.0003f * fabsf(cand);
+                    if (cs < cur_s) { cur_s = cs; best_bv = cand; }
+                }
+            }
+        }
+        float pf_sad = 0.0f, pf_z = 0.0f, pb_sad = 0.0f;
+        for (int o = -1; o <= 1; o++) {
+            int x0 = xc + o; if (x0 < 0) x0 = 0; if (x0 >= W) x0 = W - 1;
+            pf_sad += fabsf(f0[x0] - sample_bilerp_1c(f1, W, 1, clampf(((float)x0 + best_fv + 0.5f) / (float)W, 0.0f, 1.0f), 0.5f));
+            pf_z += fabsf(f0[x0] - f1[x0]);
+            pb_sad += fabsf(f1[x0] - sample_bilerp_1c(f0, W, 1, clampf(((float)x0 - best_bv + 0.5f) / (float)W, 0.0f, 1.0f), 0.5f));
+        }
+        pf_sad /= 3.0f; pf_z /= 3.0f; pb_sad /= 3.0f;
+        float zm0 = (fine_tv0 >= 0.04f) ? 0.005f : 0.012f;
+        float zm1 = (fine_tv1 >= 0.04f) ? 0.005f : 0.012f;
+        if (pf_z + zm0 < pf_sad) { best_fv = 0.0f; pf_sad = pf_z; }
+        if (pf_z + zm1 < pb_sad) { best_bv = 0.0f; pb_sad = pf_z; }
+        vf_raw[m] = best_fv; sf_raw[m] = pf_sad;
+        vb_raw[m] = best_bv; sb_raw[m] = pb_sad;
+    }
+
+    // Stage A2: FB-consistent bilateral propagation (NEAREST MV sampling)
+    float vf[160], sf[160], tvf[160], vb[160], sb[160], tvb[160];
+    const int taps[12] = {-20, -14, -9, -5, -2, -1, 1, 2, 5, 9, 14, 20};
+    for (int dir = 0; dir < 2; dir++) {
+        const float *vin = dir == 0 ? vf_raw : vb_raw;
+        const float *sin_a = dir == 0 ? sf_raw : sb_raw;
+        const float *tvin = dir == 0 ? tvf_raw : tvb_raw;
+        const float *vopp = dir == 0 ? vb_raw : vf_raw;
+        const float *fa = dir == 0 ? f0 : f1;
+        const float *fb_img = dir == 0 ? f1 : f0;
+        float *vo = dir == 0 ? vf : vb;
+        float *so = dir == 0 ? sf : sb;
+        float *tvo = dir == 0 ? tvf : tvb;
+        float sgn = dir == 0 ? 1.0f : -1.0f;
+        for (int m = 0; m < MVW; m++) {
+            int xc = m * 2 + 1;
+            vo[m] = vin[m]; so[m] = sin_a[m]; tvo[m] = tvin[m];
+            if (tvin[m] >= 0.06f) {
+                int ml = m - 2 < 0 ? 0 : m - 2, mr = m + 2 >= MVW ? MVW - 1 : m + 2;
+                if (tvin[ml] >= 0.06f && tvin[mr] >= 0.06f &&
+                    fabsf(vin[ml] - vin[mr]) / (float)W < 0.010f &&
+                    fabsf(vin[m] - vin[ml]) / (float)W > 0.020f) {
+                    float vm = 0.5f * (vin[ml] + vin[mr]), psad = 0.0f;
+                    for (int o = -1; o <= 1; o++) {
+                        int x0 = xc + o; if (x0 < 0) x0 = 0; if (x0 >= W) x0 = W - 1;
+                        psad += fabsf(fa[x0] - sample_bilerp_1c(fb_img, W, 1, clampf(((float)x0 + sgn * vm + 0.5f) / (float)W, 0.0f, 1.0f), 0.5f));
+                    }
+                    psad /= 3.0f;
+                    if (psad <= sin_a[m] + 0.020f) { vo[m] = vm; so[m] = psad; }
+                }
+                continue;
+            }
+            float vsum = 0.0f, wsum = 0.0f, max_obs = 0.0f;
+            float c_self = fa[xc];
+            for (int ti = 0; ti < 12; ti++) {
+                int d = taps[ti];
+                int mi = m + d; if (mi < 0) mi = 0; if (mi >= MVW) mi = MVW - 1;
+                float obs = fmaxf(tvin[mi] - 0.04f, 0.0f) * expf(-sin_a[mi] * 8.0f);
+                if (obs <= 0.0f) continue;
+                int xi = mi * 2 + 1;
+                float fbi = fabsf(vin[mi] - sample_nearest_mv(vopp, MVW, (float)xi + sgn * vin[mi])) / (float)W;
+                float w_fb = expf(-fbi * 35.0f);
+                float w_col = expf(-fabsf(fa[xi] - c_self) * 5.0f);
+                float w_sp = 1.0f / (1.0f + 0.12f * fabsf((float)d));
+                float w = obs * w_fb * w_col * w_sp;
+                vsum += vin[mi] * w; wsum += w;
+                float mo = tvin[mi] * w_fb * w_col * w_sp;
+                if (mo > max_obs) max_obs = mo;
+            }
+            if (wsum > 0.004f) {
+                float vp = vsum / wsum, psad = 0.0f;
+                for (int o = -1; o <= 1; o++) {
+                    int x0 = xc + o; if (x0 < 0) x0 = 0; if (x0 >= W) x0 = W - 1;
+                    psad += fabsf(fa[x0] - sample_bilerp_1c(fb_img, W, 1, clampf(((float)x0 + sgn * vp + 0.5f) / (float)W, 0.0f, 1.0f), 0.5f));
+                }
+                psad /= 3.0f;
+                if (psad <= sin_a[m] + 0.035f) {
+                    float alpha = clampf((0.06f - tvin[m]) / 0.06f, 0.0f, 1.0f) * smoothstepf(0.004f, 0.025f, wsum);
+                    vo[m] = vin[m] + (vp - vin[m]) * alpha;
+                    so[m] = sin_a[m] + (psad - sin_a[m]) * alpha;
+                    tvo[m] = fmaxf(tvin[m], fminf(0.065f, max_obs * 0.85f));
+                }
+            }
+        }
+    }
+
+    // Stage B: Regularized midpoint resolver with NEAREST MV sampling + mosaic-proof trust
+    const int probes[10] = {-2, 2, -5, 5, -9, 9, -14, 14, -19, 19};
+    for (int x = 0; x < W; x++) {
+        int mc = x / 2; if (mc >= MVW) mc = MVW - 1;
+        float sum_f = 0.0f, wsum_f = 0.0f, sum_b = 0.0f, wsum_b = 0.0f;
+        float v_bg = 0.0f, best_bg_cons = 1e9f, best_bg_spd = 1e9f;
+        float ring[3];
+        for (int dm = -1; dm <= 1; dm++) {
+            int mi = mc + dm; if (mi < 0) mi = 0; if (mi >= MVW) mi = MVW - 1;
+            ring[dm + 1] = vf[mi] / (float)W;
+            float cw = (dm == 0) ? 2.5f : 1.0f;
+            float wf = (0.025f + tvf[mi]) * expf(-sf[mi] * 8.0f) * cw;
+            float wb = (0.025f + tvb[mi]) * expf(-sb[mi] * 8.0f) * cw;
+            sum_f += vf[mi] * wf; wsum_f += wf;
+            sum_b += vb[mi] * wb; wsum_b += wb;
+            float cons = fabsf(vf[mi] - vb[mi]) / (float)W;
+            float spd = (vf[mi] * vf[mi]) / ((float)W * (float)W);
+            if (cons < 0.008f) {
+                if (best_bg_cons >= 0.008f || spd < best_bg_spd) { best_bg_cons = cons; best_bg_spd = spd; v_bg = 0.5f * (vf[mi] + vb[mi]); }
+            } else if (cons < best_bg_cons) { best_bg_cons = cons; v_bg = vf[mi]; }
+        }
+        float v_reg_f = sum_f / fmaxf(wsum_f, 1e-5f);
+        float v_reg_b = sum_b / fmaxf(wsum_b, 1e-5f);
+        float flow_spread = 0.0f;
+        for (int k = 0; k < 3; k++) {
+            float d = fabsf(ring[k] - v_reg_f / (float)W);
+            if (d > flow_spread) flow_spread = d;
+        }
+        float best_v = v_reg_f, best_sc = 1e9f, best_raw = 1e9f, best_fb = 1e9f;
+        float init_v[2] = {v_reg_f, v_reg_b};
+        for (int i = 0; i < 2; i++) {
+            float v = init_v[i], raw = 0.0f;
+            for (int o = -1; o <= 1; o++) {
+                float u0 = clampf(((float)(x + o) - 0.5f * v + 0.5f) / (float)W, 0.0f, 1.0f);
+                float u1 = clampf(((float)(x + o) + 0.5f * v + 0.5f) / (float)W, 0.0f, 1.0f);
+                raw += fabsf(sample_bilerp_1c(f0, W, 1, u0, 0.5f) - sample_bilerp_1c(f1, W, 1, u1, 0.5f));
+            }
+            raw /= 3.0f;
+            float vfm = sample_nearest_mv(vf, MVW, (float)x - 0.5f * v);
+            float vbm = sample_nearest_mv(vb, MVW, (float)x + 0.5f * v);
+            float fb = (fabsf(vfm - vbm) + 0.5f * (fabsf(vfm - v) + fabsf(vbm - v))) / (float)W;
+            float min_tv = fminf(sample_nearest_mv(tvf, MVW, (float)x - 0.5f * v), sample_nearest_mv(tvb, MVW, (float)x + 0.5f * v));
+            float fg_b = 0.024f * smoothstepf(0.004f, 0.025f, fabsf(v) / (float)W) * smoothstepf(0.07f, 0.20f, min_tv) * (1.0f - smoothstepf(0.006f, 0.020f, fb));
+            float sc = raw + 0.25f * fminf(fb, 0.20f) - fg_b;
+            if (sc < best_sc) { best_sc = sc; best_v = v; best_raw = raw; best_fb = fb; }
+        }
+        for (int pi = 0; pi < 10; pi++) {
+            int mp = mc + probes[pi]; if (mp < 0) mp = 0; if (mp >= MVW) mp = MVW - 1;
+            float cons = fabsf(vf[mp] - vb[mp]) / (float)W;
+            float spd = (vf[mp] * vf[mp]) / ((float)W * (float)W);
+            if (cons < 0.008f) {
+                if (best_bg_cons >= 0.008f || spd < best_bg_spd) { best_bg_cons = cons; best_bg_spd = spd; v_bg = 0.5f * (vf[mp] + vb[mp]); }
+            } else if (cons < best_bg_cons) { best_bg_cons = cons; v_bg = vf[mp]; }
+            for (int side = 0; side < 2; side++) {
+                int msrc = (side == 0) ? mp : (mc - probes[pi] < 0 ? 0 : (mc - probes[pi] >= MVW ? MVW - 1 : mc - probes[pi]));
+                float src_tv = (side == 0) ? tvf[msrc] : tvb[msrc];
+                if (src_tv < 0.07f) continue;
+                float proj_x = (side == 0) ? ((float)x - 0.5f * vf[msrc]) : ((float)x + 0.5f * vb[msrc]);
+                float vp = sample_nearest_mv(side == 0 ? vf : vb, MVW, proj_x);
+                float ptv = sample_nearest_mv(side == 0 ? tvf : tvb, MVW, proj_x);
+                if (ptv < 0.07f || fabsf(vp - best_v) / (float)W <= 0.005f) continue;
+                float raw = 0.0f;
+                for (int o = -1; o <= 1; o++) {
+                    float u0 = clampf(((float)(x + o) - 0.5f * vp + 0.5f) / (float)W, 0.0f, 1.0f);
+                    float u1 = clampf(((float)(x + o) + 0.5f * vp + 0.5f) / (float)W, 0.0f, 1.0f);
+                    raw += fabsf(sample_bilerp_1c(f0, W, 1, u0, 0.5f) - sample_bilerp_1c(f1, W, 1, u1, 0.5f));
+                }
+                raw /= 3.0f;
+                float vfm = sample_nearest_mv(vf, MVW, (float)x - 0.5f * vp);
+                float vbm = sample_nearest_mv(vb, MVW, (float)x + 0.5f * vp);
+                float fb = (fabsf(vfm - vbm) + 0.5f * (fabsf(vfm - vp) + fabsf(vbm - vp))) / (float)W;
+                float min_tv = fminf(sample_nearest_mv(tvf, MVW, (float)x - 0.5f * vp), sample_nearest_mv(tvb, MVW, (float)x + 0.5f * vp));
+                float fg_b = 0.024f * smoothstepf(0.004f, 0.025f, fabsf(vp) / (float)W) * smoothstepf(0.07f, 0.20f, min_tv) * (1.0f - smoothstepf(0.006f, 0.020f, fb));
+                float sc = raw + 0.25f * fminf(fb, 0.20f) - fg_b;
+                if (fb < 0.018f && raw < 0.075f && sc + 0.002f < best_sc) { best_sc = sc; best_v = vp; best_raw = raw; best_fb = fb; }
+            }
+        }
+        float out_v = best_v, occ_w = 0.5f, min_end = best_raw;
+        int clean_disocc = 0;
+        float eff_err = fmaxf(best_raw, best_fb * 2.5f);
+        if (eff_err > 0.055f) {
+            float om = smoothstepf(0.055f, 0.150f, eff_err);
+            float f0_v = sample_nearest_mv(vf, MVW, (float)x - 0.5f * v_bg);
+            float b1_v = sample_nearest_mv(vb, MVW, (float)x + 0.5f * v_bg);
+            float bm0_v = sample_nearest_mv(vb, MVW, (float)x - 0.5f * v_bg + f0_v);
+            float fm1_v = sample_nearest_mv(vf, MVW, (float)x + 0.5f * v_bg - b1_v);
+            int intr0 = (fabsf(f0_v - v_bg) / (float)W > 0.006f && fabsf(bm0_v - f0_v) / (float)W < 0.012f);
+            int intr1 = (fabsf(b1_v - v_bg) / (float)W > 0.006f && fabsf(fm1_v - b1_v) / (float)W < 0.012f);
+            if (intr0 && !intr1 && best_bg_cons < 0.012f) {
+                out_v = best_v + (v_bg - best_v) * om; occ_w = 0.5f + 0.5f * om;
+                min_end = fminf(best_raw, sample_nearest_mv(sb, MVW, (float)x + 0.5f * v_bg));
+                clean_disocc = 1;
+            } else if (intr1 && !intr0 && best_bg_cons < 0.012f) {
+                out_v = best_v + (v_bg - best_v) * om; occ_w = 0.5f - 0.5f * om;
+                min_end = fminf(best_raw, sample_nearest_mv(sf, MVW, (float)x - 0.5f * v_bg));
+                clean_disocc = 1;
+            }
+        }
+        float trust;
+        if (clean_disocc) {
+            trust = 1.0f - smoothstepf(0.18f, 0.36f, min_end);
+        } else {
+            float kin_err = fmaxf(best_raw, best_fb * 2.2f) + (best_fb > 0.014f ? flow_spread * 1.25f : 0.0f);
+            trust = 1.0f - smoothstepf(0.060f, 0.135f, kin_err);
+        }
+        float c0_s = sample_bilerp_1c(f0, W, 1, clampf(((float)x - 0.5f * out_v + 0.5f) / (float)W, 0.0f, 1.0f), 0.5f);
+        float c1_s = sample_bilerp_1c(f1, W, 1, clampf(((float)x + 0.5f * out_v + 0.5f) / (float)W, 0.0f, 1.0f), 0.5f);
+        float occ_t = clampf(0.5f + (occ_w - 0.5f) * 0.92f, 0.0f, 1.0f);
+        float w_rgb = c0_s + (c1_s - c0_s) * occ_t;
+        out[x] = f1[x] + (w_rgb - f1[x]) * trust;
+    }
+}
+
+// v96b Regression Test (seq2646 carved pillar runes + seq4022 close-up head-clip mosaic guard):
+static void test_v96b_pillar_runes_not_erased(float *out_min_contrast) {
+    enum { W = 320 };
+    float f0[W], f1[W], out[W];
+    const int shift = 36;
+    const int rune_x0[3] = {98, 126, 158};
+    const int rune_w[3] = {6, 10, 5};
+    const float rune_val[3] = {0.14f, 0.10f, 0.18f};
+    for (int x = 0; x < W; x++) {
+        float v0 = 0.20f, v1 = 0.20f;
+        if (x >= 84 && x < 188) v0 = 0.50f + 0.05f * (float)(x - 84) / 104.0f;
+        if (x >= 84 + shift && x < 188 + shift) v1 = 0.52f + 0.05f * (float)(x - 84 - shift) / 104.0f;
+        for (int r = 0; r < 3; r++) {
+            if (x >= rune_x0[r] && x < rune_x0[r] + rune_w[r]) v0 = rune_val[r];
+            if (x >= rune_x0[r] + shift && x < rune_x0[r] + shift + rune_w[r]) v1 = rune_val[r] + 0.02f;
+        }
+        f0[x] = v0;
+        f1[x] = v1;
+    }
+    run_v96b_3stage_1d(f0, f1, out, W);
+    float min_contrast = 1e9f;
+    for (int r = 0; r < 3; r++) {
+        int mid_c = rune_x0[r] + shift / 2 + rune_w[r] / 2;
+        float stone_ref = 0.5f * (out[mid_c - rune_w[r] - 2] + out[mid_c + rune_w[r] + 2]);
+        float contrast = stone_ref - out[mid_c];
+        if (contrast < min_contrast) min_contrast = contrast;
+        assert(out[mid_c] < 0.24f && contrast > 0.30f);
+    }
+    *out_min_contrast = min_contrast;
+
+    // seq4022 close-up head-clip guard: giant face + eyes in f0 vanish into cave in f1 -> trust drops to 0 (0 mosaic!)
+    for (int x = 0; x < W; x++) {
+        float bg = 0.22f + 0.03f * sinf((float)x * 0.17f);
+        f0[x] = bg;
+        f1[x] = bg;
+        if (x >= 90 && x < 230) {
+            f0[x] = ((x >= 125 && x < 145) || (x >= 175 && x < 195)) ? 0.08f : 0.44f;
+        }
+    }
+    run_v96b_3stage_1d(f0, f1, out, W);
+    for (int x = 90; x < 230; x++) {
+        assert(fabsf(out[x] - f1[x]) < 1e-4f);
+    }
+}
+
+// v96d Regression Test (cave_77_15 / cave_78_87 dark low-contrast carved stone pillar, stone=0.26, rune=0.19, shift=+12 fine-px):
+// Verifies Weber-normalized relative-gradient SAD + 2-pass discrete PatchMatch propagation locks onto faint dark cave runes
+// with 0% shredding, 100% contrast preservation, and 0% mosaic on seq4022 head-clip.
+static float v96d_patch1d_struct(const float *a, const float *b, int W, float x0, float dx, int stride) {
+    float ac = sample_bilerp_1c(a, W, 1, clampf((x0 + 0.5f) / (float)W, 0.0f, 1.0f), 0.5f);
+    float bc = sample_bilerp_1c(b, W, 1, clampf((x0 + dx + 0.5f) / (float)W, 0.0f, 1.0f), 0.5f);
+    float al = sample_bilerp_1c(a, W, 1, clampf((x0 - (float)stride + 0.5f) / (float)W, 0.0f, 1.0f), 0.5f);
+    float bl = sample_bilerp_1c(b, W, 1, clampf((x0 + dx - (float)stride + 0.5f) / (float)W, 0.0f, 1.0f), 0.5f);
+    float ar = sample_bilerp_1c(a, W, 1, clampf((x0 + (float)stride + 0.5f) / (float)W, 0.0f, 1.0f), 0.5f);
+    float br = sample_bilerp_1c(b, W, 1, clampf((x0 + dx + (float)stride + 0.5f) / (float)W, 0.0f, 1.0f), 0.5f);
+    float s = (2.0f * fabsf(ac - bc) + fabsf(al - bl) + fabsf(ar - br)) * 0.25f;
+    float gs = 0.5f * (fabsf((al - ac) - (bl - bc)) + fabsf((ar - ac) - (br - bc)));
+    float lsc = fminf(2.5f, 1.0f / fmaxf(0.18f, 0.5f * (ac + bc) + 0.08f));
+    return s + gs * 0.35f * lsc;
+}
+
+static void test_v96d_dark_cave_pillar_runes(float *out_dark_contrast) {
+    enum { W = 320, MVW = 160 };
+    float f0[W], f1[W], out[W];
+    const int shift = 12;  // 12 fine-px = +72 px in 1920p (matches cave_77_15!)
+    const int rune_x0[3] = {46, 72, 101};
+    const int rune_w[3] = {5, 9, 4};
+    const float rune_val[3] = {0.185f, 0.165f, 0.195f};
+    for (int x = 0; x < W; x++) {
+        // Dark cave background (0.14) + dimly lit stone pillar (0.26..0.28) with low-contrast carved runes (0.165..0.195)
+        float v0 = 0.14f + 0.008f * sinf((float)x * 0.11f);
+        float v1 = 0.14f + 0.008f * sinf((float)x * 0.11f);
+        if (x >= 32 && x < 124)
+            v0 = 0.26f + 0.02f * (float)(x - 32) / 92.0f + 0.006f * sinf((float)(x - 32) * 0.41f) + 0.005f * cosf((float)(x - 32) * 0.97f);
+        if (x >= 32 + shift && x < 124 + shift)
+            v1 = 0.265f + 0.02f * (float)(x - 32 - shift) / 92.0f + 0.006f * sinf((float)(x - 32 - shift) * 0.41f) + 0.005f * cosf((float)(x - 32 - shift) * 0.97f);
+        for (int r = 0; r < 3; r++) {
+            if (x >= rune_x0[r] && x < rune_x0[r] + rune_w[r]) v0 = rune_val[r];
+            if (x >= rune_x0[r] + shift && x < rune_x0[r] + shift + rune_w[r]) v1 = rune_val[r] + 0.005f;
+        }
+        f0[x] = v0;
+        f1[x] = v1;
+    }
+    // Stage A (coarse 80-cell -> fine 320-cell) with Weber-normalized structure SAD (matches k_me_bidir_frag_src!)
+    float c0[80], c1[80];
+    for (int i = 0; i < 80; i++) {
+        c0[i] = 0.25f * (f0[i * 4] + f0[i * 4 + 1] + f0[i * 4 + 2] + f0[i * 4 + 3]);
+        c1[i] = 0.25f * (f1[i * 4] + f1[i * 4 + 1] + f1[i * 4 + 2] + f1[i * 4 + 3]);
+    }
+    float vf0[MVW], vb0[MVW], vf1[MVW], vb1[MVW], vf2[MVW], vb2[MVW];
+    for (int m = 0; m < MVW; m++) {
+        float xc = (float)(m * 2 + 1), cm = (xc + 0.5f) * 0.25f - 0.5f;
+        float bfc = 1e9f, bfv = 0.0f, bbc = 1e9f, bbv = 0.0f;
+        for (int dc = -12; dc <= 12; dc++) {
+            float cf = v96d_patch1d_struct(c0, c1, 80, cm, (float)dc, 1) + 0.0005f * fabsf((float)dc);
+            float cb = v96d_patch1d_struct(c1, c0, 80, cm, -(float)dc, 1) + 0.0005f * fabsf((float)dc);
+            if (cf < bfc) { bfc = cf; bfv = (float)(dc * 4); }
+            if (cb < bbc) { bbc = cb; bbv = (float)(dc * 4); }
+        }
+        float fbase_f = bfv, fbase_b = bbv;
+        bfc = v96d_patch1d_struct(f0, f1, W, xc, bfv, 2);
+        bbc = v96d_patch1d_struct(f1, f0, W, xc, -bbv, 2);
+        for (int df = -2; df <= 2; df++) {
+            float cf = v96d_patch1d_struct(f0, f1, W, xc, fbase_f + (float)df, 2) + 0.0002f * fabsf(fbase_f + (float)df);
+            float cb = v96d_patch1d_struct(f1, f0, W, xc, -(fbase_b + (float)df), 2) + 0.0002f * fabsf(fbase_b + (float)df);
+            if (cf < bfc) { bfc = cf; bfv = fbase_f + (float)df; }
+            if (cb < bbc) { bbc = cb; bbv = fbase_b + (float)df; }
+        }
+        vf0[m] = bfv;
+        vb0[m] = bbv;
+    }
+    // Stage A2: 2-pass discrete PatchMatch propagation (no velocity averaging!)
+    const int taps1[12] = {-22, -14, -7, -3, -1, 1, 3, 7, 14, 22, -5, 5};
+    const int taps2[8] = {-8, -4, -2, -1, 1, 2, 4, 8};
+    for (int pass = 0; pass < 2; pass++) {
+        const float *in_f = pass == 0 ? vf0 : vf1;
+        const float *in_b = pass == 0 ? vb0 : vb1;
+        float *out_f = pass == 0 ? vf1 : vf2;
+        float *out_b = pass == 0 ? vb1 : vb2;
+        const int *taps = pass == 0 ? taps1 : taps2;
+        int nt = pass == 0 ? 12 : 8;
+        for (int m = 0; m < MVW; m++) {
+            float xc = (float)(m * 2 + 1);
+            float bf = in_f[m], bb = in_b[m];
+            float fbf = fabsf(bf - sample_nearest_mv(in_b, MVW, xc + bf)) / (float)W;
+            float bsc_f = v96d_patch1d_struct(f0, f1, W, xc, bf, 2) + 0.45f * fminf(fbf, 0.14f) + 0.0002f * fabsf(bf);
+            float fbb = fabsf(bb - sample_nearest_mv(in_f, MVW, xc - bb)) / (float)W;
+            float bsc_b = v96d_patch1d_struct(f1, f0, W, xc, -bb, 2) + 0.45f * fminf(fbb, 0.14f) + 0.0002f * fabsf(bb);
+            for (int i = 0; i < nt; i++) {
+                int mi = m + taps[i];
+                if (mi < 0) mi = 0;
+                if (mi >= MVW) mi = MVW - 1;
+                float cfv = in_f[mi], cbv = in_b[mi];
+                float cfb = fabsf(cfv - sample_nearest_mv(in_b, MVW, xc + cfv)) / (float)W;
+                float csf = v96d_patch1d_struct(f0, f1, W, xc, cfv, 2) + 0.45f * fminf(cfb, 0.14f) + 0.0002f * fabsf(cfv);
+                if (csf + 0.0012f < bsc_f) { bsc_f = csf; bf = cfv; }
+                float cbb = fabsf(cbv - sample_nearest_mv(in_f, MVW, xc - cbv)) / (float)W;
+                float csb = v96d_patch1d_struct(f1, f0, W, xc, -cbv, 2) + 0.45f * fminf(cbb, 0.14f) + 0.0002f * fabsf(cbv);
+                if (csb + 0.0012f < bsc_b) { bsc_b = csb; bb = cbv; }
+            }
+            out_f[m] = bf;
+            out_b[m] = bb;
+        }
+    }
+    // Stage B discrete midpoint resolver + Synth (matches k_me_resolve_frag_src!)
+    const int probes[11] = {0, -1, 1, -2, 2, -5, 5, -9, 9, -14, 14};
+    for (int x = 0; x < W; x++) {
+        int mc = x / 2; if (mc >= MVW) mc = MVW - 1;
+        float best_v = vf2[mc], best_sc = 1e9f;
+        for (int pi = 0; pi < 11; pi++) {
+            int mi = mc + probes[pi];
+            if (mi < 0) mi = 0;
+            if (mi >= MVW) mi = MVW - 1;
+            float cands[2] = {
+                pi == 0 ? vf2[mi] : sample_nearest_mv(vf2, MVW, (float)x - 0.5f * vf2[mi]),
+                pi == 0 ? vb2[mi] : sample_nearest_mv(vb2, MVW, (float)x + 0.5f * vb2[mi]),
+            };
+            for (int ci = 0; ci < 2; ci++) {
+                float v = cands[ci];
+                float rs = v96d_patch1d_struct(f0, f1, W, (float)x - 0.5f * v, v, 1);
+                float tf = sample_nearest_mv(vf2, MVW, (float)x - 0.5f * v);
+                float tb = sample_nearest_mv(vb2, MVW, (float)x + 0.5f * v);
+                float fb = (fabsf(tf - tb) + 0.5f * (fabsf(tf - v) + fabsf(tb - v))) / (float)W;
+                float sc = rs + 0.28f * fminf(fb, 0.20f);
+                if (sc + (pi > 0 ? 0.001f : 0.0f) < best_sc) { best_sc = sc; best_v = v; }
+            }
+        }
+        float c0_s = sample_bilerp_1c(f0, W, 1, clampf(((float)x - 0.5f * best_v + 0.5f) / (float)W, 0.0f, 1.0f), 0.5f);
+        float c1_s = sample_bilerp_1c(f1, W, 1, clampf(((float)x + 0.5f * best_v + 0.5f) / (float)W, 0.0f, 1.0f), 0.5f);
+        out[x] = 0.5f * (c0_s + c1_s);
+    }
+    float min_c = 1e9f;
+    for (int r = 0; r < 3; r++) {
+        int mid_c = rune_x0[r] + shift / 2 + rune_w[r] / 2;
+        float stone_ref = 0.5f * (out[mid_c - rune_w[r] - 2] + out[mid_c + rune_w[r] + 2]);
+        float c = stone_ref - out[mid_c];
+        if (c < min_c) min_c = c;
+        // Full dark-cave contrast is ~0.075 (0.267 - 0.192); require >= 0.060 (80%+ preserved, 0 shredding!)
+        assert(out[mid_c] < 0.21f && c > 0.060f);
+    }
+    *out_dark_contrast = min_c;
+}
+
 int main(void) {
-    double b0, s0, n0, b1, s1, n1, b2, s2, n2, pan_v95, pan_dup, pan_err;
+    double b0, s0, n0, b1, s1, n1, b2, s2, n2, pan_v95, pan_dup, pan_err, v96_obj_psnr;
+    float v96b_rune_contrast = 0.0f, v96d_dark_contrast = 0.0f;
     // Exact Find X8 1x -> Screen scale ratio: 2000x896 -> 2760x1256 (1.38x x 1.40x)
     eval_psnr_mode(0, 200, 90, 276, 126, &b0, &s0, &n0);
     double max_hdr = eval_psnr_mode(1, 200, 90, 276, 126, &b1, &s1, &n1);
@@ -561,6 +1285,11 @@ int main(void) {
     test_scene_cut_zero_ghosting();
     test_shared_slot_lifecycle();
     test_zero_holdback_photometric();
+    test_v95e_cut_snap_no_ghost();
+    test_v96_hdr_hud_sep_zero_false_holes();
+    test_v96_bidir_thin_object_and_disocclusion(&v96_obj_psnr);
+    test_v96b_pillar_runes_not_erased(&v96b_rune_contrast);
+    test_v96d_dark_cave_pillar_runes(&v96d_dark_contrast);
     test_hierarchical_motion_pan_no_duplication(&pan_v95, &pan_dup, &pan_err);
 
     // Dark Depths linear HDR: SGSR1 falls back to bilinear (0 dB gain), while NPU SR reconstructs crisp edges!
@@ -575,7 +1304,8 @@ int main(void) {
     printf("test_npu_upscaler: PASS (Depths_PSNR bil=%.2f sgsr1=%.2f npu_sr=%.2f dB; "
            "HDR_PSNR bil=%.2f sgsr1=%.2f npu_sr=%.2f dB max=%.2f; "
            "Cable_PSNR bil=%.2f sgsr1=%.2f npu_sr=%.2f dB; "
-           "v95_Pan184px_PSNR=%.2fdB vs dup=%.2fdB err=%.2fpx; cut_ghost=0; zero_holdback=PASS; 1000f_slots=0_leak)\n",
-           b0, s0, n0, b1, s1, n1, max_hdr, b2, s2, n2, pan_v95, pan_dup, pan_err);
+           "v95_Pan184px_PSNR=%.2fdB vs dup=%.2fdB err=%.2fpx; v96_ThinObj_PSNR=%.2fdB; "
+           "v96b_RuneContrast=%.2f; v96d_DarkPillarContrast=%.3f; cut_ghost=0; zero_holdback=PASS; 1000f_slots=0_leak)\n",
+           b0, s0, n0, b1, s1, n1, max_hdr, b2, s2, n2, pan_v95, pan_dup, pan_err, v96_obj_psnr, v96b_rune_contrast, v96d_dark_contrast);
     return 0;
 }

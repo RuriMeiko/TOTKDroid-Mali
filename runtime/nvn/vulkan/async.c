@@ -131,7 +131,29 @@ static void *render_main(void *arg) {
     pthread_mutex_lock(&q_lock);
     for (;;) {
         if (q_head == q_tail) vk_wd_set(WD_R_WAIT_GAME, 0);  // (freeze watchdog: where this thread is; from BOTWRecomp 3f9d546)
-        while (q_head == q_tail) pthread_cond_wait(&q_more, &q_lock);
+        while (q_head == q_tail) {
+            extern uint64_t vk_present_deferred_due_ns(void);
+            uint64_t due = vk_present_deferred_due_ns();
+            if (due) {
+                uint64_t now = plat_now_ns();
+                if (now >= due) {
+                    pthread_mutex_unlock(&q_lock);
+                    extern void vk_present_deferred_poll(void);
+                    vk_present_deferred_poll();
+                    pthread_mutex_lock(&q_lock);
+                    continue;
+                }
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                uint64_t rem = due - now;
+                uint64_t nsec = (uint64_t)ts.tv_nsec + rem;
+                ts.tv_sec += (time_t)(nsec / 1000000000ull);
+                ts.tv_nsec = (long)(nsec % 1000000000ull);
+                pthread_cond_timedwait(&q_more, &q_lock, &ts);
+            } else {
+                pthread_cond_wait(&q_more, &q_lock);
+            }
+        }
         Req r = q[q_head % QN];
         pthread_mutex_unlock(&q_lock);
         vk_wd_set(r.type == REQ_EXEC ? WD_R_TRANSLATE : r.type == REQ_PRESENT ? WD_R_PRESENT_REQ : r.type == REQ_FENCE ? WD_R_FENCE_REQ
@@ -174,9 +196,12 @@ static void *render_main(void *arg) {
             extern void plat_render_work(uint64_t work_ns, uint64_t target_ns);
             extern bool rt_in_cutscene(void);
             extern int g_present_interval;
+            extern bool vk_fg_wants_headroom(void);
             int fm = __atomic_load_n(&g_settings.fps_mode, __ATOMIC_RELAXED);
             bool game_30 = rt_in_cutscene() || __atomic_load_n(&g_present_interval, __ATOMIC_RELAXED) >= 2;
-            uint64_t rtarget = game_30 ? 31000000ull : fm == 1 ? 29000000ull : fm == 3 ? 50000000ull : 16666667ull;
+            bool fg_hr = vk_fg_wants_headroom() && !rt_in_cutscene();
+            uint64_t rtarget = fg_hr ? 23000000ull :
+                               game_30 ? 31000000ull : fm == 1 ? 29000000ull : fm == 3 ? 50000000ull : 16666667ull;
             __atomic_store_n(&last_frame_cpu, frame_cpu, __ATOMIC_RELAXED);
             plat_render_work(frame_cpu, rtarget);  // (ADPF: clocks for the active pace on this thread too)
             extern void plat_render_follow_clock(void);

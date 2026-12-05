@@ -262,6 +262,7 @@ bool vk_roaa_on(void);
 void vk_ss_forget(void);
 bool vk_fg_wants_pre_hud(void);
 int vk_fg_active_mult(void);
+bool vk_fg_wants_headroom(void);
 void vk_fg_capture_clean_scene(TexBackend *rt_clean, uint64_t frame_id);
 TexBackend *vk_fg_npu_sr_apply(TexBackend *b);
 bool vk_fg_upscale_scene_npu(TexBackend *src, VkImageView src_view, TexBackend *dst, VkImageView dst_view, uint64_t frame_id);

@@ -136,7 +136,7 @@ void vk_collect_dead(void);
 // ================================================================== submissions
 // A submission = optional upload command buffer + the main one, signalling the timeline with its number.
 #ifdef __ANDROID__
-#define SUBS 16  // (LARECOMP_VK_ASYNC submits a frame in chunks: more submissions in flight)
+#define SUBS 32  // (v96d: LARECOMP_VK_ASYNC chunks + 2x FG kick/gen/real need 7-9 submits/frame -> 32 prevents ring-slot GPU stalls)
 #else
 #define SUBS 8
 #endif
@@ -1028,8 +1028,10 @@ void vk_pace_frame(void) {
         extern bool rt_in_cutscene(void);
         extern int g_present_interval;
         bool game_30 = rt_in_cutscene() || __atomic_load_n(&g_present_interval, __ATOMIC_RELAXED) >= 2;
+        bool fg_hr = vk_fg_wants_headroom() && !rt_in_cutscene();
         int fm = __atomic_load_n(&g_settings.fps_mode, __ATOMIC_RELAXED);
         uint64_t target_ns = (follow && pace_slow) ? 33333333ull :
+                             fg_hr ? 23000000ull :
                              game_30 ? 31000000ull :
                              fm == 1 ? 29000000ull :
                              fm == 3 ? 50000000ull : 16666667ull;
@@ -1643,6 +1645,9 @@ static void gp_mark(VkCommandBuffer cb, const char *fmt, ...) {
     va_end(ap);
     gp_draws[gp_n] = 0;
     gp_n++;
+}
+void vk_gpuprof_mark(VkCommandBuffer cb, const char *label) {
+    if (g_gpuprof_frame) gp_mark(cb, "%s", label);
 }
 void renderer_flush(void);
 void vk_gpuprof_report(void) {
@@ -4246,12 +4251,16 @@ static void begin_pass(void) {
                            plat_power_save() ||
                            __atomic_load_n(&g_present_interval, __ATOMIC_RELAXED) >= 2 ||
                            rt_in_cutscene();
-            long want_chunk = vk_fg_active_mult() >= 2 ? 9500 : 6500;
+            long want_chunk = vk_fg_active_mult() >= 2 ? 6000 : 6500;
             if (pace_30 && eff_chunk < want_chunk) eff_chunk = want_chunk;
         }
         long ch = eff_chunk > 0 && AB("chunk") == 1 ? 500 : eff_chunk;
         if (ch > 0 && vk_async_on() && last_submit_ns && SDL_GetTicksNS() - last_submit_ns > (uint64_t)ch * 1000 && !no_chunks_now())
             renderer_submit();
+        if (!rp_on && !no_chunks_now()) {
+            extern void vk_present_deferred_poll(void);
+            vk_present_deferred_poll();
+        }
     }
 #endif
     if (dl_on == 2) renderer_flush();  // (LARECOMP_VK_DEVLOST_TRACE=2: each pass its own submission)

@@ -1868,7 +1868,7 @@ static bool bc_try_incremental_strip_upload(NvnTexture *t, TexBackend *b, uint32
         tmp_cap = total_strips;
     }
     uint32_t idx = 0, dirty_strips = 0;
-    uint64_t dirty_bytes = 0, total_bytes = 0;
+    uint64_t dirty_bytes = 0, total_bytes = 0, max_dirty_strip_sz = 0;
     for (uint32_t layer = 0; layer < layers; layer++) {
         for (uint32_t lv = b->skip; lv < levels; lv++) {
             LevelLayout l = tegra_level(&t->layout, lv);
@@ -1882,14 +1882,31 @@ static bool bc_try_incremental_strip_upload(NvnTexture *t, TexBackend *b, uint32
                 tmp_hashes[idx] = sh;
                 bool dirty = (sh != b->strip_hashes[idx]);
                 tmp_dirty[idx] = dirty ? 1 : 0;
-                if (dirty) { dirty_strips++; dirty_bytes += strip_sz; }
+                if (dirty) {
+                    dirty_strips++;
+                    dirty_bytes += strip_sz;
+                    if (strip_sz > max_dirty_strip_sz) max_dirty_strip_sz = strip_sz;
+                }
                 total_bytes += strip_sz;
                 idx++;
             }
         }
     }
-    if (dirty_strips == 0) return true;
+    if (dirty_strips == 0) {
+        // upload_texture_ex only invokes this path when h != old_data_hash; 0 dirty strips means
+        // strip_hashes drifted out of sync with b->image (interleaved CPU write) -> force clean full upload.
+        b->strip_hashes_valid = false;
+        return false;
+    }
     if (dirty_bytes * 4 >= total_bytes * 3) return false;  // >=75% changed: full upload is cheaper
+    static uint8_t *strip_raw;
+    static size_t strip_raw_cap;
+    if (strip_raw_cap < (size_t)max_dirty_strip_sz) {
+        uint8_t *nr = realloc(strip_raw, (size_t)max_dirty_strip_sz);
+        if (!nr) return false;
+        strip_raw = nr;
+        strip_raw_cap = (size_t)max_dirty_strip_sz;
+    }
 
     VkCommandBuffer cb = vk_upload_cmd();
     bool mid_sub = vk_main_cmd_begun();
@@ -1908,6 +1925,21 @@ static bool bc_try_incremental_strip_upload(NvnTexture *t, TexBackend *b, uint32
         if (!shape_ok) {
             memset(tmp_dirty, 1, total_strips);
         } else {
+            // Ensure any prior vkCmdCopyBufferToImage into old_img within this upload_cb (and new b->image init)
+            // completes before vkCmdCopyImage reads old_img and writes b->image.
+            if (g_vk.sync2) {
+                VkMemoryBarrier2 mb = {
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                    .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                };
+                VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+                vkCmdPipelineBarrier2(cb, &di);
+            } else {
+                vk_full_barrier(cb);
+            }
             uint32_t ci_idx = 0;
             bool copied_any = false;
             for (uint32_t layer = 0; layer < layers; layer++) {
@@ -1978,7 +2010,11 @@ static bool bc_try_incremental_strip_upload(NvnTexture *t, TexBackend *b, uint32
                 uint32_t yb0 = by * gob_rows;
                 uint32_t shb = l.hb - yb0 < gob_rows ? l.hb - yb0 : gob_rows;
                 uint8_t *blocks = texture_scratch((uint64_t)l.wb * shb * bsize);
-                tegra_deswizzle(src + (uint64_t)by * strip_sz, blocks, l.wb, shb, 1, bsize, l.block_height_log2, 0);
+                // Snapshot strip once so tmp_hashes[idx] matches the exact bytes uploaded to b->image
+                // even if TOTK's TexToGo streaming thread concurrently mutates guest RAM.
+                memcpy(strip_raw, src + (uint64_t)by * strip_sz, (size_t)strip_sz);
+                tmp_hashes[idx] = tex_hash_full(strip_raw, strip_sz);
+                tegra_deswizzle(strip_raw, blocks, l.wb, shb, 1, bsize, l.block_height_log2, 0);
                 uint64_t decode_ns = 0;
                 uint64_t out_size = bc_upload_blocks_y(cb, b, blocks, l.wb, shb, yb0 * 4, bsize, il, layer, 0,
                                                        texture_trace_on() ? &decode_ns : NULL);
@@ -1988,12 +2024,20 @@ static bool bc_try_incremental_strip_upload(NvnTexture *t, TexBackend *b, uint32
     }
     memcpy(b->strip_hashes, tmp_hashes, (size_t)total_strips * sizeof(uint64_t));
     b->strip_hashes_valid = true;
+    const uint8_t *mem = (const uint8_t *)(uintptr_t)t->addr;
+    uint64_t post_h = tex_fast_hash() ? tex_hash_big(mem, total) : hash_full(mem, total);
+    if (post_h != b->data_hash) {
+        // Guest streaming thread wrote during strip upload: force immediate re-check on next frame while
+        // keeping strip_hashes accurate for the exact snapshots uploaded above.
+        b->data_hash = post_h ^ 1ull;
+        __atomic_store_n(&b->check_suspect, 1, __ATOMIC_RELEASE);
+    }
     static int diff_logs;
-    if (diff_logs++ < 12) {
-        LOG("[tex-diff] %ux%u fmt %#x (%llu KB): %u/%u strips dirty (%.2f/%.2f MB, %s)\n",
+    if (diff_logs++ < 32) {
+        LOG("[tex-diff] %ux%u fmt %#x (%llu KB): %u/%u strips dirty (%.2f/%.2f MB, %s%s)\n",
             t->width, t->height, t->format, (unsigned long long)(total >> 10),
             dirty_strips, total_strips, dirty_bytes / 1048576.0, total_bytes / 1048576.0,
-            mid_sub ? "copy+patch" : "in-place");
+            mid_sub ? "copy+patch" : "in-place", post_h != b->data_hash ? ", raced" : "");
     }
     return true;
 }
@@ -2431,10 +2475,20 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
         }
     }
 #ifdef __ANDROID__
-    if (bc_strip_diff_eligible(t, b, total, linear))
-        bc_populate_strip_hashes(t, b, layers, levels, layer_size, fi->bpb);
-    else
+    if (bc_strip_diff_eligible(t, b, total, linear)) {
+        uint64_t post_h = fast ? tex_hash_big(mem, total) : hash_full(mem, total);
+        if (post_h == h) {
+            bc_populate_strip_hashes(t, b, layers, levels, layer_size, fi->bpb);
+        } else {
+            // Guest TexToGo streaming thread mutated RAM during full upload: do NOT populate strip_hashes
+            // with post-upload bytes that were not uploaded to b->image; schedule immediate re-upload next frame.
+            b->strip_hashes_valid = false;
+            b->data_hash = post_h ^ 1ull;
+            __atomic_store_n(&b->check_suspect, 1, __ATOMIC_RELEASE);
+        }
+    } else {
         b->strip_hashes_valid = false;
+    }
 #endif
 #ifdef __ANDROID__
     // (low RAM: tex_discard) its guest bytes back to the OS: the whole pages inside it, once its

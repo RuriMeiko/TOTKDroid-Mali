@@ -721,6 +721,15 @@ class AdbDevice:
         self.relay_host = None
         _teardown_ssh_sock(sock, host, timeout_s=5.0)
 
+    def _try_wifi_reconnect(self) -> bool:
+        if ":" not in self.serial:
+            return False
+        try:
+            r = sp.run(["adb", "connect", self.serial], capture_output=True, text=True, timeout=8)
+            return r.returncode == 0 and ("connected" in r.stdout.lower() or "already" in r.stdout.lower())
+        except Exception:
+            return False
+
     def run(
         self,
         *args: str,
@@ -728,11 +737,57 @@ class AdbDevice:
         capture: bool = False,
         timeout: float | None = None,
     ) -> sp.CompletedProcess:
-        return sp.run(self.base + list(args), check=check, capture_output=capture, text=True, timeout=timeout)
+        try:
+            return sp.run(self.base + list(args), check=check, capture_output=capture, text=True, timeout=timeout)
+        except sp.CalledProcessError:
+            if check and ":" in self.serial and self._try_wifi_reconnect():
+                return sp.run(self.base + list(args), check=check, capture_output=capture, text=True, timeout=timeout)
+            raise
 
     def sh(self, cmd: str, check: bool = True, timeout: float | None = None) -> str:
-        res = sp.run(self.base + ["shell", cmd], check=check, capture_output=True, text=True, timeout=timeout)
-        return res.stdout.strip()
+        try:
+            res = sp.run(self.base + ["shell", cmd], check=check, capture_output=True, text=True, timeout=timeout)
+            return res.stdout.strip()
+        except sp.CalledProcessError:
+            if check and ":" in self.serial and self._try_wifi_reconnect():
+                res = sp.run(self.base + ["shell", cmd], check=check, capture_output=True, text=True, timeout=timeout)
+                return res.stdout.strip()
+            raise
+
+    def run_device_script(self, script_dev: str, tmp_dir: str, timeout_s: float) -> None:
+        """Launch long-running on-device shell script via nohup and poll `done` so Wi-Fi ADB idle never drops it."""
+        q_script = shlex.quote(script_dev)
+        q_tmp = shlex.quote(tmp_dir)
+        self.sh(f"nohup sh {q_script} >{q_tmp}/runner.log 2>&1 </dev/null &")
+        deadline = time.monotonic() + max(120.0, float(timeout_s) + 120.0)
+        last_print = 0.0
+        consecutive_errs = 0
+        while True:
+            time.sleep(4.0)
+            try:
+                status = self.sh(
+                    f"if [ -f {q_tmp}/done ]; then echo DONE; "
+                    f"else t=$(tail -n 1 {q_tmp}/thermal.txt 2>/dev/null || true); "
+                    f"r=$(tail -n 1 {q_tmp}/rss.txt 2>/dev/null || true); "
+                    f"echo \"RUN|$t|$r\"; fi",
+                    check=True,
+                    timeout=15.0,
+                )
+                consecutive_errs = 0
+            except Exception:
+                consecutive_errs += 1
+                self._try_wifi_reconnect()
+                if consecutive_errs >= 15 or time.monotonic() >= deadline:
+                    raise RuntimeError(f"Lost ADB connection to {self.serial} while waiting for {tmp_dir}/done")
+                continue
+            if status.strip() == "DONE":
+                return
+            now = time.monotonic()
+            if now - last_print >= 20.0:
+                last_print = now
+                print(f"  [device-poll] {status}", flush=True)
+            if now >= deadline:
+                raise RuntimeError(f"Timed out waiting for {tmp_dir}/done after {timeout_s:.0f}s")
 
     def push(self, src: Path, dst: str) -> None:
         self.run("push", str(src), dst, capture=True)
@@ -4482,7 +4537,7 @@ def cmd_visual_tower(args: argparse.Namespace) -> int:
             rec_block = f"""
 (
     while [ ! -e "{tmp_dir}/stop" ]; do
-        if grep -Fq "{dbg_dev}/guided.txt" "{FILES_EXT}/totkrecomp.log" 2>/dev/null && tail -1000 "{FILES_EXT}/totkrecomp.log" | grep -Eq '\\[fd\\] f=1[34][0-9][0-9] '; then break; fi
+        if grep -Fq "{dbg_dev}/guided.txt" "{FILES_EXT}/totkrecomp.log" 2>/dev/null && tail -1000 "{FILES_EXT}/totkrecomp.log" | grep -Eq '\\[fd\\] f=15[3-9][0-9] |\\[fd\\] f=16[0-9][0-9] '; then break; fi
         sleep 1
     done
     n=0
@@ -4513,12 +4568,12 @@ while [ ! -e "{tmp_dir}/stop" ]; do
     skin=$(dumpsys thermalservice | sed -n 's/.*mValue=\\([0-9.]*\\).*mName=SKIN,.*/\\1/p' | sort -nr | head -1)
     soc=$(dumpsys thermalservice | sed -n 's/.*mValue=\\([0-9.]*\\).*mName=SOC,.*/\\1/p' | sort -nr | head -1)
     echo "$(date +%H:%M:%S) bat_deci=$bat skin=$skin soc=$soc" >> "{tmp_dir}/thermal.txt"
-    if [ "$(date +%s)" -ge "$deadline" ]; then echo timeout >> "{tmp_dir}/thermal.txt"; touch "{tmp_dir}/stop"; am force-stop "{PKG}"; break; fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then echo timeout >> "{tmp_dir}/thermal.txt"; touch "{tmp_dir}/stop"; break; fi
     if [ -z "$bat" ] || [ -z "$skin" ] || ! awk -v b="$bat" -v s="$skin" 'BEGIN{{exit !(b<430 && s<47)}}'; then
-        echo thermal_stop >> "{tmp_dir}/thermal.txt"; touch "{tmp_dir}/stop"; am force-stop "{PKG}"; break
+        echo thermal_stop >> "{tmp_dir}/thermal.txt"; touch "{tmp_dir}/stop"; break
     fi
     if [ "$(pidof "{PKG}")" ] && grep -Fq "{dbg_dev}/guided.txt" "{FILES_EXT}/totkrecomp.log" 2>/dev/null && grep -Fq "[input] replay finished" "{FILES_EXT}/totkrecomp.log" 2>/dev/null; then
-        touch "{tmp_dir}/stop"; am force-stop "{PKG}"; break
+        touch "{tmp_dir}/stop"; break
     fi
     if ! pidof "{PKG}" >/dev/null; then touch "{tmp_dir}/stop"; break; fi
     sleep 3
@@ -4532,7 +4587,10 @@ touch "{tmp_dir}/done"
         dev.push(dev_sh, f"{tmp_dir}.sh")
         print(f"[visual-tower] running variant={args.variant} revz={revz} tag={tag}...", flush=True)
         try:
-            dev.sh(f"sh {tmp_dir}.sh")
+            if hasattr(dev, "run_device_script"):
+                dev.run_device_script(f"{tmp_dir}.sh", tmp_dir, args.timeout)
+            else:
+                dev.sh(f"sh {tmp_dir}.sh")
         except Exception:
             if dev.sh(
                 f"test -f {shlex.quote(tmp_dir)}/started && test ! -f {shlex.quote(tmp_dir)}/done && echo 1 || true",
@@ -4952,12 +5010,12 @@ while [ ! -e "{tmp_dir}/stop" ]; do
     skin=$(dumpsys thermalservice | sed -n 's/.*mValue=\\([0-9.]*\\).*mName=SKIN,.*/\\1/p' | sort -nr | head -1)
     soc=$(dumpsys thermalservice | sed -n 's/.*mValue=\\([0-9.]*\\).*mName=SOC,.*/\\1/p' | sort -nr | head -1)
     echo "$(date +%H:%M:%S) bat_deci=$bat skin=$skin soc=$soc" >> "{tmp_dir}/thermal.txt"
-    if [ "$(date +%s)" -ge "$deadline" ]; then echo timeout >> "{tmp_dir}/thermal.txt"; touch "{tmp_dir}/stop"; am force-stop "{PKG}"; break; fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then echo timeout >> "{tmp_dir}/thermal.txt"; touch "{tmp_dir}/stop"; break; fi
     if [ -z "$bat" ] || [ -z "$skin" ] || ! awk -v b="$bat" -v s="$skin" 'BEGIN{{exit !(b<430 && s<47)}}'; then
-        echo thermal_stop >> "{tmp_dir}/thermal.txt"; touch "{tmp_dir}/stop"; am force-stop "{PKG}"; break
+        echo thermal_stop >> "{tmp_dir}/thermal.txt"; touch "{tmp_dir}/stop"; break
     fi
     if [ "$(pidof "{PKG}")" ] && grep -Fq "{dbg_dev}/guided.txt" "{FILES_EXT}/totkrecomp.log" 2>/dev/null && grep -Fq "[input] replay finished" "{FILES_EXT}/totkrecomp.log" 2>/dev/null; then
-        touch "{tmp_dir}/stop"; am force-stop "{PKG}"; break
+        touch "{tmp_dir}/stop"; break
     fi
     if ! pidof "{PKG}" >/dev/null; then touch "{tmp_dir}/stop"; break; fi
     pid=$(pidof "{PKG}")
@@ -4978,7 +5036,10 @@ touch "{tmp_dir}/done"
         dev.push(dev_sh, f"{tmp_dir}.sh")
         print(f"[visual-roa] running save={save_name} revz={revz} fps_mode={fps_mode} tag={tag}...", flush=True)
         try:
-            dev.sh(f"sh {tmp_dir}.sh")
+            if hasattr(dev, "run_device_script"):
+                dev.run_device_script(f"{tmp_dir}.sh", tmp_dir, args.timeout)
+            else:
+                dev.sh(f"sh {tmp_dir}.sh")
         except Exception:
             if dev.sh(
                 f"test -f {shlex.quote(tmp_dir)}/started && test ! -f {shlex.quote(tmp_dir)}/done && echo 1 || true",
@@ -5741,12 +5802,12 @@ while [ ! -e "{tmp_dir}/stop" ]; do
     skin=$(dumpsys thermalservice | sed -n 's/.*mValue=\\([0-9.]*\\).*mName=SKIN,.*/\\1/p' | sort -nr | head -1)
     soc=$(dumpsys thermalservice | sed -n 's/.*mValue=\\([0-9.]*\\).*mName=SOC,.*/\\1/p' | sort -nr | head -1)
     echo "$(date +%H:%M:%S) bat_deci=$bat skin=$skin soc=$soc" >> "{tmp_dir}/thermal.txt"
-    if [ "$(date +%s)" -ge "$deadline" ]; then echo timeout >> "{tmp_dir}/thermal.txt"; touch "{tmp_dir}/stop"; am force-stop "{PKG}"; break; fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then echo timeout >> "{tmp_dir}/thermal.txt"; touch "{tmp_dir}/stop"; break; fi
     if [ -z "$bat" ] || [ -z "$skin" ] || ! awk -v b="$bat" -v s="$skin" 'BEGIN{{exit !(b<430 && s<47)}}'; then
-        echo thermal_stop >> "{tmp_dir}/thermal.txt"; touch "{tmp_dir}/stop"; am force-stop "{PKG}"; break
+        echo thermal_stop >> "{tmp_dir}/thermal.txt"; touch "{tmp_dir}/stop"; break
     fi
     if [ "$(pidof "{PKG}")" ] && grep -Fq "{dbg_dev}/journey.txt" "{FILES_EXT}/totkrecomp.log" 2>/dev/null && grep -Fq "[input] replay finished" "{FILES_EXT}/totkrecomp.log" 2>/dev/null; then
-        touch "{tmp_dir}/stop"; am force-stop "{PKG}"; break
+        touch "{tmp_dir}/stop"; break
     fi
     if ! pidof "{PKG}" >/dev/null; then touch "{tmp_dir}/stop"; break; fi
     pid=$(pidof "{PKG}")
@@ -5771,7 +5832,10 @@ touch "{tmp_dir}/done"
             flush=True,
         )
         try:
-            dev.sh(f"sh {tmp_dir}.sh")
+            if hasattr(dev, "run_device_script"):
+                dev.run_device_script(f"{tmp_dir}.sh", tmp_dir, timeout_s)
+            else:
+                dev.sh(f"sh {tmp_dir}.sh")
         except Exception:
             if dev.sh(
                 f"test -f {shlex.quote(tmp_dir)}/started && test ! -f {shlex.quote(tmp_dir)}/done && echo 1 || true",

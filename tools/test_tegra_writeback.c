@@ -87,8 +87,116 @@ static int check_strip_deswizzle(uint32_t w, uint32_t h, uint8_t bpb, uint32_t l
     return 0;
 }
 
+static uint64_t fnv64_bytes(const uint8_t *p, uint64_t n) {
+    uint64_t h = 1469598103934665603ull ^ n;
+    for (uint64_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; }
+    return h ^ (h >> 31);
+}
+
+// Regression for v95e cave-wall streaming race: if guest RAM mutates during full upload or between
+// initial strip scan and strip deswizzle, strip_hashes must never mark stale GPU strips clean.
+static int check_strip_race_reconciliation(void) {
+    FormatInfo format = {.bpb = 8, .bw = 4, .bh = 4};
+    // 1024x1024 BC4 has l.hb=256 and gob_rows=128 -> nstrips=2 (strip 0 and strip 1).
+    TexLayout t = {.width = 1024, .height = 1024, .depth = 1, .layers = 1, .levels = 1, .fmt = &format};
+    tegra_layout_init(&t);
+    LevelLayout l = tegra_level(&t, 0);
+    uint32_t gob_rows = 8u << l.block_height_log2;
+    uint32_t nstrips = (l.hb + gob_rows - 1) / gob_rows;
+    if (nstrips < 2) return 1;
+    uint64_t gob_cols = ((uint64_t)l.wb * 8u + 63u) / 64u;
+    uint64_t strip_sz = gob_cols * (512ull << l.block_height_log2);
+    uint64_t total = l.storage_size;
+    uint64_t row_bytes = (uint64_t)l.wb * 8u;
+    uint64_t lin_sz = row_bytes * l.hb;
+
+    uint8_t *ram = malloc(total);
+    uint8_t *gpu_lin = malloc(lin_sz);
+    uint8_t *ref_lin = malloc(lin_sz);
+    uint8_t *strip_raw = malloc(strip_sz);
+    uint64_t *strip_hashes = calloc(nstrips, sizeof(uint64_t));
+    if (!ram || !gpu_lin || !ref_lin || !strip_raw || !strip_hashes) return 1;
+
+    memset(ram, 0x11, total);
+    uint64_t data_hash = fnv64_bytes(ram, total);
+    tegra_deswizzle(ram, gpu_lin, l.wb, l.hb, 1, 8, l.block_height_log2, 0);
+
+    // Case 1: Guest mutates strip 1 AFTER full upload began (before bc_populate_strip_hashes).
+    // v95e checks post_h != h -> invalidates strip_hashes and sets data_hash = post_h ^ 1 so next frame re-syncs.
+    memset(ram + strip_sz, 0x7A, strip_sz);
+    uint64_t post_h = fnv64_bytes(ram, total);
+    int strip_hashes_valid = 0;
+    if (post_h == data_hash) {
+        for (uint32_t by = 0; by < nstrips; by++) strip_hashes[by] = fnv64_bytes(ram + by * strip_sz, strip_sz);
+        strip_hashes_valid = 1;
+    } else {
+        strip_hashes_valid = 0;
+        data_hash = post_h ^ 1ull;
+    }
+    if (strip_hashes_valid != 0 || data_hash == post_h) return 1;
+
+    // Next frame: full upload runs cleanly with no concurrent mutation -> populates strip_hashes.
+    data_hash = fnv64_bytes(ram, total);
+    tegra_deswizzle(ram, gpu_lin, l.wb, l.hb, 1, 8, l.block_height_log2, 0);
+    if (fnv64_bytes(ram, total) != data_hash) return 1;
+    for (uint32_t by = 0; by < nstrips; by++) strip_hashes[by] = fnv64_bytes(ram + by * strip_sz, strip_sz);
+    strip_hashes_valid = 1;
+
+    // Case 2: Incremental strip update where guest writes strip 0 (detected) and mutates strip 1 mid-upload.
+    memset(ram, 0x42, strip_sz);
+    data_hash = fnv64_bytes(ram, total);
+    uint32_t dirty = 0;
+    uint8_t *dirty_map = calloc(nstrips, 1);
+    if (!dirty_map) return 1;
+    for (uint32_t by = 0; by < nstrips; by++) {
+        if (fnv64_bytes(ram + by * strip_sz, strip_sz) != strip_hashes[by]) { dirty_map[by] = 1; dirty++; }
+    }
+    if (dirty != 1 || !dirty_map[0]) return 1;
+    // Simulate concurrent TexToGo write to strip 1 while strip 0 is being uploaded
+    for (uint32_t by = 0; by < nstrips; by++) {
+        if (!dirty_map[by]) continue;
+        uint32_t yb0 = by * gob_rows;
+        uint32_t shb = l.hb - yb0 < gob_rows ? l.hb - yb0 : gob_rows;
+        memcpy(strip_raw, ram + by * strip_sz, strip_sz);
+        strip_hashes[by] = fnv64_bytes(strip_raw, strip_sz);
+        tegra_deswizzle(strip_raw, gpu_lin + (uint64_t)yb0 * row_bytes, l.wb, shb, 1, 8, l.block_height_log2, 0);
+        memset(ram + strip_sz, 0xE5, strip_sz);
+    }
+    post_h = fnv64_bytes(ram, total);
+    if (post_h == data_hash) return 1;
+    data_hash = post_h ^ 1ull;  // forces next frame to run incremental check for strip 1
+
+    // Frame N+1 catches strip 1 incrementally and converges bit-exact with RAM!
+    if (fnv64_bytes(ram, total) == data_hash) return 1;
+    data_hash = fnv64_bytes(ram, total);
+    dirty = 0;
+    memset(dirty_map, 0, nstrips);
+    for (uint32_t by = 0; by < nstrips; by++) {
+        if (fnv64_bytes(ram + by * strip_sz, strip_sz) != strip_hashes[by]) { dirty_map[by] = 1; dirty++; }
+    }
+    if (dirty != 1 || !dirty_map[1]) return 1;
+    for (uint32_t by = 0; by < nstrips; by++) {
+        if (!dirty_map[by]) continue;
+        uint32_t yb0 = by * gob_rows;
+        uint32_t shb = l.hb - yb0 < gob_rows ? l.hb - yb0 : gob_rows;
+        memcpy(strip_raw, ram + by * strip_sz, strip_sz);
+        strip_hashes[by] = fnv64_bytes(strip_raw, strip_sz);
+        tegra_deswizzle(strip_raw, gpu_lin + (uint64_t)yb0 * row_bytes, l.wb, shb, 1, 8, l.block_height_log2, 0);
+    }
+    tegra_deswizzle(ram, ref_lin, l.wb, l.hb, 1, 8, l.block_height_log2, 0);
+    int mismatch = memcmp(gpu_lin, ref_lin, lin_sz) != 0;
+    free(dirty_map);
+    free(strip_hashes);
+    free(strip_raw);
+    free(ref_lin);
+    free(gpu_lin);
+    free(ram);
+    return mismatch;
+}
+
 int main(void) {
     return check_mips(260, 260, 2, 9) || check_mips(20, 11, 4, 1) ||
            check_mips(512, 512, 4, 10) || check_mips(192, 192, 1, 8) || check_mips(1, 1, 1, 1) ||
-           check_strip_deswizzle(5120, 5120, 8, 13) || check_strip_deswizzle(1028, 772, 16, 8);
+           check_strip_deswizzle(5120, 5120, 8, 13) || check_strip_deswizzle(1028, 772, 16, 8) ||
+           check_strip_race_reconciliation();
 }

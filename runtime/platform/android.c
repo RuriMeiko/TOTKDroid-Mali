@@ -1850,13 +1850,15 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
     int fm = __atomic_load_n(&g_settings.fps_mode, __ATOMIC_RELAXED);
     extern bool rt_in_cutscene(void);
     extern int g_present_interval;
+    extern bool vk_fg_wants_headroom(void);
     bool game_30 = rt_in_cutscene() || __atomic_load_n(&g_present_interval, __ATOMIC_RELAXED) >= 2;
+    bool fg_hr = vk_fg_wants_headroom() && !rt_in_cutscene();
     if (!target_override_us) {
         extern int vk_between_fps(void);
         uint64_t mode_ns = 0;
-        if (fm == 1) mode_ns = 29000000ull;  // ~13% headroom at cool tl==0 to avoid P4/P7 DVFS underclocking (tl>=2 relaxes to 33.3 ms)
+        if (fm == 1) mode_ns = fg_hr ? 23000000ull : 29000000ull;  // v96c: 23 ms ADPF headroom when 2x FG active on 1.2x Surface
         else if (fm == 3) mode_ns = 50000000ull;
-        else if (game_30 && (fm == 0 || fm == 2 || fm == 4 || fm == 5)) {
+        else if (game_30 && !fg_hr && (fm == 0 || fm == 2 || fm == 4 || fm == 5)) {
             mode_ns = 31000000ull;  // game itself is locked to 30 fps (cutscene / map / inventory / dialogue / Game Over)
         } else if (fm == 4) {
             int bfps = vk_between_fps();
@@ -1886,7 +1888,9 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         // never downclocks 40.58 fps into 30/35 fps plateaus.
         // v95d: In 30 fps mode (fm == 1) when SoC headroom < 0.92 (e.g. battery warmed by fast charging while SoC die
         // is cool at 57 C), keep ADPF target <= 30.0 ms (~9% headroom inside 32.88 ms grid) instead of 33.33 ms.
-        uint64_t floor_30 = (fm == 1 && hm < 920) ? 30000000ull : 33333333ull;
+        uint64_t floor_30 = (fg_hr && tl <= 2 && hm < 800 && (bt <= 0 || bt < 410)) ? 23000000ull
+                          : (fg_hr && hm < 880) ? 26000000ull
+                          : (fm == 1 && hm < 920) ? 30000000ull : 33333333ull;
         if (tl >= 3) {
             eff_margin = 0;
             if (target_ns < floor_30) target_ns = floor_30;
@@ -1904,7 +1908,9 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
     }
     int eff_max_extra = max_extra;
     if (!max_extra_env && adpf_therm) {
-        int tl_cap = (cur_hm >= 920) ? 1 : (cur_tl >= 2 || game_30 || (fm == 1 && cur_tl >= 1)) ? 2 : (cur_tl == 1 ? 2 : 4);
+        int tl_cap = (cur_hm >= 920) ? 1
+                   : (cur_tl >= 3 || (cur_tl >= 2 && (!fg_hr || cur_hm >= 800)) || (game_30 && !fg_hr) || (fm == 1 && !fg_hr && cur_tl >= 1)) ? 2
+                   : (cur_tl >= 1 ? (fg_hr ? 3 : 2) : 4);
         if (eff_max_extra > tl_cap) eff_max_extra = tl_cap;
     }
     static int last_eff_max = -1;
