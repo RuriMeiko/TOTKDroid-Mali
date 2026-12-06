@@ -44,6 +44,10 @@ void npu_hud_recomposite_pixel(const float warped_sr[3], const float clean_curr[
 
 // Populate the 6400 FP16 weights for NpuJointNet v1 (calibrated analytical defaults)
 void npu_joint_v1_init_default_fp16(uint16_t *out_fp16);
+// Populate the 35176 FP16 weights for NpuJointNet v2 (3-scale Color+Luma U-Net trained on real TOTK frames)
+void npu_joint_v2_init_default_fp16(uint16_t *out_fp16);
+// Pure-C CPU reference forward pass for NpuJointNet v2 (for ASan/UBSan host tests)
+void npu_joint_v2_ref_forward(const float *in, int H, int W, const uint16_t *w_f16, float *out);
 
 #if defined(__ANDROID__) && !defined(NPU_FG_HOST_SELFTEST)
 // Lifecycle (called from render thread only; zero overhead until first init when enabled)

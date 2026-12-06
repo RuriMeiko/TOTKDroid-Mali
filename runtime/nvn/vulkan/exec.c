@@ -4215,6 +4215,23 @@ static void pass_dirty_record_current(const VkRenderingAttachmentInfo ca[8], boo
     if ((has_d || has_s) && st.rt.depth)
         pass_dirty_push(st.rt.depth, &st.rt.dview, st.rt.has_dview != 0);
 }
+#ifdef __ANDROID__
+static TexBackend *g_fg_scene_depth;
+static uint64_t g_fg_scene_depth_frame = UINT64_MAX;
+static bool g_fg_scene_depth_revz;
+void vk_exec_fg_on_tex_destroy(const TexBackend *b) {
+    if (b && g_fg_scene_depth == b) {
+        g_fg_scene_depth = NULL;
+        g_fg_scene_depth_frame = UINT64_MAX;
+        g_fg_scene_depth_revz = false;
+    }
+}
+RT_ON_RESET(fg_scene_depth_reset) {
+    g_fg_scene_depth = NULL;
+    g_fg_scene_depth_frame = UINT64_MAX;
+    g_fg_scene_depth_revz = false;
+}
+#endif
 static void begin_pass_load_dont_care(const CmdRec *q, uint32_t pass_ncolor, VkRenderingAttachmentInfo ca[8],
                                       const uint32_t cw[8], const uint32_t ch[8], const bool bc_shadow[8],
                                       bool has_d, bool has_s);
@@ -4555,6 +4572,15 @@ static void begin_pass(void) {
                                            .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
             if (b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) { da = a; has_d = true; pass_depth = b->format; }
             if (b->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) { sa = a; has_s = true; pass_stencil = b->format; }
+#ifdef __ANDROID__
+            if (has_d && b->image && st.rt.ncolor >= 3 && st.rt.color[0] &&
+                vk_texture_scale_group(st.rt.color[0]) == RS_SCENE &&
+                b->width >= 640u && b->height >= 360u) {
+                g_fg_scene_depth = b;
+                g_fg_scene_depth_frame = renderer_present_count();
+                g_fg_scene_depth_revz = revz_tex_is_revz(st.rt.depth);
+            }
+#endif
             uint32_t lv = st.rt.has_dview && (st.rt.dview.setmask & 1) ? st.rt.dview.base_level : 0;
             uint32_t ew = level_extent(b->width, lv), eh = level_extent(b->height, lv);
             if (!w) { renderer_texture_scale(st.rt.depth, &pass_sx, &pass_sy); w = ew; }
@@ -18726,9 +18752,12 @@ static void draw_(CmdRec *r, bool indexed) {
     if (g_debug_frame) pick_after_draw();
     pass_written |= draw_w;
 #ifdef __ANDROID__
-    // v92 Pre-HUD Clean Scene Capture + async NPU 890 kick (0 overhead when FrameGen & NPU-SR are OFF)
+    // v92/v101 Pre-HUD Clean Scene + Main RS_SCENE D32_SFLOAT Depth Capture (0 overhead when FG & NPU-SR are OFF)
     if (is_pre_hud_scene_composite && vk_fg_wants_pre_hud() && st.rt.ncolor && st.rt.color[0] && st.rt.color[0]->backend) {
-        vk_fg_capture_clean_scene((TexBackend *)st.rt.color[0]->backend, renderer_present_count());
+        uint64_t f_now = renderer_present_count();
+        TexBackend *sd = (g_fg_scene_depth && g_fg_scene_depth->image && g_fg_scene_depth_frame == f_now)
+                             ? g_fg_scene_depth : NULL;
+        vk_fg_capture_clean_scene((TexBackend *)st.rt.color[0]->backend, sd, g_fg_scene_depth_revz, f_now);
     }
 #endif
     fd_note(1, (uint64_t)(use_index ? icount : count) * (inst ? inst : 1));

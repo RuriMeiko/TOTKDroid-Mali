@@ -27,6 +27,7 @@
 #include "hle.h"
 #include "hle/cam_direct.h"
 #include "kernel.h"
+#include "nvn/vulkan/fg_camera.h"
 #include "rt.h"
 #include "settings.h"
 
@@ -1332,6 +1333,9 @@ static RevzNfEnt g_revz_nf_tab[8];
 static uint64_t g_revz_nf_export[4];  // sorted far DESC: (near bits | far bits << 32)
 static uint64_t g_revz_nf_prune_frame;
 static uint32_t g_revz_nf_gen;
+typedef struct { uint64_t frame; FgCameraMat cam; } FgCamSlot;
+static pthread_mutex_t g_fg_cam_mu = PTHREAD_MUTEX_INITIALIZER;
+static FgCamSlot g_fg_cam_tab[16];
 RT_ON_RESET(totk_revz_probe_reset) {
     for (int i = 0; i < 4; i++)
         __atomic_store_n(&g_revz_probe_pairs[i], 0, __ATOMIC_RELAXED);
@@ -1342,6 +1346,19 @@ RT_ON_RESET(totk_revz_probe_reset) {
     g_revz_nf_prune_frame = 0;
     __atomic_fetch_add(&g_revz_nf_gen, 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_revz_nf_mu);
+    pthread_mutex_lock(&g_fg_cam_mu);
+    memset(g_fg_cam_tab, 0, sizeof g_fg_cam_tab);
+    for (int i = 0; i < 16; i++) g_fg_cam_tab[i].frame = UINT64_MAX;
+    pthread_mutex_unlock(&g_fg_cam_mu);
+}
+bool rt_totk_fg_cam_get(uint64_t frame, FgCameraMat *out) {
+    if (!out) return false;
+    pthread_mutex_lock(&g_fg_cam_mu);
+    const FgCamSlot *s = &g_fg_cam_tab[frame & 15u];
+    bool ok = (s->frame == frame && s->cam.valid != 0u);
+    if (ok) *out = s->cam;
+    pthread_mutex_unlock(&g_fg_cam_mu);
+    return ok;
 }
 uint32_t rt_totk_revz_nf_gen(void) {
     return __atomic_load_n(&g_revz_nf_gen, __ATOMIC_ACQUIRE);
@@ -1374,13 +1391,16 @@ int rt_totk_revz_probe_marks(float *orig_out, float *marked_out, int max_n) {
 }
 static int fix_viewinfo_proj(Cpu *c) {
     static int probe_on = -1;
+    static int cam_log = -1;
+    extern bool vk_fg_wants_pre_hud(void);
     bool revz = totk_revz_on();
+    bool want_cam = vk_fg_wants_pre_hud();
     if (!revz) {
         if (probe_on < 0) {
             const char *e = getenv("LARECOMP_REVZ_PROBE");
             probe_on = e && atoi(e) != 0;
         }
-        if (!probe_on) return 0;
+        if (!probe_on && !want_cam) return 0;
     }
     uint64_t view = c->x[19];
     if (!view || !rt_in_guest(view + 0x148, 0x90)) return 0;
@@ -1392,6 +1412,51 @@ static int fix_viewinfo_proj(Cpu *c) {
     memcpy(&near_v, (const void *)(uintptr_t)(view + 0x1c8), 4);
     memcpy(&far_v, (const void *)(uintptr_t)(view + 0x1cc), 4);
     if (!(fabsf(p32 + 1.0f) < 1e-4f && fabsf(p33) < 1e-4f)) return 0;
+    // v101: Capture exact main-world 3D camera matrices (InvView +0xd8, View +0x108, Proj +0x148) for Engine-MV FG.
+    if (want_cam && near_v > 0.001f && far_v >= 500.0f && far_v < 1e7f && far_v > near_v * 2.0f &&
+        rt_in_guest(view + 0x0d8, 0x100)) {
+        float exp_p22 = -(far_v + near_v) / (far_v - near_v);
+        float exp_p23 = -2.0f * far_v * near_v / (far_v - near_v);
+        if (fabsf(p22 - exp_p22) < 2e-3f && fabsf(p23 - exp_p23) < 2e-3f) {
+            FgCameraMat cand;
+            memset(&cand, 0, sizeof cand);
+            memcpy(cand.inv_view, (const void *)(uintptr_t)(view + 0x0d8), sizeof cand.inv_view);
+            memcpy(cand.view_col, (const void *)(uintptr_t)(view + 0x108), sizeof cand.view_col);
+            memcpy(cand.proj,     (const void *)(uintptr_t)(view + 0x148), sizeof cand.proj);
+            cand.near_v = near_v;
+            cand.far_v = far_v;
+            cand.valid = 1u;
+            if (fg_cam_validate(&cand)) {
+                extern uint64_t renderer_present_count(void);
+                uint64_t cur = renderer_present_count();
+                pthread_mutex_lock(&g_fg_cam_mu);
+                FgCamSlot *slot = &g_fg_cam_tab[cur & 15u];
+                if (slot->frame != cur || cand.far_v >= slot->cam.far_v) {
+                    slot->frame = cur;
+                    slot->cam = cand;
+                }
+                pthread_mutex_unlock(&g_fg_cam_mu);
+                if (cam_log < 0) {
+                    const char *e = getenv("LARECOMP_FG_CAM_LOG");
+                    cam_log = e && atoi(e) != 0;
+                }
+                if (cam_log) {
+                    static uint64_t last_log_f = UINT64_MAX;
+                    static int n_cam_log = 0;
+                    if (cur != last_log_f && (n_cam_log < 16 || (cur % 120ull) == 0ull)) {
+                        last_log_f = cur;
+                        n_cam_log++;
+                        LOG("[fg-cam] f=%llu n=%.3f far=%.1f pos=(%.2f,%.2f,%.2f) fwd=(%.3f,%.3f,%.3f) P=(%.3f,%.3f,%.4f,%.4f)\n",
+                            (unsigned long long)cur, near_v, far_v,
+                            cand.inv_view[3], cand.inv_view[7], cand.inv_view[11],
+                            -cand.inv_view[2], -cand.inv_view[6], -cand.inv_view[10],
+                            cand.proj[0], cand.proj[5], cand.proj[2], cand.proj[6]);
+                    }
+                }
+            }
+        }
+    }
+    if (!revz && !probe_on) return 0;
     if (revz) {
         bool accepted = false;
         if (near_v > 0.001f && far_v >= 500.0f && far_v < 1e7f && far_v > near_v * 2.0f) {
@@ -1752,4 +1817,6 @@ bool rt_totk_dyn_ubo_ring_safe(uint64_t addr, uint64_t size) { (void)addr; (void
 uint32_t rt_totk_revz_nf_gen(void) { return 0; }
 int rt_totk_revz_active_nf(float *a, float *b, int n) { (void)a; (void)b; (void)n; return 0; }
 int rt_totk_revz_probe_marks(float *o, float *m, int n) { (void)o; (void)m; (void)n; return 0; }
+#include "nvn/vulkan/fg_camera.h"
+bool rt_totk_fg_cam_get(uint64_t frame, FgCameraMat *out) { (void)frame; (void)out; return false; }
 #endif

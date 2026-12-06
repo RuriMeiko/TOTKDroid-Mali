@@ -624,6 +624,13 @@ def cmd_host(args: argparse.Namespace) -> int:
              "-I", str(REPO_ROOT / "runtime")],
             ["-fsanitize=address,undefined"], [], tmp, strict=strict,
         ))
+        results.append(_run_c_host_test(
+            "test_fg_engine_mv", ["tools/test_fg_engine_mv.c"],
+            ["runtime/npu/npu_framegen.c", "runtime/npu/lsfg_spv_inspect.c"],
+            ["-O2", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+             "-DNPU_FG_HOST_SELFTEST", "-DNPU_FG_NO_MAIN", "-I", str(REPO_ROOT / "runtime")],
+            ["-fsanitize=address,undefined", "-lm"], [], tmp, strict=strict,
+        ))
         results.append(_run_py_host_test(
             "test_shader_dispatch.py",
             ["tools/test_shader_dispatch.py", "tests/test_shader_dispatch.py"],
@@ -1883,6 +1890,11 @@ _ALLOWED_EXTRA_ENV = frozenset({
     "LARECOMP_NPU_SR_WAIT_MS",
     "LARECOMP_NPU_SR_SHARP",
     "LARECOMP_NPU_SR_AA",
+    "LARECOMP_FG_ENGINE_MV",
+    "LARECOMP_FG_CAM_LAG",
+    "LARECOMP_FG_CAM_LOG",
+    "LARECOMP_FG_CAM_VERIFY",
+    "LARECOMP_NPU_V2",
 })
 
 

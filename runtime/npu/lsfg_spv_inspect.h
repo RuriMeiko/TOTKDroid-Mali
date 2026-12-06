@@ -52,6 +52,7 @@ const char *lsfg_spv_class_name(LsfgModClass c);
 #define NPU_FLOW_MAGIC          0x4655504Eu  // "NPUF" little-endian
 #define NPU_FLOW_VERSION        1u
 #define NPU_JOINT_ARCH_V1       1u
+#define NPU_JOINT_ARCH_V2       2u
 
 // Exact layer dimensions for NpuJointNet v1 (all MDLA-native FP16 ops):
 //   Fine stem  : f_conv1 (8->16 3x3), f_dw1 (16 3x3)
@@ -86,6 +87,50 @@ const char *lsfg_spv_class_name(LsfgModClass c);
     NPU_J1_C_PROJ_W  + NPU_J1_C_PROJ_B  + \
     NPU_J1_FUSE_W    + NPU_J1_FUSE_B    + \
     NPU_J1_HEAD_W    + NPU_J1_HEAD_B)  // 6400 FP16 values = 12800 bytes
+
+// Exact layer dimensions for NpuJointNet v2 (4-scale Color+Luma RIFE-style U-Net, 24 MDLA-native FP16 ops, 147080 FP16 weights):
+#define NPU_J2_S0_C1_W   (24u * 3u * 3u * 8u)   // 1728
+#define NPU_J2_S0_C1_B   24u
+#define NPU_J2_S0_DW_W   (1u * 3u * 3u * 24u)   // 216
+#define NPU_J2_S0_DW_B   24u
+#define NPU_J2_S0_C2_W   (24u * 1u * 1u * 24u)  // 576
+#define NPU_J2_S0_C2_B   24u
+#define NPU_J2_S1_C1_W   (32u * 3u * 3u * 8u)   // 2304
+#define NPU_J2_S1_C1_B   32u
+#define NPU_J2_S1_DW_W   (1u * 3u * 3u * 32u)   // 288
+#define NPU_J2_S1_DW_B   32u
+#define NPU_J2_S1_C2_W   (32u * 3u * 3u * 32u)  // 9216
+#define NPU_J2_S1_C2_B   32u
+#define NPU_J2_S2_C1_W   (48u * 3u * 3u * 8u)   // 3456
+#define NPU_J2_S2_C1_B   48u
+#define NPU_J2_S2_DW_W   (1u * 3u * 3u * 48u)   // 432
+#define NPU_J2_S2_DW_B   48u
+#define NPU_J2_S2_C2_W   (48u * 3u * 3u * 48u)  // 20736
+#define NPU_J2_S2_C2_B   48u
+#define NPU_J2_S3_C1_W   (64u * 3u * 3u * 8u)   // 4608
+#define NPU_J2_S3_C1_B   64u
+#define NPU_J2_S3_C2_W   (64u * 3u * 3u * 64u)  // 36864
+#define NPU_J2_S3_C2_B   64u
+#define NPU_J2_S3_C3_W   (32u * 3u * 3u * 64u)  // 18432
+#define NPU_J2_S3_C3_B   32u
+#define NPU_J2_D2_C1_W   (32u * 3u * 3u * 80u)  // 23040
+#define NPU_J2_D2_C1_B   32u
+#define NPU_J2_D1_C1_W   (24u * 3u * 3u * 64u)  // 13824
+#define NPU_J2_D1_C1_B   24u
+#define NPU_J2_D0_C1_W   (24u * 3u * 3u * 48u)  // 10368
+#define NPU_J2_D0_C1_B   24u
+#define NPU_J2_D0_DW_W   (1u * 3u * 3u * 24u)   // 216
+#define NPU_J2_D0_DW_B   24u
+#define NPU_J2_HEAD_W    (8u * 1u * 1u * 24u)   // 192
+#define NPU_J2_HEAD_B    8u
+
+#define NPU_JOINT_V2_TOTAL_FP16 ( \
+    NPU_J2_S0_C1_W + NPU_J2_S0_C1_B + NPU_J2_S0_DW_W + NPU_J2_S0_DW_B + NPU_J2_S0_C2_W + NPU_J2_S0_C2_B + \
+    NPU_J2_S1_C1_W + NPU_J2_S1_C1_B + NPU_J2_S1_DW_W + NPU_J2_S1_DW_B + NPU_J2_S1_C2_W + NPU_J2_S1_C2_B + \
+    NPU_J2_S2_C1_W + NPU_J2_S2_C1_B + NPU_J2_S2_DW_W + NPU_J2_S2_DW_B + NPU_J2_S2_C2_W + NPU_J2_S2_C2_B + \
+    NPU_J2_S3_C1_W + NPU_J2_S3_C1_B + NPU_J2_S3_C2_W + NPU_J2_S3_C2_B + NPU_J2_S3_C3_W + NPU_J2_S3_C3_B + \
+    NPU_J2_D2_C1_W + NPU_J2_D2_C1_B + NPU_J2_D1_C1_W + NPU_J2_D1_C1_B + \
+    NPU_J2_D0_C1_W + NPU_J2_D0_C1_B + NPU_J2_D0_DW_W + NPU_J2_D0_DW_B + NPU_J2_HEAD_W  + NPU_J2_HEAD_B)  // 147080 FP16 = 294160 B
 
 typedef struct {
     uint32_t magic;

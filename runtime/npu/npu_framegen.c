@@ -5,6 +5,10 @@
 //       runtime/npu/npu_framegen.c runtime/npu/lsfg_spv_inspect.c -lm -o /dev/shm/npu_fg_test
 #include "npu_framegen.h"
 #include "lsfg_spv_inspect.h"
+#if __has_include("npu_joint_v2_weights.h")
+#define NPU_JOINT_V2_BUILT_IN 1
+#include "npu_joint_v2_weights.h"
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -239,6 +243,194 @@ void npu_joint_v1_init_default_fp16(uint16_t *out_fp16) {
     free(f);
 }
 
+void npu_joint_v2_init_default_fp16(uint16_t *out_fp16) {
+    if (!out_fp16) return;
+#ifdef NPU_JOINT_V2_BUILT_IN
+    memcpy(out_fp16, k_npu_joint_v2_fp16, NPU_JOINT_V2_TOTAL_FP16 * sizeof(uint16_t));
+#else
+    memset(out_fp16, 0, NPU_JOINT_V2_TOTAL_FP16 * sizeof(uint16_t));
+#endif
+}
+
+static void v2_ref_conv2d(const float *x, int H, int W, int Cin, const float *w, const float *b,
+                          int Cout, int K, bool relu, float *y) {
+    int pad = K / 2;
+    for (int r = 0; r < H; r++) {
+        for (int c = 0; c < W; c++) {
+            for (int o = 0; o < Cout; o++) {
+                float acc = b[o];
+                for (int kr = 0; kr < K; kr++) {
+                    int ir = r + kr - pad;
+                    if (ir < 0 || ir >= H) continue;
+                    for (int kc = 0; kc < K; kc++) {
+                        int ic = c + kc - pad;
+                        if (ic < 0 || ic >= W) continue;
+                        const float *xp = x + ((size_t)ir * (size_t)W + (size_t)ic) * (size_t)Cin;
+                        const float *wp = w + ((((size_t)o * (size_t)K + (size_t)kr) * (size_t)K + (size_t)kc) * (size_t)Cin);
+                        for (int ci = 0; ci < Cin; ci++) acc += xp[ci] * wp[ci];
+                    }
+                }
+                if (relu && acc < 0.0f) acc = 0.0f;
+                y[((size_t)r * (size_t)W + (size_t)c) * (size_t)Cout + (size_t)o] = acc;
+            }
+        }
+    }
+}
+
+static void v2_ref_dwconv2d(const float *x, int H, int W, int C, const float *w, const float *b, bool relu, float *y) {
+    for (int r = 0; r < H; r++) {
+        for (int c = 0; c < W; c++) {
+            for (int ch = 0; ch < C; ch++) {
+                float acc = b[ch];
+                for (int kr = 0; kr < 3; kr++) {
+                    int ir = r + kr - 1;
+                    if (ir < 0 || ir >= H) continue;
+                    for (int kc = 0; kc < 3; kc++) {
+                        int ic = c + kc - 1;
+                        if (ic < 0 || ic >= W) continue;
+                        acc += x[((size_t)ir * (size_t)W + (size_t)ic) * (size_t)C + (size_t)ch] *
+                               w[((size_t)kr * 3u + (size_t)kc) * (size_t)C + (size_t)ch];
+                    }
+                }
+                if (relu && acc < 0.0f) acc = 0.0f;
+                y[((size_t)r * (size_t)W + (size_t)c) * (size_t)C + (size_t)ch] = acc;
+            }
+        }
+    }
+}
+
+static void v2_ref_avgpool2x2(const float *x, int H, int W, int C, float *y) {
+    int Ho = (H + 1) / 2, Wo = (W + 1) / 2;
+    for (int r = 0; r < Ho; r++) {
+        for (int c = 0; c < Wo; c++) {
+            for (int ch = 0; ch < C; ch++) {
+                float s = 0.0f;
+                int cnt = 0;
+                for (int dr = 0; dr < 2; dr++) {
+                    int ir = r * 2 + dr;
+                    if (ir >= H) continue;
+                    for (int dc = 0; dc < 2; dc++) {
+                        int ic = c * 2 + dc;
+                        if (ic >= W) continue;
+                        s += x[((size_t)ir * (size_t)W + (size_t)ic) * (size_t)C + (size_t)ch];
+                        cnt++;
+                    }
+                }
+                y[((size_t)r * (size_t)Wo + (size_t)c) * (size_t)C + (size_t)ch] = s / (float)(cnt > 0 ? cnt : 1);
+            }
+        }
+    }
+}
+
+static void v2_ref_concat_up(const float *skip, int H, int W, int Cs, const float *low, int Hl, int Wl, int Cl, float *dst) {
+    int Cout = Cs + Cl;
+    for (int r = 0; r < H; r++) {
+        float fy = (float)r * (float)Hl / (float)H;
+        int y0 = (int)fy;
+        int y1 = y0 + 1 < Hl ? y0 + 1 : Hl - 1;
+        float wy = fy - (float)y0;
+        for (int c = 0; c < W; c++) {
+            float fx = (float)c * (float)Wl / (float)W;
+            int x0 = (int)fx;
+            int x1 = x0 + 1 < Wl ? x0 + 1 : Wl - 1;
+            float wx = fx - (float)x0;
+            float *o = dst + ((size_t)r * (size_t)W + (size_t)c) * (size_t)Cout;
+            memcpy(o, skip + ((size_t)r * (size_t)W + (size_t)c) * (size_t)Cs, (size_t)Cs * sizeof(float));
+            for (int ch = 0; ch < Cl; ch++) {
+                float v00 = low[((size_t)y0 * (size_t)Wl + (size_t)x0) * (size_t)Cl + (size_t)ch];
+                float v01 = low[((size_t)y0 * (size_t)Wl + (size_t)x1) * (size_t)Cl + (size_t)ch];
+                float v10 = low[((size_t)y1 * (size_t)Wl + (size_t)x0) * (size_t)Cl + (size_t)ch];
+                float v11 = low[((size_t)y1 * (size_t)Wl + (size_t)x1) * (size_t)Cl + (size_t)ch];
+                o[Cs + ch] = (v00 * (1.0f - wx) + v01 * wx) * (1.0f - wy) +
+                             (v10 * (1.0f - wx) + v11 * wx) * wy;
+            }
+        }
+    }
+}
+
+void npu_joint_v2_ref_forward(const float *in, int H, int W, const uint16_t *w_f16, float *out) {
+    float *wf = (float *)malloc(NPU_JOINT_V2_TOTAL_FP16 * sizeof(float));
+    if (!wf) return;
+    for (size_t i = 0; i < NPU_JOINT_V2_TOTAL_FP16; i++) wf[i] = fg_f16_to_f32(w_f16[i]);
+    size_t off = 0;
+#define TAKE(n) (wf + (off += (n)) - (n))
+    const float *s0_c1_w = TAKE(NPU_J2_S0_C1_W), *s0_c1_b = TAKE(NPU_J2_S0_C1_B);
+    const float *s0_dw_w = TAKE(NPU_J2_S0_DW_W), *s0_dw_b = TAKE(NPU_J2_S0_DW_B);
+    const float *s0_c2_w = TAKE(NPU_J2_S0_C2_W), *s0_c2_b = TAKE(NPU_J2_S0_C2_B);
+    const float *s1_c1_w = TAKE(NPU_J2_S1_C1_W), *s1_c1_b = TAKE(NPU_J2_S1_C1_B);
+    const float *s1_dw_w = TAKE(NPU_J2_S1_DW_W), *s1_dw_b = TAKE(NPU_J2_S1_DW_B);
+    const float *s1_c2_w = TAKE(NPU_J2_S1_C2_W), *s1_c2_b = TAKE(NPU_J2_S1_C2_B);
+    const float *s2_c1_w = TAKE(NPU_J2_S2_C1_W), *s2_c1_b = TAKE(NPU_J2_S2_C1_B);
+    const float *s2_dw_w = TAKE(NPU_J2_S2_DW_W), *s2_dw_b = TAKE(NPU_J2_S2_DW_B);
+    const float *s2_c2_w = TAKE(NPU_J2_S2_C2_W), *s2_c2_b = TAKE(NPU_J2_S2_C2_B);
+    const float *s3_c1_w = TAKE(NPU_J2_S3_C1_W), *s3_c1_b = TAKE(NPU_J2_S3_C1_B);
+    const float *s3_c2_w = TAKE(NPU_J2_S3_C2_W), *s3_c2_b = TAKE(NPU_J2_S3_C2_B);
+    const float *s3_c3_w = TAKE(NPU_J2_S3_C3_W), *s3_c3_b = TAKE(NPU_J2_S3_C3_B);
+    const float *d2_c1_w = TAKE(NPU_J2_D2_C1_W), *d2_c1_b = TAKE(NPU_J2_D2_C1_B);
+    const float *d1_c1_w = TAKE(NPU_J2_D1_C1_W), *d1_c1_b = TAKE(NPU_J2_D1_C1_B);
+    const float *d0_c1_w = TAKE(NPU_J2_D0_C1_W), *d0_c1_b = TAKE(NPU_J2_D0_C1_B);
+    const float *d0_dw_w = TAKE(NPU_J2_D0_DW_W), *d0_dw_b = TAKE(NPU_J2_D0_DW_B);
+    const float *hd_w    = TAKE(NPU_J2_HEAD_W),  *hd_b    = TAKE(NPU_J2_HEAD_B);
+#undef TAKE
+    int H1 = (H + 1) / 2, W1 = (W + 1) / 2;
+    int H2 = (H1 + 1) / 2, W2 = (W1 + 1) / 2;
+    int H3 = (H2 + 1) / 2, W3 = (W2 + 1) / 2;
+    float *t0a = (float *)calloc((size_t)H * W * 24, sizeof(float));
+    float *t0b = (float *)calloc((size_t)H * W * 24, sizeof(float));
+    float *s0  = (float *)calloc((size_t)H * W * 24, sizeof(float));
+    float *p1  = (float *)calloc((size_t)H1 * W1 * 8, sizeof(float));
+    float *t1a = (float *)calloc((size_t)H1 * W1 * 32, sizeof(float));
+    float *t1b = (float *)calloc((size_t)H1 * W1 * 32, sizeof(float));
+    float *s1  = (float *)calloc((size_t)H1 * W1 * 32, sizeof(float));
+    float *p2  = (float *)calloc((size_t)H2 * W2 * 8, sizeof(float));
+    float *t2a = (float *)calloc((size_t)H2 * W2 * 48, sizeof(float));
+    float *t2b = (float *)calloc((size_t)H2 * W2 * 48, sizeof(float));
+    float *s2  = (float *)calloc((size_t)H2 * W2 * 48, sizeof(float));
+    float *p3  = (float *)calloc((size_t)H3 * W3 * 8, sizeof(float));
+    float *t3a = (float *)calloc((size_t)H3 * W3 * 64, sizeof(float));
+    float *t3b = (float *)calloc((size_t)H3 * W3 * 64, sizeof(float));
+    float *s3  = (float *)calloc((size_t)H3 * W3 * 32, sizeof(float));
+    float *c2  = (float *)calloc((size_t)H2 * W2 * 80, sizeof(float));
+    float *d2  = (float *)calloc((size_t)H2 * W2 * 32, sizeof(float));
+    float *c1  = (float *)calloc((size_t)H1 * W1 * 64, sizeof(float));
+    float *d1  = (float *)calloc((size_t)H1 * W1 * 24, sizeof(float));
+    float *c0  = (float *)calloc((size_t)H * W * 48, sizeof(float));
+    float *d0a = (float *)calloc((size_t)H * W * 24, sizeof(float));
+    float *d0b = (float *)calloc((size_t)H * W * 24, sizeof(float));
+
+    v2_ref_conv2d(in, H, W, 8, s0_c1_w, s0_c1_b, 24, 3, true, t0a);
+    v2_ref_dwconv2d(t0a, H, W, 24, s0_dw_w, s0_dw_b, true, t0b);
+    v2_ref_conv2d(t0b, H, W, 24, s0_c2_w, s0_c2_b, 24, 1, true, s0);
+
+    v2_ref_avgpool2x2(in, H, W, 8, p1);
+    v2_ref_conv2d(p1, H1, W1, 8, s1_c1_w, s1_c1_b, 32, 3, true, t1a);
+    v2_ref_dwconv2d(t1a, H1, W1, 32, s1_dw_w, s1_dw_b, true, t1b);
+    v2_ref_conv2d(t1b, H1, W1, 32, s1_c2_w, s1_c2_b, 32, 3, true, s1);
+
+    v2_ref_avgpool2x2(p1, H1, W1, 8, p2);
+    v2_ref_conv2d(p2, H2, W2, 8, s2_c1_w, s2_c1_b, 48, 3, true, t2a);
+    v2_ref_dwconv2d(t2a, H2, W2, 48, s2_dw_w, s2_dw_b, true, t2b);
+    v2_ref_conv2d(t2b, H2, W2, 48, s2_c2_w, s2_c2_b, 48, 3, true, s2);
+
+    v2_ref_avgpool2x2(p2, H2, W2, 8, p3);
+    v2_ref_conv2d(p3, H3, W3, 8, s3_c1_w, s3_c1_b, 64, 3, true, t3a);
+    v2_ref_conv2d(t3a, H3, W3, 64, s3_c2_w, s3_c2_b, 64, 3, true, t3b);
+    v2_ref_conv2d(t3b, H3, W3, 64, s3_c3_w, s3_c3_b, 32, 3, true, s3);
+
+    v2_ref_concat_up(s2, H2, W2, 48, s3, H3, W3, 32, c2);
+    v2_ref_conv2d(c2, H2, W2, 80, d2_c1_w, d2_c1_b, 32, 3, true, d2);
+    v2_ref_concat_up(s1, H1, W1, 32, d2, H2, W2, 32, c1);
+    v2_ref_conv2d(c1, H1, W1, 64, d1_c1_w, d1_c1_b, 24, 3, true, d1);
+    v2_ref_concat_up(s0, H, W, 24, d1, H1, W1, 24, c0);
+    v2_ref_conv2d(c0, H, W, 48, d0_c1_w, d0_c1_b, 24, 3, true, d0a);
+    v2_ref_dwconv2d(d0a, H, W, 24, d0_dw_w, d0_dw_b, true, d0b);
+    v2_ref_conv2d(d0b, H, W, 24, hd_w, hd_b, 8, 1, false, out);
+
+    free(wf); free(t0a); free(t0b); free(s0); free(p1); free(t1a); free(t1b); free(s1);
+    free(p2); free(t2a); free(t2b); free(s2); free(p3); free(t3a); free(t3b); free(s3);
+    free(c2); free(d2); free(c1); free(d1); free(c0); free(d0a); free(d0b);
+}
+
 // Pure-C mirror of npu_synth.frag HUD re-composition math (tested on host with ASan/UBSan)
 void npu_hud_recomposite_pixel(const float warped_sr[3], const float clean_curr[3], const float final_curr[3],
                                float out_rgb[3]) {
@@ -313,6 +505,7 @@ enum {
     NN_FUSED_NONE = 0,
     NN_FUSED_RELU = 1,
     NN_PADDING_SAME = 1,
+    NN_PREF_LOW_POWER = 0,
     NN_PREF_SUSTAINED_SPEED = 2,
     NN_DEV_ACCELERATOR = 4,
 };
@@ -527,7 +720,10 @@ static struct {
     pthread_cond_t cv_done;
     ANeuralNetworksModel *model;
     ANeuralNetworksCompilation *comp;
-    uint16_t *weights_fp16;  // kept alive for model compilation
+    uint16_t *weights_fp16;     // v1 weights (fallback / LARECOMP_NPU_V2=0)
+    uint16_t *weights_v2_fp16;  // v2 4-scale U-Net weights (147080 FP16)
+    bool want_v2;
+    bool using_v2;
     NpuSlot slots[NPU_FG_SLOTS];
     NpuFgStats stats;
     char status[256];
@@ -755,7 +951,9 @@ static bool build_joint_nnapi_model(uint32_t H, uint32_t W, const uint16_t *w, A
         g_nn.modelFree(m);
         return false;
     }
-    if (g_nn.compSetPref) g_nn.compSetPref(comp, NN_PREF_SUSTAINED_SPEED);
+    // v101: LOW_POWER runs NpuJointNet v2 at efficient MDLA OPP (~2-4 ms << 33 ms 30Hz budget) instead of
+    // turbo-clocking at 0.61 ms and burning shared MT6991 SoC TDP/skin headroom.
+    if (g_nn.compSetPref) g_nn.compSetPref(comp, NN_PREF_LOW_POWER);
     uint64_t t0 = mono_ns();
     if (g_nn.compFinish(comp) != 0) {
         g_nn.compFree(comp);
@@ -763,6 +961,170 @@ static bool build_joint_nnapi_model(uint32_t H, uint32_t W, const uint16_t *w, A
         return false;
     }
     LOG("[npu-fg] compiled NpuJointNet v1 (%ux%u FP16, 10 ops, 100%% accelerator) in %.1f ms\n",
+        W, H, (double)(mono_ns() - t0) / 1e6);
+    *m_out = m;
+    *c_out = comp;
+    return true;
+}
+
+static bool build_joint_nnapi_model_v2(uint32_t H, uint32_t W, const uint16_t *w, ANeuralNetworksDevice *dev,
+                                       ANeuralNetworksModel **m_out, ANeuralNetworksCompilation **c_out) {
+    ANeuralNetworksModel *m = NULL;
+    if (g_nn.modelCreate(&m) != 0 || !m) return false;
+
+    uint32_t idx = 0;
+    uint32_t H1 = (H + 1u) / 2u, W1 = (W + 1u) / 2u;
+    uint32_t H2 = (H1 + 1u) / 2u, W2 = (W1 + 1u) / 2u;
+    uint32_t H3 = (H2 + 1u) / 2u, W3 = (W2 + 1u) / 2u;
+    size_t off = 0;
+#define WTAKE(n) (w + (off += (n)) - (n))
+    const uint16_t *s0_c1_w = WTAKE(NPU_J2_S0_C1_W), *s0_c1_b = WTAKE(NPU_J2_S0_C1_B);
+    const uint16_t *s0_dw_w = WTAKE(NPU_J2_S0_DW_W), *s0_dw_b = WTAKE(NPU_J2_S0_DW_B);
+    const uint16_t *s0_c2_w = WTAKE(NPU_J2_S0_C2_W), *s0_c2_b = WTAKE(NPU_J2_S0_C2_B);
+    const uint16_t *s1_c1_w = WTAKE(NPU_J2_S1_C1_W), *s1_c1_b = WTAKE(NPU_J2_S1_C1_B);
+    const uint16_t *s1_dw_w = WTAKE(NPU_J2_S1_DW_W), *s1_dw_b = WTAKE(NPU_J2_S1_DW_B);
+    const uint16_t *s1_c2_w = WTAKE(NPU_J2_S1_C2_W), *s1_c2_b = WTAKE(NPU_J2_S1_C2_B);
+    const uint16_t *s2_c1_w = WTAKE(NPU_J2_S2_C1_W), *s2_c1_b = WTAKE(NPU_J2_S2_C1_B);
+    const uint16_t *s2_dw_w = WTAKE(NPU_J2_S2_DW_W), *s2_dw_b = WTAKE(NPU_J2_S2_DW_B);
+    const uint16_t *s2_c2_w = WTAKE(NPU_J2_S2_C2_W), *s2_c2_b = WTAKE(NPU_J2_S2_C2_B);
+    const uint16_t *s3_c1_w = WTAKE(NPU_J2_S3_C1_W), *s3_c1_b = WTAKE(NPU_J2_S3_C1_B);
+    const uint16_t *s3_c2_w = WTAKE(NPU_J2_S3_C2_W), *s3_c2_b = WTAKE(NPU_J2_S3_C2_B);
+    const uint16_t *s3_c3_w = WTAKE(NPU_J2_S3_C3_W), *s3_c3_b = WTAKE(NPU_J2_S3_C3_B);
+    const uint16_t *d2_c1_w = WTAKE(NPU_J2_D2_C1_W), *d2_c1_b = WTAKE(NPU_J2_D2_C1_B);
+    const uint16_t *d1_c1_w = WTAKE(NPU_J2_D1_C1_W), *d1_c1_b = WTAKE(NPU_J2_D1_C1_B);
+    const uint16_t *d0_c1_w = WTAKE(NPU_J2_D0_C1_W), *d0_c1_b = WTAKE(NPU_J2_D0_C1_B);
+    const uint16_t *d0_dw_w = WTAKE(NPU_J2_D0_DW_W), *d0_dw_b = WTAKE(NPU_J2_D0_DW_B);
+    const uint16_t *hd_w    = WTAKE(NPU_J2_HEAD_W),  *hd_b    = WTAKE(NPU_J2_HEAD_B);
+#undef WTAKE
+
+    uint32_t pad_same = nn_add_i32(m, &idx, NN_PADDING_SAME);
+    uint32_t s1_i     = nn_add_i32(m, &idx, 1);
+    uint32_t s2_i     = nn_add_i32(m, &idx, 2);
+    uint32_t act_relu = nn_add_i32(m, &idx, NN_FUSED_RELU);
+    uint32_t act_none = nn_add_i32(m, &idx, NN_FUSED_NONE);
+    uint32_t axis3    = nn_add_i32(m, &idx, 3);
+    uint32_t dim_w0 = nn_add_i32(m, &idx, (int32_t)W),  dim_h0 = nn_add_i32(m, &idx, (int32_t)H);
+    uint32_t dim_w1 = nn_add_i32(m, &idx, (int32_t)W1), dim_h1 = nn_add_i32(m, &idx, (int32_t)H1);
+    uint32_t dim_w2 = nn_add_i32(m, &idx, (int32_t)W2), dim_h2 = nn_add_i32(m, &idx, (int32_t)H2);
+
+    uint32_t op_in = nn_add_tensor(m, &idx, 1, H, W, 8);
+
+#define ADD_CONV(in_t, oh, ow, cout, k, cin, wp, bp, act, out_t) do { \
+    uint32_t tw_ = nn_add_const_4d(m, &idx, (cout), (k), (k), (cin), (wp)); \
+    uint32_t tb_ = nn_add_vec(m, &idx, (cout), (bp)); \
+    (out_t) = nn_add_tensor(m, &idx, 1, (oh), (ow), (cout)); \
+    uint32_t ins_[] = {(in_t), tw_, tb_, pad_same, s1_i, s1_i, (act)}; \
+    g_nn.modelAddOperation(m, NN_OP_CONV_2D, 7, ins_, 1, &(out_t)); \
+} while (0)
+#define ADD_DW(in_t, oh, ow, ch, wp, bp, act, out_t) do { \
+    uint32_t tw_ = nn_add_const_4d(m, &idx, 1, 3, 3, (ch), (wp)); \
+    uint32_t tb_ = nn_add_vec(m, &idx, (ch), (bp)); \
+    (out_t) = nn_add_tensor(m, &idx, 1, (oh), (ow), (ch)); \
+    uint32_t ins_[] = {(in_t), tw_, tb_, pad_same, s1_i, s1_i, s1_i, (act)}; \
+    g_nn.modelAddOperation(m, NN_OP_DEPTHWISE_CONV_2D, 8, ins_, 1, &(out_t)); \
+} while (0)
+#define ADD_POOL(in_t, oh, ow, ch, out_t) do { \
+    (out_t) = nn_add_tensor(m, &idx, 1, (oh), (ow), (ch)); \
+    uint32_t ins_[] = {(in_t), pad_same, s2_i, s2_i, s2_i, s2_i, act_none}; \
+    g_nn.modelAddOperation(m, NN_OP_AVERAGE_POOL_2D, 7, ins_, 1, &(out_t)); \
+} while (0)
+#define ADD_UP(in_t, oh, ow, ch, dw_id, dh_id, out_t) do { \
+    (out_t) = nn_add_tensor(m, &idx, 1, (oh), (ow), (ch)); \
+    uint32_t ins_[] = {(in_t), (dw_id), (dh_id)}; \
+    g_nn.modelAddOperation(m, NN_OP_RESIZE_BILINEAR, 3, ins_, 1, &(out_t)); \
+} while (0)
+#define ADD_CAT(a_t, b_t, oh, ow, cout, out_t) do { \
+    (out_t) = nn_add_tensor(m, &idx, 1, (oh), (ow), (cout)); \
+    uint32_t ins_[] = {(a_t), (b_t), axis3}; \
+    g_nn.modelAddOperation(m, NN_OP_CONCATENATION, 3, ins_, 1, &(out_t)); \
+} while (0)
+
+    // Scale 0 (ops 0..2)
+    uint32_t t_s0_1, t_s0_2, t_s0;
+    ADD_CONV(op_in, H, W, 24, 3, 8, s0_c1_w, s0_c1_b, act_relu, t_s0_1);
+    ADD_DW(t_s0_1, H, W, 24, s0_dw_w, s0_dw_b, act_relu, t_s0_2);
+    ADD_CONV(t_s0_2, H, W, 24, 1, 24, s0_c2_w, s0_c2_b, act_relu, t_s0);
+
+    // Scale 1 (ops 3..6)
+    uint32_t t_p1, t_s1_1, t_s1_2, t_s1;
+    ADD_POOL(op_in, H1, W1, 8, t_p1);
+    ADD_CONV(t_p1, H1, W1, 32, 3, 8, s1_c1_w, s1_c1_b, act_relu, t_s1_1);
+    ADD_DW(t_s1_1, H1, W1, 32, s1_dw_w, s1_dw_b, act_relu, t_s1_2);
+    ADD_CONV(t_s1_2, H1, W1, 32, 3, 32, s1_c2_w, s1_c2_b, act_relu, t_s1);
+
+    // Scale 2 (ops 7..10)
+    uint32_t t_p2, t_s2_1, t_s2_2, t_s2;
+    ADD_POOL(t_p1, H2, W2, 8, t_p2);
+    ADD_CONV(t_p2, H2, W2, 48, 3, 8, s2_c1_w, s2_c1_b, act_relu, t_s2_1);
+    ADD_DW(t_s2_1, H2, W2, 48, s2_dw_w, s2_dw_b, act_relu, t_s2_2);
+    ADD_CONV(t_s2_2, H2, W2, 48, 3, 48, s2_c2_w, s2_c2_b, act_relu, t_s2);
+
+    // Scale 3 (ops 11..15)
+    uint32_t t_p3, t_s3_1, t_s3_2, t_s3, t_u3;
+    ADD_POOL(t_p2, H3, W3, 8, t_p3);
+    ADD_CONV(t_p3, H3, W3, 64, 3, 8, s3_c1_w, s3_c1_b, act_relu, t_s3_1);
+    ADD_CONV(t_s3_1, H3, W3, 64, 3, 64, s3_c2_w, s3_c2_b, act_relu, t_s3_2);
+    ADD_CONV(t_s3_2, H3, W3, 32, 3, 64, s3_c3_w, s3_c3_b, act_relu, t_s3);
+    ADD_UP(t_s3, H2, W2, 32, dim_w2, dim_h2, t_u3);
+
+    // Decoder 2 (ops 16..18)
+    uint32_t t_cat2, t_d2, t_u2;
+    ADD_CAT(t_s2, t_u3, H2, W2, 80, t_cat2);
+    ADD_CONV(t_cat2, H2, W2, 32, 3, 80, d2_c1_w, d2_c1_b, act_relu, t_d2);
+    ADD_UP(t_d2, H1, W1, 32, dim_w1, dim_h1, t_u2);
+
+    // Decoder 1 (ops 19..21)
+    uint32_t t_cat1, t_d1, t_u1;
+    ADD_CAT(t_s1, t_u2, H1, W1, 64, t_cat1);
+    ADD_CONV(t_cat1, H1, W1, 24, 3, 64, d1_c1_w, d1_c1_b, act_relu, t_d1);
+    ADD_UP(t_d1, H, W, 24, dim_w0, dim_h0, t_u1);
+
+    // Decoder 0 + Head (ops 22..25)
+    uint32_t t_cat0, t_d0_1, t_d0_2, op_out;
+    ADD_CAT(t_s0, t_u1, H, W, 48, t_cat0);
+    ADD_CONV(t_cat0, H, W, 24, 3, 48, d0_c1_w, d0_c1_b, act_relu, t_d0_1);
+    ADD_DW(t_d0_1, H, W, 24, d0_dw_w, d0_dw_b, act_relu, t_d0_2);
+    ADD_CONV(t_d0_2, H, W, 8, 1, 24, hd_w, hd_b, act_none, op_out);
+
+#undef ADD_CONV
+#undef ADD_DW
+#undef ADD_POOL
+#undef ADD_UP
+#undef ADD_CAT
+
+    if (g_nn.modelIdentifyInputsAndOutputs(m, 1, &op_in, 1, &op_out) != 0 ||
+        g_nn.modelFinish(m) != 0) {
+        g_nn.modelFree(m);
+        return false;
+    }
+
+    bool sup[32] = {0};
+    const ANeuralNetworksDevice *devs[1] = {dev};
+    if (g_nn.modelGetSupportedOps && g_nn.modelGetSupportedOps(m, devs, 1, sup) == 0) {
+        for (int k = 0; k < 26; k++) {
+            if (!sup[k]) {
+                LOG("[npu-fg] v2 op %d unsupported on pinned NPU device — falling back to v1\n", k);
+                g_nn.modelFree(m);
+                return false;
+            }
+        }
+    }
+
+    ANeuralNetworksCompilation *comp = NULL;
+    if (g_nn.compCreateForDevices(m, devs, 1, &comp) != 0 || !comp) {
+        g_nn.modelFree(m);
+        return false;
+    }
+    // v101: LOW_POWER runs NpuJointNet v2 at efficient MDLA OPP (~2-4 ms << 33 ms 30Hz budget) instead of
+    // turbo-clocking at 0.61 ms and burning shared MT6991 SoC TDP/skin headroom.
+    if (g_nn.compSetPref) g_nn.compSetPref(comp, NN_PREF_LOW_POWER);
+    uint64_t t0 = mono_ns();
+    if (g_nn.compFinish(comp) != 0) {
+        g_nn.compFree(comp);
+        g_nn.modelFree(m);
+        return false;
+    }
+    LOG("[npu-fg] compiled NpuJointNet v2 (%ux%u FP16, 4-scale U-Net, 26 ops, 147080 params, 100%% accelerator) in %.1f ms\n",
         W, H, (double)(mono_ns() - t0) / 1e6);
     *m_out = m;
     *c_out = comp;
@@ -962,9 +1324,19 @@ static bool verify_npu_slot0_canary(uint32_t H, uint32_t W) {
 
 static bool npu_fg_try_init_device(ANeuralNetworksDevice *dev, const char *dev_name,
                                    uint32_t grid_w, uint32_t grid_h) {
-    if (!build_joint_nnapi_model(grid_h, grid_w, G.weights_fp16, dev, &G.model, &G.comp)) {
-        LOG("[npu-fg] [%s] compilation failed on %s\n", g_nn.api_label, dev_name);
-        return false;
+    G.using_v2 = false;
+    bool built = false;
+    if (G.want_v2 && G.weights_v2_fp16) {
+        if (build_joint_nnapi_model_v2(grid_h, grid_w, G.weights_v2_fp16, dev, &G.model, &G.comp)) {
+            G.using_v2 = true;
+            built = true;
+        }
+    }
+    if (!built) {
+        if (!build_joint_nnapi_model(grid_h, grid_w, G.weights_fp16, dev, &G.model, &G.comp)) {
+            LOG("[npu-fg] [%s] compilation failed on %s\n", g_nn.api_label, dev_name);
+            return false;
+        }
     }
 
     uint32_t align = 64u, pad = 64u;
@@ -1024,10 +1396,16 @@ static bool npu_fg_try_init_device(ANeuralNetworksDevice *dev, const char *dev_n
 
     if (!verify_npu_slot0_canary(grid_h, grid_w)) {
         npu_fg_cleanup_backend_objs();
+        if (G.using_v2) {
+            LOG("[npu-fg] v2 canary failed on %s — retrying v1 fallback\n", dev_name);
+            G.want_v2 = false;
+            return npu_fg_try_init_device(dev, dev_name, grid_w, grid_h);
+        }
         return false;
     }
 
-    snprintf(G.stats.device_name, sizeof G.stats.device_name, "%s:%s", g_nn.api_label, dev_name);
+    snprintf(G.stats.device_name, sizeof G.stats.device_name, "%s:%s%s", g_nn.api_label, dev_name,
+             G.using_v2 ? ":v2" : "");
     return true;
 }
 
@@ -1102,7 +1480,11 @@ bool npu_fg_init(uint32_t grid_w, uint32_t grid_h) {
     G.stats.grid_w = grid_w;
     G.stats.grid_h = grid_h;
 
-    // Load .npuflow v1 weights if present, otherwise use calibrated analytical defaults
+    // Load NpuJointNet v2 (default on when built-in or external .npuflow v2 file present; opt-out LARECOMP_NPU_V2=0)
+    const char *v2_env = getenv("LARECOMP_NPU_V2");
+    bool allow_v2 = (!v2_env || !*v2_env || atoi(v2_env) != 0);
+    G.want_v2 = false;
+    G.weights_v2_fp16 = NULL;
     G.weights_fp16 = (uint16_t *)malloc(NPU_JOINT_V1_TOTAL_FP16 * sizeof(uint16_t));
     if (!G.weights_fp16) return false;
     bool loaded_ext = false;
@@ -1113,14 +1495,36 @@ bool npu_fg_init(uint32_t grid_w, uint32_t grid_h) {
         else snprintf(wpath, sizeof wpath, "%s/npu_flow_fp16.bin", rt_data_root());
         NpuFlowHeader hdr;
         char err[128];
-        if (npu_flow_weights_load(wpath, &hdr, G.weights_fp16, NPU_JOINT_V1_TOTAL_FP16, err, sizeof err)) {
+        if (allow_v2) {
+            uint16_t *v2_buf = (uint16_t *)malloc(NPU_JOINT_V2_TOTAL_FP16 * sizeof(uint16_t));
+            if (v2_buf) {
+                if (npu_flow_weights_load(wpath, &hdr, v2_buf, NPU_JOINT_V2_TOTAL_FP16, err, sizeof err)) {
+                    G.weights_v2_fp16 = v2_buf;
+                    G.want_v2 = true;
+                    loaded_ext = true;
+                    LOG("[npu-fg] loaded .npuflow v2 weights from %s (%u params)\n", wpath, NPU_JOINT_V2_TOTAL_FP16);
+                } else {
+#ifdef NPU_JOINT_V2_BUILT_IN
+                    npu_joint_v2_init_default_fp16(v2_buf);
+                    G.weights_v2_fp16 = v2_buf;
+                    G.want_v2 = true;
+                    LOG("[npu-fg] using built-in trained NpuJointNet v2 FP16 weights (%u params)\n", NPU_JOINT_V2_TOTAL_FP16);
+#else
+                    free(v2_buf);
+#endif
+                }
+            }
+        }
+        if (!loaded_ext && npu_flow_weights_load(wpath, &hdr, G.weights_fp16, NPU_JOINT_V1_TOTAL_FP16, err, sizeof err)) {
             loaded_ext = true;
-            LOG("[npu-fg] loaded .npuflow v%u weights from %s (flags=0x%x)\n", hdr.version, wpath, hdr.flags);
+            G.want_v2 = false;  // explicit external v1 file overrides built-in v2
+            LOG("[npu-fg] loaded .npuflow v1 weights from %s (flags=0x%x)\n", wpath, hdr.flags);
         }
     }
-    if (!loaded_ext) {
+    if (!loaded_ext || G.want_v2) {
         npu_joint_v1_init_default_fp16(G.weights_fp16);
-        LOG("[npu-fg] using built-in calibrated Scharr/Pyramid FP16 weights (%u params)\n", NPU_JOINT_V1_TOTAL_FP16);
+        if (!G.want_v2)
+            LOG("[npu-fg] using built-in calibrated Scharr/Pyramid v1 FP16 weights (%u params)\n", NPU_JOINT_V1_TOTAL_FP16);
     }
     G.stats.using_fp16_file = loaded_ext;
 
@@ -1141,6 +1545,8 @@ bool npu_fg_init(uint32_t grid_w, uint32_t grid_h) {
         LOG("[npu-fg] %s\n", G.status);
         free(G.weights_fp16);
         G.weights_fp16 = NULL;
+        free(G.weights_v2_fp16);
+        G.weights_v2_fp16 = NULL;
         return false;
     }
 
@@ -1169,6 +1575,8 @@ void npu_fg_shutdown(void) {
     npu_fg_cleanup_backend_objs();
     free(G.weights_fp16);
     G.weights_fp16 = NULL;
+    free(G.weights_v2_fp16);
+    G.weights_v2_fp16 = NULL;
     G.ready = false;
     G.initialized = false;
     G.stats.active = false;
@@ -1385,7 +1793,7 @@ void npu_fg_release_slot(int slot_idx, uint64_t retire_vk_seq) {
 // ============================================================================
 // Host ASan/UBSan Self-Test (CPU Reference of NpuJointNet v1 + HUD Separation)
 // ============================================================================
-#ifdef NPU_FG_HOST_SELFTEST
+#if defined(NPU_FG_HOST_SELFTEST) && !defined(NPU_FG_NO_MAIN)
 
 static void ref_conv2d(const float *x, int H, int W, int Cin, const float *w, const float *b,
                        int Cout, int K, bool relu, float *y) {

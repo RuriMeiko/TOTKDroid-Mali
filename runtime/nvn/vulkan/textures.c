@@ -888,6 +888,8 @@ static uint64_t bc_upload_blocks(VkCommandBuffer cb, TexBackend *b, const uint8_
 static void destroy_image(TexBackend *b) {
 #ifdef __ANDROID__
     vk_present_deferred_on_destroy(b);
+    vk_fg_on_tex_destroy(b);
+    vk_exec_fg_on_tex_destroy(b);
     bc_shadow_destroy(b);
 #endif
     b->strip_hashes_valid = false;
@@ -1354,6 +1356,8 @@ static void texture_destroyed_now(void *arg) {
     live_remove(b);
 #ifdef __ANDROID__
     vk_present_deferred_on_destroy(b);
+    vk_fg_on_tex_destroy(b);
+    vk_exec_fg_on_tex_destroy(b);
 #endif
     if (!tex_cache_put(t, b)) destroy_image(b);
 #ifdef __ANDROID__

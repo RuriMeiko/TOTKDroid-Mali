@@ -337,7 +337,8 @@ bool npu_flow_weights_load(const char *path, NpuFlowHeader *hdr_out, uint16_t *f
         if (err && err_sz) snprintf(err, err_sz, "truncated header");
         return false;
     }
-    if (h.magic != NPU_FLOW_MAGIC || h.version != NPU_FLOW_VERSION || h.arch_id != NPU_JOINT_ARCH_V1) {
+    if (h.magic != NPU_FLOW_MAGIC || h.version != NPU_FLOW_VERSION ||
+        (h.arch_id != NPU_JOINT_ARCH_V1 && h.arch_id != NPU_JOINT_ARCH_V2)) {
         fclose(f);
         if (err && err_sz) snprintf(err, err_sz, "bad magic/version/arch (0x%x v%u a%u)", h.magic, h.version, h.arch_id);
         return false;
