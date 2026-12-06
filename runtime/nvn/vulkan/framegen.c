@@ -190,6 +190,7 @@ static struct {
     uint32_t clamp_backoff_s;
     uint32_t low_streak;
     uint32_t world_3d_streak;
+    uint32_t non_3d_streak;
     uint32_t steady_streak;
     bool paused_low_fps;
 
@@ -2567,6 +2568,15 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
             N.steady_streak = 0;
             N.low_streak = 0;
             N.world_3d_streak = 0;
+            N.non_3d_streak++;
+            if (N.non_3d_streak >= 30u) {
+                // v96i: Genuine >=1s loading/title/menu transition clears stale OS-guard backoff so
+                // save-load shader compilation never locks FG off for 45s once 3D gameplay starts.
+                N.paused_low_fps = false;
+                N.clamp_backoff_s = 0;
+                N.pause_until_ns = 0;
+                N.last_resume_ns = 0;
+            }
             N.last_ns = 0;
             if (!npu_sr_standalone_on() && g_settings.upscaler != UPSCALE_NPU_SR) fg_ring_release_all();
             status("on, waiting for 3D scene (NPU 890)");
@@ -2575,6 +2585,7 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
 
         uint64_t now = SDL_GetTicksNS();
         double last_dt = 0.0;
+        N.non_3d_streak = 0;
         N.world_3d_streak++;
         if (N.world_3d_streak == 1u || !N.last_ns) {
             N.interval = 1.0 / 30.435;
@@ -2586,26 +2597,26 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
         N.last_ns = now;
         N.real_count++;
 
-        // v95d: OS 30fps/thermal swap-clamp guard (defeats ColorOS horae Stage 10 MTK_APPList fps:30 divide-by-2 trap).
-        // When OS clamps BufferQueue to 30 swaps/s, 2x FG halves game speed to ~15 fps. Pausing FG (while keeping 1x
-        // MediaTek NPU SR 100% active) with exponential cooldown (12s -> 24s -> 45s) restores full 30.4 fps immediately
-        // without 0.7s thrashing, and automatically resumes 60.9 fps once horae releases the clamp.
-        double min_fps = env_double("LARECOMP_NPU_FG_MIN_FPS", 21.5);
+        // v95d/v96i: OS 30fps/thermal swap-clamp guard (defeats ColorOS horae Stage 10 MTK_APPList fps:30 divide-by-2 trap).
+        // Real horae fps:30 clamps 2x FG steadily to ~15.0 game fps (~66.6ms). Threshold at 18.5 fps (54.1ms) + >=10
+        // consecutive slow frames (or EMA <18.5 fps while still slow >=3 frames) catches genuine horae traps in <0.7s
+        // without false-tripping on brief 22-25 fps streaming/compile bursts on Lookout Landing / Sky dive.
+        double min_fps = env_double("LARECOMP_NPU_FG_MIN_FPS", 18.5);
         bool single_hitch = (last_dt > 0.140);  // >140 ms loading/streaming spike: skip 1 frame silently
         if (min_fps > 1.0 && N.interval > 0.0) {
             if (!N.paused_low_fps && N.world_3d_streak > 45u) {
                 if (!single_hitch && last_dt > (1.0 / min_fps)) N.low_streak++;
                 else N.low_streak = 0;
-                if (N.low_streak >= 8u || (N.world_3d_streak > 75u && N.interval > (1.0 / min_fps))) {
+                if (N.low_streak >= 10u || (N.world_3d_streak > 90u && N.low_streak >= 3u && N.interval > (1.0 / min_fps))) {
                     N.paused_low_fps = true;
                     N.steady_streak = 0;
                     N.low_streak = 0;
                     if (N.last_resume_ns && (now - N.last_resume_ns) < 5000000000ull) {
                         N.clamp_backoff_s = N.clamp_backoff_s
-                                                ? (N.clamp_backoff_s * 2u > 45u ? 45u : N.clamp_backoff_s * 2u)
-                                                : 24u;
+                                                ? (N.clamp_backoff_s * 2u > 24u ? 24u : N.clamp_backoff_s * 2u)
+                                                : 16u;
                     } else {
-                        N.clamp_backoff_s = 12u;
+                        N.clamp_backoff_s = 8u;
                     }
                     N.pause_until_ns = now + (uint64_t)N.clamp_backoff_s * 1000000000ull;
                 } else if (N.last_resume_ns && (now - N.last_resume_ns) > 8000000000ull) {
@@ -2616,7 +2627,7 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
                     N.steady_streak++;
                 else
                     N.steady_streak = 0;
-                if (N.steady_streak >= 24u) {
+                if (N.steady_streak >= 12u) {
                     N.paused_low_fps = false;
                     N.last_resume_ns = now;
                     N.steady_streak = 0;
@@ -2770,7 +2781,7 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
         NpuFgStats st;
         npu_fg_get_stats(&st);
         char s[160];
-        snprintf(s, sizeof s, "generating: %zux NPU-LSFG v96h (%s %ux%u+PM-ME, HUD-sep%s)",
+        snprintf(s, sizeof s, "generating: %zux NPU-LSFG v96i (%s %ux%u+PM-ME, HUD-sep%s)",
                  ng + 1, st.device_name, st.grid_w, st.grid_h,
                  g_settings.upscaler == UPSCALE_NPU_SR ? "+NPU-SR-HDR" : sr_str > 0 ? "+SR" : "");
         status(s);
