@@ -36,6 +36,7 @@
 #include "shader_meta_cache.h"
 #include "render_policy.h"
 #include "ui_font_snap_policy.h"
+#include "upsample_policy.h"
 #include "vk.h"
 #if defined(__has_include)
 #if __has_include("mw_translator_id.h")
@@ -5348,7 +5349,8 @@ typedef struct {
     uint32_t fs_out_mask;  // fi->out_mask: the render targets the fragment shader writes (read by every draw; in
                            // ShaderInfo it sits 1.4 KB in, past the 64 textures - a cache miss each draw, ~7% of the
                            // render thread on the POCO F7 Ultra: draw_writes)
-    uint8_t fs_gather;       // (up_fix) the first gathered texture: 1 none, 2 + slot
+    uint64_t fs_gather_mask; // (v102 up_fix) bitmask of ALL fragment textureGather slots (set 1, binding 32 + slot)
+    uint8_t fs_gather;       // (up_fix) legacy first gathered texture (.smeta/AotProgRec): 1 none, 2 + slot
     uint8_t has_image_flags; // (v98) bit0=checked, bit1=vi has_image, bit2=fi has_image
     _Atomic int state;  // 0 building, 1 ready, 2 failed
     _Atomic int urgent; // 1: a draw waits on this program (its jobs go to the head of the queues; BOTWRecomp e8fac0f)
@@ -5451,6 +5453,13 @@ static void compile_program_from_spirv(Prog *p, uint32_t *sv, size_t nv, uint32_
 #endif
     p->nbinds = vk_reflect(sv, nv, p->binds, MAX_BIND);
     p->nbinds += vk_reflect(sf, nf, p->binds + p->nbinds, MAX_BIND - p->nbinds);
+    if (!p->fs_gather_mask && sf && nf) {
+        p->fs_gather_mask = up_gather_mask_from_spirv(sf, nf);
+        if (p->fi && p->fi->ntex > 0 && p->fi->ntex < 64)
+            p->fs_gather_mask &= (1ull << p->fi->ntex) - 1ull;
+    }
+    if (!p->fs_gather)
+        p->fs_gather = p->fs_gather_mask ? (uint8_t)(2 + __builtin_ctzll(p->fs_gather_mask)) : 1;
     p->vs = vk_module(sv, nv);
     p->fs = vk_module(sf, nf);
     free(sv);
@@ -5802,9 +5811,8 @@ static void translate_program(void *arg) {
         p->fi->fb_fetch_cand_mask = analyze_1to1_gbuf_slots(p->vi->msl, p->fi->msl, p->vkey.flip_y != 0, p->vkey.flip_x != 0);
     }
     {
-        const char *gp = strstr(p->fi->msl, "textureGather(t");
-        int gslot = gp ? atoi(gp + 15) : -1;
-        p->fs_gather = gslot >= 0 && gslot < p->fi->ntex && gslot < 64 ? (uint8_t)(2 + gslot) : 1;
+        p->fs_gather_mask = up_gather_mask_from_glsl(p->fi->msl, p->fi->ntex);
+        p->fs_gather = p->fs_gather_mask ? (uint8_t)(2 + __builtin_ctzll(p->fs_gather_mask)) : 1;
     }
     if (p->vi->writes_layer) {  // (diagnosis: a layered draw - into a 3D or array target - lands in one slice here)
         static int n;
@@ -5812,11 +5820,6 @@ static void translate_program(void *arg) {
     }
     save_glsl(p->vi->msl, p->code[0], "vs");
     save_glsl(p->fi->msl, p->code[1], "fs");
-    {   // the fragment stage's first gathered texture now (up_fix; was looked up at the first scaled draw): the .smeta file keeps it, the GLSL isn't there then
-        const char *g = strstr(p->fi->msl, "textureGather(t");
-        int slot = g ? atoi(g + 15) : -1;
-        p->fs_gather = slot >= 0 && slot < p->fi->ntex && slot < 64 ? (uint8_t)(2 + slot) : 1;
-    }
 #ifdef __ANDROID__
     if (meta_cache_on()) {  // (the keys of what was just translated, by the same switches - cfg - and the shader bytes now)
         p->meta_key_ok[0] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0], STAGE_VERTEX, &p->vkey,
@@ -6787,6 +6790,7 @@ typedef struct {
     DescriptorPlan descriptor_plans[2];
     VkDescriptorUpdateTemplate desc_tpl[2];
     int nbinds;
+    uint64_t fs_gather_mask;
     bool used, bad;
 } AotProg;
 static pthread_mutex_t aot_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -6997,6 +7001,8 @@ static bool aot_try_adopt_prog(Prog *p) {
     p->fs_out_mask = fi->out_mask;
     p->vs_uses_vid = rec->vs_uses_vid;
     p->fs_gather = rec->fs_gather;
+    p->fs_gather_mask = ap->fs_gather_mask;
+    if (fi->ntex > 0 && fi->ntex < 64) p->fs_gather_mask &= (1ull << fi->ntex) - 1ull;
     p->vs_spv_hash = rec->vs_hash;
     p->fs_spv_hash = rec->fs_hash;
     p->aot_borrowed = true;
@@ -7435,6 +7441,7 @@ static void *aot_loader_thread(void *arg) {
                             int nb = vk_reflect(sv, nv, ap->binds, MAX_BIND);
                             nb += vk_reflect(sf, nf, ap->binds + nb, MAX_BIND - nb);
                             ap->nbinds = nb;
+                            ap->fs_gather_mask = up_gather_mask_from_spirv(sf, nf);
                             ap->vs = vk_module(sv, nv);
                             ap->fs = vk_module(sf, nf);
                             free(sv); free(sf);
@@ -9667,58 +9674,50 @@ static struct { uint32_t m[4], rows[64][4]; } cbw_patch[2];
 // target's size times 1/4 .. 4 becomes that size times the gathered texture's own scale, and a fragment constant pair
 // (1/w, 1/h) of the gathered texture's size its allocated texel. At the game's own size nothing changes.
 // LARECOMP_NO_UPSAMPLE_FIX=1: as before.
-static struct { uint32_t gw, gh; float sx, sy; uint32_t tw, th, aw, ah; } up_fix;  // (the draw in progress; sx 0: not one)
+static UpFixParams up_fix;  // (the draw in progress; sx 0: not one)
 
 static bool up_patch(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {  // the vertex stage's texel grid
     const float *g = (const float *)(uintptr_t)addr;
     static float buf[0x10000 / 4];
     static int nlog;
-    bool found = false;
     uint64_t nw = (size < sizeof buf ? size : sizeof buf) / 4;
-    for (uint64_t i = 0; i + 3 < nw; i += 4) {  // (a vec4: 16-byte aligned)
-        float w = g[i], h = g[i + 1];
-        if (!(w >= 16 && h >= 16) || fabsf(w * g[i + 2] - 1) > 1e-5f || fabsf(h * g[i + 3] - 1) > 1e-5f) continue;
-        bool match = false;
-        for (int k = -2; k <= 2 && !match; k++) {
-            float f = k < 0 ? 1.0f / (float)(1 << -k) : (float)(1 << k);
-            match = w == (float)up_fix.gw * f && h == (float)up_fix.gh * f;
-        }
-        if (!match) continue;
-        if (!found) memcpy(buf, g, nw * 4);
-        found = true;
-        buf[i] = w * up_fix.sx, buf[i + 1] = h * up_fix.sy;
-        buf[i + 2] = g[i + 2] / up_fix.sx, buf[i + 3] = g[i + 3] / up_fix.sy;
-        if (nlog < 4) {
-            nlog++;
-            LOG("[upsample] %ux%u target at %.2fx%.2f: texel grid %gx%g -> %gx%g (vertex constant buffer row %llu)\n", up_fix.gw,
-                up_fix.gh, up_fix.sx, up_fix.sy, w, h, buf[i], buf[i + 1], (unsigned long long)(i / 4));
-        }
+    uint32_t ngrid = 0;
+    uint64_t frow = 0;
+    if (!up_patch_vs_cbuf(g, buf, nw, &up_fix, &ngrid, &frow)) return false;
+    if (nlog < 8) {
+        nlog++;
+        uint64_t i = frow * 4;
+        LOG("[upsample] %ux%u target at %.2fx%.2f: texel grid %gx%g -> %gx%g (vertex constant buffer row %llu, %u rows)\n",
+            up_fix.gw, up_fix.gh, up_fix.sx, up_fix.sy, g[i], g[i + 1], buf[i], buf[i + 1],
+            (unsigned long long)frow, ngrid);
     }
-    if (found) *out = ubo_span(vk_transient_copy(buf, nw * 4, 256), nw * 4);
-    return found;
+    *out = ubo_span(vk_transient_copy(buf, nw * 4, 256), nw * 4);
+    return true;
 }
 
-static bool up_patch_frag(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {  // the fragment stage's step
-    if (!up_fix.tw || !up_fix.th || (up_fix.tw == up_fix.aw && up_fix.th == up_fix.ah)) return false;
+static bool up_patch_frag(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {  // the fragment stage's grid & step
     const float *g = (const float *)(uintptr_t)addr;
-    float tx = 1.0f / (float)up_fix.tw, ty = 1.0f / (float)up_fix.th;
     static float buf[0x10000 / 4];
     static int nlog;
-    bool found = false;
     uint64_t nw = (size < sizeof buf ? size : sizeof buf) / 4;
-    for (uint64_t i = 0; i + 1 < nw; i += 2) {  // (a vec2: 8-byte aligned)
-        if (fabsf(g[i] - tx) > tx * 1e-5f || fabsf(g[i + 1] - ty) > ty * 1e-5f) continue;
-        if (!found) memcpy(buf, g, nw * 4);
-        found = true;
-        buf[i] = 1.0f / (float)up_fix.aw, buf[i + 1] = 1.0f / (float)up_fix.ah;
-        if (nlog < 4) {
-            nlog++;
-            LOG("[upsample] %ux%u texture at %ux%u: fragment texel size %g %g -> %g %g (word %llu)\n", up_fix.tw, up_fix.th,
-                up_fix.aw, up_fix.ah, tx, ty, buf[i], buf[i + 1], (unsigned long long)i);
+    uint32_t ngrid = 0, npair = 0;
+    uint64_t frow = 0, fword = 0;
+    if (!up_patch_fs_cbuf(g, buf, nw, &up_fix, &ngrid, &npair, &frow, &fword)) return false;
+    if (nlog < 8) {
+        nlog++;
+        if (ngrid) {
+            uint64_t i = frow * 4;
+            LOG("[upsample] %ux%u target at %.2fx%.2f: fragment texel grid %gx%g -> %gx%g (row %llu, %u rows, %u pairs)\n",
+                up_fix.gw, up_fix.gh, up_fix.sx, up_fix.sy, g[i], g[i + 1], buf[i], buf[i + 1],
+                (unsigned long long)frow, ngrid, npair);
+        } else {
+            LOG("[upsample] %ux%u texture at %ux%u: fragment texel size %g %g -> %g %g (word %llu, %u pairs)\n",
+                up_fix.tw, up_fix.th, up_fix.aw, up_fix.ah, g[fword], g[fword + 1], buf[fword], buf[fword + 1],
+                (unsigned long long)fword, npair);
         }
     }
-    if (found) *out = ubo_span(vk_transient_copy(buf, nw * 4, 256), nw * 4);
-    return found;
+    *out = ubo_span(vk_transient_copy(buf, nw * 4, 256), nw * 4);
+    return true;
 }
 
 // nn::ui2d: a pane (its vertex constants f, cb3, at least 0x230 bytes) at the layout's middle in x whose rectangle is
@@ -18389,19 +18388,36 @@ static void draw_(CmdRec *r, bool indexed) {
             static int off = -1;
             if (off < 0) off = getenv("LARECOMP_NO_UPSAMPLE_FIX") != NULL;
             bool scaled = !off && st.rt.ncolor && st.rt.color[0] && (pass_sx > 1.001f || pass_sy > 1.001f);
-            if (scaled && !pr->fs_gather) {  // (the first gathered texture's slot, from the translated source: 2 + slot)
-                const char *p = pr->fi->msl ? strstr(pr->fi->msl, "textureGather(t") : NULL;
-                int slot = p ? atoi(p + 15) : -1;
-                pr->fs_gather = slot >= 0 && slot < pr->fi->ntex && slot < 64 ? (uint8_t)(2 + slot) : 1;
+            uint64_t gmask = 0;
+            if (scaled) {
+                gmask = pr->fs_gather_mask;
+                if (!gmask && pr->fi->msl && !pr->fs_gather) {
+                    gmask = up_gather_mask_from_glsl(pr->fi->msl, pr->fi->ntex);
+                    pr->fs_gather_mask = gmask;
+                    pr->fs_gather = gmask ? (uint8_t)(2 + __builtin_ctzll(gmask)) : 1;
+                } else if (!gmask && pr->fs_gather >= 2) {
+                    int s = pr->fs_gather - 2;
+                    if (s >= 0 && s < fntex && s < 64) gmask = 1ull << (uint32_t)s;
+                }
             }
-            int gs = scaled ? pr->fs_gather - 2 : -1;
-            NvnTexture *gt = gs >= 0 && gs < fntex && fabsf(tex_sc[1][gs][0] - pass_sx) < 0.01f * pass_sx &&
-                             fabsf(tex_sc[1][gs][1] - pass_sy) < 0.01f * pass_sy && frag_e[gs] ? frag_e[gs]->tex : NULL;
+            int gs = -1;
+            if (gmask) {
+                uint32_t gtw[64], gth[64];
+                for (uint64_t m = gmask; m; m &= m - 1ull) {
+                    int s = __builtin_ctzll(m);
+                    if (s >= fntex) break;
+                    NvnTexture *t = frag_e[s] ? frag_e[s]->tex : NULL;
+                    gtw[s] = (t && t->backend) ? t->width : 0u;
+                    gth[s] = (t && t->backend) ? t->height : 0u;
+                }
+                gs = up_pick_gather_slot(gmask, fntex, st.rt.color[0]->width, st.rt.color[0]->height,
+                                         pass_sx, pass_sy, &tex_sc[1][0][0], gtw, gth);
+            }
             // Only patch genuine sub-resolution upsamples (e.g. 800x448 -> 1600x896, 400x224 -> 800x448):
-            // same-size/downsample passes (1600x896 -> 1600x896) share 1/gt == 1/rt, so patching u_inv_rt
-            // scales gl_FragCoord-based UVs a second time and produces a ghosted shifted overlay (e.g. cutscenes).
-            TexBackend *gb = (gt && gt->width && gt->height &&
-                              gt->width < st.rt.color[0]->width && gt->height < st.rt.color[0]->height) ? gt->backend : NULL;
+            // same-size/downsample passes (1600x896 -> 1600x896) are filtered out by up_pick_gather_slot
+            // so gl_FragCoord-based UVs are never double-scaled (which would cause cutscene ghosting).
+            NvnTexture *gt = (gs >= 0 && gs < fntex && frag_e[gs]) ? frag_e[gs]->tex : NULL;
+            TexBackend *gb = (gt && gt->width && gt->height) ? gt->backend : NULL;
             if (gb && gt->width && gt->height) {
                 up_fix.gw = st.rt.color[0]->width, up_fix.gh = st.rt.color[0]->height;
                 up_fix.sx = (float)gb->width / (float)gt->width, up_fix.sy = (float)gb->height / (float)gt->height;

@@ -596,6 +596,17 @@ def cmd_host(args: argparse.Namespace) -> int:
             strict=strict,
         ))
         results.append(_run_c_host_test(
+            "test_upsample_fix",
+            ["tools/test_upsample_fix.c"],
+            [],
+            ["-O2", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+             "-I", str(REPO_ROOT / "runtime")],
+            ["-fsanitize=address,undefined", "-lm"],
+            [],
+            tmp,
+            strict=strict,
+        ))
+        results.append(_run_c_host_test(
             "test_npu_upscaler",
             ["tools/test_npu_upscaler.c"],
             [],
