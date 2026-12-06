@@ -1572,8 +1572,10 @@ bool vk_frame_begin(const float clear[4]) {
     image_barrier(cb, g_vk.sc_images[cur_frame.image], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = g_vk.sc_views[cur_frame.image],
                                     .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                    .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-                                    .clearValue.color.float32 = {clear[0], clear[1], clear[2], clear[3]}};
+                                    .loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                    .clearValue.color.float32 = {clear ? clear[0] : 0.0f, clear ? clear[1] : 0.0f,
+                                                                 clear ? clear[2] : 0.0f, clear ? clear[3] : 1.0f}};
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, g_vk.sc_extent}, .layerCount = 1,
                           .colorAttachmentCount = 1, .pColorAttachments = &ca};
     vk_begin_rendering(cb, &ri, &g_vk.sc_format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT);
@@ -2203,10 +2205,16 @@ typedef struct {
     bool stamp;
 } DeferredReal;
 static DeferredReal g_def_real;
+static const TexBackend *g_prev_real_tex;
 
 static void vk_present_deferred_cancel(void) {
     g_def_real.pending = false;
     g_def_real.tex = NULL;
+    g_prev_real_tex = NULL;
+}
+
+bool vk_present_deferred_pending(void) {
+    return g_def_real.pending;
 }
 
 uint64_t vk_present_deferred_due_ns(void) {
@@ -2223,7 +2231,9 @@ static void vk_present_deferred_flush(bool force) {
     g_def_real.pending = false;
     static const float black[4] = {0, 0, 0, 1};
     uint64_t p_now = plat_now_ns();
-    if (d.tex && d.tex->image && vk_frame_begin(black)) {
+    bool full_sc = d.layout[0] <= 0.5f && d.layout[1] <= 0.5f &&
+                   d.layout[2] >= (float)g_vk.sc_extent.width - 0.5f && d.layout[3] >= (float)g_vk.sc_extent.height - 0.5f;
+    if (d.tex && d.tex->image && vk_frame_begin(full_sc ? NULL : black)) {
         VkCommandBuffer cb = vk_cmd();
         vk_present_draw(cb, d.tex, d.layout[0], d.layout[1], d.layout[2], d.layout[3], d.pv);
         menu_render_again((void *)cb);
@@ -2250,6 +2260,23 @@ static void vk_present_deferred_flush(bool force) {
 void vk_present_deferred_poll(void) {
     if (__builtin_expect(g_def_real.pending, 0)) vk_present_deferred_flush(false);
 }
+
+void vk_present_deferred_flush_if_tex(const TexBackend *b) {
+    if (__builtin_expect(g_def_real.pending && b && g_def_real.tex == b, 0))
+        vk_present_deferred_flush(true);
+}
+
+void vk_present_deferred_on_destroy(const TexBackend *b) {
+    if (!b) return;
+    if (g_prev_real_tex == b) g_prev_real_tex = NULL;
+    if (__builtin_expect(g_def_real.pending && g_def_real.tex == b, 0)) {
+        if (!vk_in_pass()) vk_present_deferred_flush(true);
+        else {
+            g_def_real.pending = false;
+            g_def_real.tex = NULL;
+        }
+    }
+}
 #else
 static void vk_present_deferred_cancel(void) {}
 #endif
@@ -2266,13 +2293,13 @@ void backend_present(NvnTexture *t) {
 #endif
     g_last_presented = t;
     vk_feedback_frame_end();
-    TexBackend *b = vk_tex(t, true);
-    b->presented = true;
     vk_end_pass();
 #ifdef __ANDROID__
     vk_bc_shadows_resolve(NULL, NULL, NULL, 0);  // (BC textures drawn into: decoded, as before anything outside a pass)
-    vk_present_deferred_flush(true);  // guarantee previous real_(N-1) goes out strictly before gen_N
+    vk_present_deferred_flush(true);  // guarantee previous real_(N-1) goes out strictly before gen_N or upload_pending
 #endif
+    TexBackend *b = vk_tex(t, true);
+    b->presented = true;
     static const float black[4] = {0, 0, 0, 1};
     static long win_shot = -1;
     if (win_shot < 0) win_shot = getenv("LARECOMP_WINDOW_SHOT") ? atol(getenv("LARECOMP_WINDOW_SHOT")) : 0;
@@ -2299,6 +2326,19 @@ void backend_present(NvnTexture *t) {
         fg_ns = SDL_GetTicksNS() - t0;
         b_present = fg_real_override ? fg_real_override : vk_fg_npu_sr_apply(b);
         if (g_fg_layout[2] <= 0 || g_fg_layout[3] <= 0) ng = 0;  // (no game frame placed yet)
+        // v98: Keep 60.87 Hz swapchain cadence across 2D menus, loading fades, cutscenes & warming frames
+        // when 2x FG is active (and not paused by thermal guard): present Final_N at both half-frame slots
+        // (0 NPU/ME/synth cost, 100% visually identical). Prevents MediaTek libPerfCtl xgfGetFPS from
+        // dropping 120 -> 60 -> 30 -> 20 Hz on 1-2s transitions (which traps warm Stage 9 play at 15-23 fps!).
+        static int cadence_hold = -1;
+        if (cadence_hold < 0) cadence_hold = !getenv("LARECOMP_FG_CADENCE_HOLD") || atoi(getenv("LARECOMP_FG_CADENCE_HOLD")) != 0;
+        extern bool vk_fg_wants_cadence_hold(void);
+        if (ng == 0 && cadence_hold && b_present && b_present->image && vk_fg_wants_cadence_hold() && !shot && !mshot &&
+            g_fg_layout[2] > 0 && g_fg_layout[3] > 0 && g_vk.swapchain && vk_async_on()) {
+            ng = 1;
+            gen[0] = b_present;
+            hold = (g_settings.fps_mode == 1) ? (0.5 / 30.435) : (1.0 / 60.87);
+        }
         static uint64_t last_shown;
         // v95 Monotonic Vsync-Grid Hardware-Timed FG Pacing:
         // 1. When g_frame_grid_ns is valid (Frame rate = 30 or 40/45): anchor gen[g] directly to
@@ -2370,17 +2410,33 @@ void backend_present(NvnTexture *t) {
         }
         g_fg_real_desired_ns = 0;
         g_fg_real_grid_ns = 0;
-        static int stagger_env = -1;
+        static int stagger_env = -1, zc_real_env = -1;
         if (stagger_env < 0) stagger_env = !getenv("LARECOMP_FG_STAGGER") || atoi(getenv("LARECOMP_FG_STAGGER")) != 0;
+        if (zc_real_env < 0) zc_real_env = !getenv("LARECOMP_FG_ZERO_COPY_REAL") || atoi(getenv("LARECOMP_FG_ZERO_COPY_REAL")) != 0;
         TexBackend *real_snap = NULL;
         if (stagger_env && ng == 1 && !shot && !mshot && vk_async_on() && g_vk.swapchain && b_present) {
-            real_snap = vk_fg_snapshot_real(b_present, total_frames);
+            // v98 Zero-Copy DeferredReal: TOTK triple-buffers its presentation swapchain (and NPU-SR uses a 4-bank
+            // sr_out ring), so b_present != g_prev_real_tex is untouched during the ~14.4 ms half-frame window.
+            // Eliminates the 1.18 ms 2760x1256 vkCmdCopyImage (840 MB/s DRAM + 28 MB VRAM); exec.c/textures.c
+            // vk_present_deferred_flush_if_tex() guarantees flush-before-write if TOTK ever reuses b_present early.
+            if (zc_real_env && b_present->image && b_present != g_prev_real_tex) {
+                real_snap = b_present;
+            } else {
+                real_snap = vk_fg_snapshot_real(b_present, total_frames);
+            }
         }
+        g_prev_real_tex = b_present;
         extern bool vk_fg_has_direct_gen(void);
         extern bool vk_fg_draw_direct_gen(VkCommandBuffer cb, float vx, float vy, float vw, float vh, const float pv[8]);
         for (int g = 0; g < ng; g++) {
             if (!hw_timed && g && hold > 0) plat_sleep_until_ns(last_shown + (uint64_t)(hold * 1e9));
-            if (!vk_frame_begin(black)) break;
+            if (g == 0) vk_fg_record_kick_for_present();
+            bool full_sc = g_fg_layout[0] <= 0.5f && g_fg_layout[1] <= 0.5f &&
+                           g_fg_layout[2] >= (float)g_vk.sc_extent.width - 0.5f && g_fg_layout[3] >= (float)g_vk.sc_extent.height - 0.5f;
+            if (!vk_frame_begin(full_sc ? NULL : black)) {
+                if (g == 0) vk_fg_complete_kick_after_submit();
+                break;
+            }
             if (real_snap && g == 0) {
                 double vx, vy, vw, vh;
                 float pv[8];
@@ -2413,6 +2469,7 @@ void backend_present(NvnTexture *t) {
                 }
             }
             vk_frame_end(NULL);
+            if (g == 0) vk_fg_complete_kick_after_submit();
             if (g == 0) {
                 g0_wait = g_fprof.wait_ns; g0_acq = g_fprof.acq_ns;
                 g0_sub = g_fprof.sub_ns; g0_pres = g_fprof.pres_ns; g0_des = g_fprof.des_ns;
@@ -2456,7 +2513,13 @@ void backend_present(NvnTexture *t) {
 #endif
     bool have = real_deferred;
     if (!real_deferred) {
+#ifdef __ANDROID__
+        vk_fg_record_kick_for_present();
+#endif
         have = vk_frame_begin(black);
+#ifdef __ANDROID__
+        if (!have) vk_fg_complete_kick_after_submit();
+#endif
         uint64_t nd = SDL_GetTicksNS() - t0;
         if (nd > 30000000) {
             static int warned;
@@ -2475,6 +2538,9 @@ void backend_present(NvnTexture *t) {
             if (frame_stamp_on()) draw_frame_stamp(cb, total_frames);
             frame_is_game = true;
             vk_frame_end(mshot);
+#ifdef __ANDROID__
+        vk_fg_complete_kick_after_submit();
+#endif
             if (shot && getenv("LARECOMP_EXIT_AFTER_SHOT")) { fflush(stderr); _exit(0); }
         } else {
             renderer_submit();

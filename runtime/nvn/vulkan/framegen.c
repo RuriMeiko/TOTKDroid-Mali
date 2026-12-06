@@ -50,13 +50,30 @@ static double env_double(const char *name, double def) {
     const char *e = getenv(name);
     return e && *e ? strtod(e, NULL) : def;
 }
-static bool npu_fg_forced(void) { return env_int("LARECOMP_NPU_FG", 0) != 0; }
-static bool npu_sr_standalone_on(void) { return env_int("LARECOMP_NPU_SR", 0) != 0; }
+static bool npu_fg_forced(void) {
+    static int v = -1;
+    if (v < 0) v = env_int("LARECOMP_NPU_FG", 0) != 0 ? 1 : 0;
+    return v != 0;
+}
+static bool npu_sr_standalone_on(void) {
+    static int v = -1;
+    if (v < 0) v = env_int("LARECOMP_NPU_SR", 0) != 0 ? 1 : 0;
+    return v != 0;
+}
 static bool fg_on(void) {
     if (npu_fg_forced()) return true;
-    return env_int("LARECOMP_LSFG", g_settings.lsfg ? 1 : 0) != 0;
+    static int env_v = -2;
+    if (env_v == -2) {
+        const char *e = getenv("LARECOMP_LSFG");
+        env_v = (e && *e) ? (atoi(e) != 0 ? 1 : 0) : -1;
+    }
+    return env_v >= 0 ? (env_v != 0) : g_settings.lsfg;
 }
-static bool pre_hud_enabled(void) { return env_int("LARECOMP_LSFG_PRE_HUD", 1) != 0; }
+static bool pre_hud_enabled(void) {
+    static int v = -1;
+    if (v < 0) v = env_int("LARECOMP_LSFG_PRE_HUD", 1) != 0 ? 1 : 0;
+    return v != 0;
+}
 
 // Backend selector: 0 = Auto (prefer NPU 890 on Find X8, fallback Lossless.dll), 1 = force NPU 890, 2 = force Lossless.dll
 static int g_fg_backend_ui = 0;
@@ -65,13 +82,19 @@ void vk_fg_set_backend(int v) { g_fg_backend_ui = (v < 0 || v > 2) ? 0 : v; }
 
 static int fg_backend_pref(void) {
     if (npu_fg_forced()) return 1;
-    const char *b = getenv("LARECOMP_FG_BACKEND");
-    if (b && *b) {
-        if (!strcmp(b, "npu")) return 1;
-        if (!strcmp(b, "lsfg") || !strcmp(b, "dll")) return 2;
-        if (!strcmp(b, "auto")) return 0;
+    static int env_b = -2;
+    if (env_b == -2) {
+        const char *b = getenv("LARECOMP_FG_BACKEND");
+        if (b && *b) {
+            if (!strcmp(b, "npu")) env_b = 1;
+            else if (!strcmp(b, "lsfg") || !strcmp(b, "dll")) env_b = 2;
+            else if (!strcmp(b, "auto")) env_b = 0;
+            else env_b = -1;
+        } else {
+            env_b = -1;
+        }
     }
-    return g_fg_backend_ui;
+    return env_b >= 0 ? env_b : g_fg_backend_ui;
 }
 
 bool vk_fg_wants_pre_hud(void) {
@@ -81,7 +104,12 @@ bool vk_fg_wants_pre_hud(void) {
 
 int vk_fg_active_mult(void) {
     if (!fg_on() || g_state != 1) return 0;
-    int mult = env_int("LARECOMP_LSFG_MULT", g_settings.lsfg_mult);
+    static int env_m = -2;
+    if (env_m == -2) {
+        const char *e = getenv("LARECOMP_LSFG_MULT");
+        env_m = (e && *e) ? atoi(e) : -1;
+    }
+    int mult = env_m >= 0 ? env_m : g_settings.lsfg_mult;
     if (mult < 2) mult = 2;
     if (mult > 3) mult = 3;
     return mult;
@@ -194,12 +222,16 @@ static struct {
     uint32_t steady_streak;
     bool paused_low_fps;
 
-    // v94: Deferred end-of-frame NPU kick (eliminates mid-frame vkQueueSubmit splits)
+    // v94/v98: Deferred end-of-frame NPU kick (fused into present's vkQueueSubmit2 -> 0 extra submits/frame!)
     int pending_kick_kind;  // 0=none, 1=up_grid, 2=clean
     uint64_t pending_kick_frame;
     int pending_kick_prev_idx;
     int pending_kick_curr_idx;
     bool pending_kick_have_prev;
+    bool fused_kick_armed;
+    int fused_kick_slot;
+    uint64_t fused_kick_frame;
+    VkSemaphore fused_kick_sem;
 
     // v93/v95e MediaTek NPU SR upscaler (scene_upscale replacement for SGSR1 on 10-bit HDR RS_SCENE)
     VkDescriptorSetLayout up_dsl;
@@ -220,6 +252,9 @@ static struct {
 
 bool vk_fg_wants_headroom(void) {
     return fg_on() && (g_state == 1 || N.paused_low_fps);
+}
+bool vk_fg_wants_cadence_hold(void) {
+    return fg_on() && !N.paused_low_fps;
 }
 
 static bool fg_img_ensure(FgImg *im, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags extra_usage) {
@@ -258,18 +293,18 @@ static bool fg_img_ensure(FgImg *im, uint32_t w, uint32_t h, VkFormat fmt, VkIma
 // stays untouched and MW_TRANSLATOR_ID="0f4c07dc6bf3621b" preserves warm AOT caches on Find X8.
 static const char k_l2s_frag_src[] =
     "#version 450\n"
-    "layout(set = 0, binding = 0) uniform sampler2D t0;\n"
+    "layout(set = 0, binding = 0) uniform mediump sampler2D t0;\n"
     "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
-    "layout(location = 0) out vec4 o;\n"
-    "vec3 lin2srgb(vec3 c) {\n"
+    "layout(location = 0) out mediump vec4 o;\n"
+    "mediump vec3 lin2srgb(mediump vec3 c) {\n"
     "  c = clamp(c, 0.0, 1.0);\n"
-    "  vec3 lo = c * 12.92;\n"
-    "  vec3 hi = 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;\n"
+    "  mediump vec3 lo = c * 12.92;\n"
+    "  mediump vec3 hi = 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;\n"
     "  return mix(lo, hi, step(vec3(0.0031308), c));\n"
     "}\n"
     "void main() {\n"
     "  vec2 uv = gl_FragCoord.xy * pc.a.xy;\n"
-    "  vec3 rgb;\n"
+    "  mediump vec3 rgb;\n"
     "  if (pc.b.y > 1.5) {\n"
     "    vec2 d = pc.b.zw;\n"
     "    rgb = (1.0 / 9.0) * (\n"
@@ -294,7 +329,7 @@ static const char k_l2s_frag_src[] =
     "  } else {\n"
     "    rgb = textureLod(t0, uv, 0.0).rgb;\n"
     "  }\n"
-    "  vec3 s = pc.b.x > 0.5 ? lin2srgb(rgb) : rgb;\n"
+    "  mediump vec3 s = pc.b.x > 0.5 ? lin2srgb(rgb) : rgb;\n"
     "  o = vec4(s, dot(s, vec3(0.299, 0.587, 0.114)));\n"
     "}\n";
 
@@ -304,55 +339,55 @@ static const char k_l2s_frag_src[] =
 // with hud_w = 0.0 -> 0.000 color/gamma flicker between gen[0] and Final_N, and 0 false HUD holes on dark walls!
 static const char k_clean_extract_frag_src[] =
     "#version 450\n"
-    "layout(set = 0, binding = 0) uniform sampler2D t_pre_hdr;\n"
-    "layout(set = 0, binding = 1) uniform sampler2D t_post_hdr;\n"
-    "layout(set = 0, binding = 2) uniform sampler2D t_final;\n"
+    "layout(set = 0, binding = 0) uniform mediump sampler2D t_pre_hdr;\n"
+    "layout(set = 0, binding = 1) uniform mediump sampler2D t_post_hdr;\n"
+    "layout(set = 0, binding = 2) uniform mediump sampler2D t_final;\n"
     "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
-    "layout(location = 0) out vec4 o;\n"
-    "vec3 lin2srgb(vec3 c) {\n"
+    "layout(location = 0) out mediump vec4 o;\n"
+    "mediump vec3 lin2srgb(mediump vec3 c) {\n"
     "  c = clamp(c, 0.0, 1.0);\n"
-    "  vec3 lo = c * 12.92;\n"
-    "  vec3 hi = 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;\n"
+    "  mediump vec3 lo = c * 12.92;\n"
+    "  mediump vec3 hi = 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;\n"
     "  return mix(lo, hi, step(vec3(0.0031308), c));\n"
     "}\n"
-    "vec3 srgb2lin(vec3 c) {\n"
+    "mediump vec3 srgb2lin(mediump vec3 c) {\n"
     "  c = clamp(c, 0.0, 1.0);\n"
-    "  vec3 lo = c * (1.0 / 12.92);\n"
-    "  vec3 hi = pow((c + 0.055) * (1.0 / 1.055), vec3(2.4));\n"
+    "  mediump vec3 lo = c * (1.0 / 12.92);\n"
+    "  mediump vec3 hi = pow((c + 0.055) * (1.0 / 1.055), vec3(2.4));\n"
     "  return mix(lo, hi, step(vec3(0.04045), c));\n"
     "}\n"
     "void main() {\n"
     "  vec2 uv = gl_FragCoord.xy * pc.a.xy;\n"
-    "  vec3 pre = max(textureLod(t_pre_hdr, uv, 0.0).rgb, vec3(0.0));\n"
+    "  mediump vec3 pre = max(textureLod(t_pre_hdr, uv, 0.0).rgb, vec3(0.0));\n"
     "  if (pc.b.x < 0.5) {\n"
-    "    vec3 s = pc.b.y > 0.5 ? lin2srgb(pre) : clamp(pre, 0.0, 1.0);\n"
+    "    mediump vec3 s = pc.b.y > 0.5 ? lin2srgb(pre) : clamp(pre, 0.0, 1.0);\n"
     "    o = vec4(s, 0.0);\n"
     "    return;\n"
     "  }\n"
-    "  vec3 post = max(textureLod(t_post_hdr, uv, 0.0).rgb, vec3(0.0));\n"
-    "  vec3 fin = clamp(textureLod(t_final, uv, 0.0).rgb, 0.0, 1.0);\n"
-    "  vec3 dh = abs(post - pre);\n"
-    "  float dmax_h = max(dh.r, max(dh.g, dh.b));\n"
-    "  float pmax = max(0.06, max(pre.r, max(pre.g, pre.b)));\n"
-    "  float hud_m = max(dmax_h / pmax, dmax_h * 4.0);\n"
+    "  mediump vec3 post = max(textureLod(t_post_hdr, uv, 0.0).rgb, vec3(0.0));\n"
+    "  mediump vec3 fin = clamp(textureLod(t_final, uv, 0.0).rgb, 0.0, 1.0);\n"
+    "  mediump vec3 dh = abs(post - pre);\n"
+    "  mediump float dmax_h = max(dh.r, max(dh.g, dh.b));\n"
+    "  mediump float pmax = max(0.06, max(pre.r, max(pre.g, pre.b)));\n"
+    "  mediump float hud_m = max(dmax_h / pmax, dmax_h * 4.0);\n"
     "  if (hud_m <= 0.0025) {\n"
     "    o = vec4(fin, 0.0);\n"
     "    return;\n"
     "  }\n"
-    "  float hw = smoothstep(0.0025, 0.030, hud_m);\n"
-    "  vec3 bg;\n"
+    "  mediump float hw = smoothstep(0.0025, 0.030, hud_m);\n"
+    "  mediump vec3 bg;\n"
     "  if (all(lessThanEqual(post, pre + vec3(0.002))) && all(greaterThan(pre, vec3(0.03)))) {\n"
-    "    vec3 rat = post / max(pre, vec3(1e-4));\n"
-    "    float rmin = min(rat.r, min(rat.g, rat.b));\n"
-    "    float rmax = max(rat.r, max(rat.g, rat.b));\n"
+    "    mediump vec3 rat = post / max(pre, vec3(1e-4));\n"
+    "    mediump float rmin = min(rat.r, min(rat.g, rat.b));\n"
+    "    mediump float rmax = max(rat.r, max(rat.g, rat.b));\n"
     "    if ((rmax - rmin) < 0.07 && rmin > 0.10 && rmax < 0.95) {\n"
-    "      float k = (rat.r + rat.g + rat.b) * (1.0 / 3.0);\n"
+    "      mediump float k = (rat.r + rat.g + rat.b) * (1.0 / 3.0);\n"
     "      bg = lin2srgb(clamp(srgb2lin(fin) / k, 0.0, 1.0));\n"
     "      o = vec4(bg, hw);\n"
     "      return;\n"
     "    }\n"
     "  }\n"
-    "  vec3 tone = pre / (vec3(1.0) + max(pre - vec3(0.85), vec3(0.0)) * 0.30);\n"
+    "  mediump vec3 tone = pre / (vec3(1.0) + max(pre - vec3(0.85), vec3(0.0)) * 0.30);\n"
     "  bg = pc.b.y > 0.5 ? lin2srgb(tone) : clamp(pre, 0.0, 1.0);\n"
     "  o = vec4(bg, hw);\n"
     "}\n";
@@ -363,13 +398,13 @@ static const char k_npu_unpack_frag_src[] =
     "#version 450\n"
     "layout(std430, set = 0, binding = 0) readonly buffer NpuOut { uvec4 data[]; } npu_buf;\n"
     "layout(push_constant) uniform P { uvec4 dim; } pc;\n"
-    "layout(location = 0) out vec4 o_f0;\n"
-    "layout(location = 1) out vec4 o_f1;\n"
+    "layout(location = 0) out mediump vec4 o_f0;\n"
+    "layout(location = 1) out mediump vec4 o_f1;\n"
     "void main() {\n"
     "  uvec2 p = min(uvec2(gl_FragCoord.xy), pc.dim.xy - 1u);\n"
     "  uvec4 v = npu_buf.data[p.y * pc.dim.x + p.x];\n"
-    "  vec4 f0 = vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y));\n"
-    "  vec4 f1 = vec4(unpackHalf2x16(v.z), unpackHalf2x16(v.w));\n"
+    "  mediump vec4 f0 = vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y));\n"
+    "  mediump vec4 f1 = vec4(unpackHalf2x16(v.z), unpackHalf2x16(v.w));\n"
     "  f1.w = clamp(f1.w, 0.0, 1.0) * (1.0 - smoothstep(1.35, 1.85, f0.w));\n"
     "  o_f0 = f0;\n"
     "  o_f1 = f1;\n"
@@ -380,14 +415,14 @@ static const char k_npu_unpack_frag_src[] =
 // so dark cave carved runes lock crisply while cutting Mali GPU fetch load ~9.5x vs v96d (~0.7 ms total ME).
 static const char k_me_bidir_frag_src[] =
     "#version 450\n"
-    "layout(set = 0, binding = 0) uniform sampler2D t_c0;\n"
-    "layout(set = 0, binding = 1) uniform sampler2D t_c1;\n"
-    "layout(set = 0, binding = 2) uniform sampler2D t_f0;\n"
-    "layout(set = 0, binding = 3) uniform sampler2D t_f1;\n"
-    "layout(set = 0, binding = 4) uniform sampler2D t_npu0;\n"
+    "layout(set = 0, binding = 0) uniform mediump sampler2D t_c0;\n"
+    "layout(set = 0, binding = 1) uniform mediump sampler2D t_c1;\n"
+    "layout(set = 0, binding = 2) uniform mediump sampler2D t_f0;\n"
+    "layout(set = 0, binding = 3) uniform mediump sampler2D t_f1;\n"
+    "layout(set = 0, binding = 4) uniform mediump sampler2D t_npu0;\n"
     "layout(push_constant) uniform P { vec4 a; } pc;\n"
-    "layout(location = 0) out vec4 o_fwd;\n"
-    "layout(location = 1) out vec4 o_bwd;\n"
+    "layout(location = 0) out mediump vec4 o_fwd;\n"
+    "layout(location = 1) out mediump vec4 o_bwd;\n"
     "const vec2 kMvDim = vec2(120.0, 54.0);\n"
     "const vec2 kCoarseInv = vec2(1.0 / 80.0, 1.0 / 36.0);\n"
     "const vec2 kFineInv = vec2(1.0 / 320.0, 1.0 / 144.0);\n"
@@ -398,44 +433,44 @@ static const char k_me_bidir_frag_src[] =
     "  ivec2(-3,-2), ivec2( 3,-2), ivec2(-3, 2), ivec2( 3, 2)\n"
     ");\n"
     "const ivec2 kFine4[4] = ivec2[4](ivec2(-2, 0), ivec2( 2, 0), ivec2( 0,-2), ivec2( 0, 2));\n"
-    "float sad4(vec4 a, vec4 b) {\n"
-    "  vec4 d = abs(a - b);\n"
+    "mediump float sad4(mediump vec4 a, mediump vec4 b) {\n"
+    "  mediump vec4 d = abs(a - b);\n"
     "  return (d.r + d.g + d.b) * 0.25 + d.a * 0.50;\n"
     "}\n"
-    "float eval_c_plus(vec2 u1, vec4 ac, vec4 a1, vec4 a2, vec4 a3, vec4 a4, bool fwd, float bound) {\n"
-    "  vec4 bc = fwd ? textureLod(t_c1, clamp(u1, 0.0, 1.0), 0.0) : textureLod(t_c0, clamp(u1, 0.0, 1.0), 0.0);\n"
-    "  float sc = sad4(ac, bc);\n"
-    "  if (sc * (1.0 / 3.0) >= bound) return 1e9;\n"
+    "mediump float eval_c_plus(vec2 u1, mediump vec4 ac, mediump vec4 a1, mediump vec4 a2, mediump vec4 a3, mediump vec4 a4, bool fwd, mediump float bound) {\n"
+    "  mediump vec4 bc = fwd ? textureLod(t_c1, clamp(u1, 0.0, 1.0), 0.0) : textureLod(t_c0, clamp(u1, 0.0, 1.0), 0.0);\n"
+    "  mediump float sc = sad4(ac, bc);\n"
+    "  if (sc * (1.0 / 3.0) >= bound) return 1e4;\n"
     "  vec2 ox = vec2(kCoarseInv.x, 0.0), oy = vec2(0.0, kCoarseInv.y);\n"
-    "  vec4 b1 = fwd ? textureLod(t_c1, clamp(u1 - ox, 0.0, 1.0), 0.0) : textureLod(t_c0, clamp(u1 - ox, 0.0, 1.0), 0.0);\n"
-    "  vec4 b2 = fwd ? textureLod(t_c1, clamp(u1 + ox, 0.0, 1.0), 0.0) : textureLod(t_c0, clamp(u1 + ox, 0.0, 1.0), 0.0);\n"
-    "  vec4 b3 = fwd ? textureLod(t_c1, clamp(u1 - oy, 0.0, 1.0), 0.0) : textureLod(t_c0, clamp(u1 - oy, 0.0, 1.0), 0.0);\n"
-    "  vec4 b4 = fwd ? textureLod(t_c1, clamp(u1 + oy, 0.0, 1.0), 0.0) : textureLod(t_c0, clamp(u1 + oy, 0.0, 1.0), 0.0);\n"
-    "  float s = sc * 2.0 + sad4(a1, b1) + sad4(a2, b2) + sad4(a3, b3) + sad4(a4, b4);\n"
-    "  float gs = abs((a1.a - ac.a) - (b1.a - bc.a)) + abs((a2.a - ac.a) - (b2.a - bc.a)) +\n"
-    "             abs((a3.a - ac.a) - (b3.a - bc.a)) + abs((a4.a - ac.a) - (b4.a - bc.a));\n"
-    "  float lsc = min(2.5, 1.0 / max(0.18, 0.5 * (ac.a + bc.a) + 0.08));\n"
+    "  mediump vec4 b1 = fwd ? textureLod(t_c1, clamp(u1 - ox, 0.0, 1.0), 0.0) : textureLod(t_c0, clamp(u1 - ox, 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 b2 = fwd ? textureLod(t_c1, clamp(u1 + ox, 0.0, 1.0), 0.0) : textureLod(t_c0, clamp(u1 + ox, 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 b3 = fwd ? textureLod(t_c1, clamp(u1 - oy, 0.0, 1.0), 0.0) : textureLod(t_c0, clamp(u1 - oy, 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 b4 = fwd ? textureLod(t_c1, clamp(u1 + oy, 0.0, 1.0), 0.0) : textureLod(t_c0, clamp(u1 + oy, 0.0, 1.0), 0.0);\n"
+    "  mediump float s = sc * 2.0 + sad4(a1, b1) + sad4(a2, b2) + sad4(a3, b3) + sad4(a4, b4);\n"
+    "  mediump float gs = abs((a1.a - ac.a) - (b1.a - bc.a)) + abs((a2.a - ac.a) - (b2.a - bc.a)) +\n"
+    "                     abs((a3.a - ac.a) - (b3.a - bc.a)) + abs((a4.a - ac.a) - (b4.a - bc.a));\n"
+    "  mediump float lsc = min(2.5, 1.0 / max(0.18, 0.5 * (ac.a + bc.a) + 0.08));\n"
     "  return s * (1.0 / 6.0) + gs * 0.0875 * lsc;\n"
     "}\n"
-    "float eval_f_x(vec2 u1, vec4 ac, vec4 a1, vec4 a2, vec4 a3, vec4 a4, bool fwd, float bound) {\n"
-    "  vec4 bc = fwd ? textureLod(t_f1, clamp(u1, 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1, 0.0, 1.0), 0.0);\n"
-    "  float sc = sad4(ac, bc);\n"
-    "  if (sc * (1.0 / 3.0) >= bound) return 1e9;\n"
+    "mediump float eval_f_x(vec2 u1, mediump vec4 ac, mediump vec4 a1, mediump vec4 a2, mediump vec4 a3, mediump vec4 a4, bool fwd, mediump float bound) {\n"
+    "  mediump vec4 bc = fwd ? textureLod(t_f1, clamp(u1, 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1, 0.0, 1.0), 0.0);\n"
+    "  mediump float sc = sad4(ac, bc);\n"
+    "  if (sc * (1.0 / 3.0) >= bound) return 1e4;\n"
     "  vec2 d = kFineInv * 2.0;\n"
-    "  vec4 b1 = fwd ? textureLod(t_f1, clamp(u1 + vec2(-d.x, -d.y), 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 + vec2(-d.x, -d.y), 0.0, 1.0), 0.0);\n"
-    "  vec4 b2 = fwd ? textureLod(t_f1, clamp(u1 + vec2( d.x, -d.y), 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 + vec2( d.x, -d.y), 0.0, 1.0), 0.0);\n"
-    "  vec4 b3 = fwd ? textureLod(t_f1, clamp(u1 + vec2(-d.x,  d.y), 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 + vec2(-d.x,  d.y), 0.0, 1.0), 0.0);\n"
-    "  vec4 b4 = fwd ? textureLod(t_f1, clamp(u1 + vec2( d.x,  d.y), 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 + vec2( d.x,  d.y), 0.0, 1.0), 0.0);\n"
-    "  float s = sc * 2.0 + sad4(a1, b1) + sad4(a2, b2) + sad4(a3, b3) + sad4(a4, b4);\n"
-    "  float gs = abs((a1.a - ac.a) - (b1.a - bc.a)) + abs((a2.a - ac.a) - (b2.a - bc.a)) +\n"
-    "             abs((a3.a - ac.a) - (b3.a - bc.a)) + abs((a4.a - ac.a) - (b4.a - bc.a));\n"
-    "  float lsc = min(2.5, 1.0 / max(0.18, 0.5 * (ac.a + bc.a) + 0.08));\n"
+    "  mediump vec4 b1 = fwd ? textureLod(t_f1, clamp(u1 + vec2(-d.x, -d.y), 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 + vec2(-d.x, -d.y), 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 b2 = fwd ? textureLod(t_f1, clamp(u1 + vec2( d.x, -d.y), 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 + vec2( d.x, -d.y), 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 b3 = fwd ? textureLod(t_f1, clamp(u1 + vec2(-d.x,  d.y), 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 + vec2(-d.x,  d.y), 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 b4 = fwd ? textureLod(t_f1, clamp(u1 + vec2( d.x,  d.y), 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 + vec2( d.x,  d.y), 0.0, 1.0), 0.0);\n"
+    "  mediump float s = sc * 2.0 + sad4(a1, b1) + sad4(a2, b2) + sad4(a3, b3) + sad4(a4, b4);\n"
+    "  mediump float gs = abs((a1.a - ac.a) - (b1.a - bc.a)) + abs((a2.a - ac.a) - (b2.a - bc.a)) +\n"
+    "                     abs((a3.a - ac.a) - (b3.a - bc.a)) + abs((a4.a - ac.a) - (b4.a - bc.a));\n"
+    "  mediump float lsc = min(2.5, 1.0 / max(0.18, 0.5 * (ac.a + bc.a) + 0.08));\n"
     "  return s * (1.0 / 6.0) + gs * 0.095 * lsc;\n"
     "}\n"
-    "float anchor_tex_var(vec2 uv, float f0, bool fwd) {\n"
+    "mediump float anchor_tex_var(vec2 uv, mediump float f0, bool fwd) {\n"
     "  vec2 fx = vec2(kFineInv.x, 0.0), fy = vec2(0.0, kFineInv.y);\n"
     "  vec2 wx = fx * 3.0, wy = fy * 3.0;\n"
-    "  float f1, f2, f3, f4, w1, w2, w3, w4;\n"
+    "  mediump float f1, f2, f3, f4, w1, w2, w3, w4;\n"
     "  if (fwd) {\n"
     "    f1 = textureLod(t_f0, clamp(uv - fx, 0.0, 1.0), 0.0).a;\n"
     "    f2 = textureLod(t_f0, clamp(uv + fx, 0.0, 1.0), 0.0).a;\n"
@@ -455,33 +490,33 @@ static const char k_me_bidir_frag_src[] =
     "    w3 = textureLod(t_f1, clamp(uv - wy, 0.0, 1.0), 0.0).a;\n"
     "    w4 = textureLod(t_f1, clamp(uv + wy, 0.0, 1.0), 0.0).a;\n"
     "  }\n"
-    "  float fmx = max(f0, max(max(f1, f2), max(f3, f4)));\n"
-    "  float fmn = min(f0, min(min(f1, f2), min(f3, f4)));\n"
-    "  float wmx = max(fmx, max(max(w1, w2), max(w3, w4)));\n"
-    "  float wmn = min(fmn, min(min(w1, w2), min(w3, w4)));\n"
-    "  float raw_tv = max(fmx - fmn, wmx - wmn);\n"
+    "  mediump float fmx = max(f0, max(max(f1, f2), max(f3, f4)));\n"
+    "  mediump float fmn = min(f0, min(min(f1, f2), min(f3, f4)));\n"
+    "  mediump float wmx = max(fmx, max(max(w1, w2), max(w3, w4)));\n"
+    "  mediump float wmn = min(fmn, min(min(w1, w2), min(w3, w4)));\n"
+    "  mediump float raw_tv = max(fmx - fmn, wmx - wmn);\n"
     "  return raw_tv * min(2.5, 0.55 / max(f0, 0.12));\n"
     "}\n"
     "vec4 solve_dir(vec2 uv, bool fwd, vec2 npu_seed, bool has_npu) {\n"
     "  float sgn = fwd ? 1.0 : -1.0;\n"
     "  vec2 cox = vec2(kCoarseInv.x, 0.0), coy = vec2(0.0, kCoarseInv.y);\n"
-    "  vec4 cac = fwd ? textureLod(t_c0, clamp(uv, 0.0, 1.0), 0.0) : textureLod(t_c1, clamp(uv, 0.0, 1.0), 0.0);\n"
-    "  vec4 ca1 = fwd ? textureLod(t_c0, clamp(uv - cox, 0.0, 1.0), 0.0) : textureLod(t_c1, clamp(uv - cox, 0.0, 1.0), 0.0);\n"
-    "  vec4 ca2 = fwd ? textureLod(t_c0, clamp(uv + cox, 0.0, 1.0), 0.0) : textureLod(t_c1, clamp(uv + cox, 0.0, 1.0), 0.0);\n"
-    "  vec4 ca3 = fwd ? textureLod(t_c0, clamp(uv - coy, 0.0, 1.0), 0.0) : textureLod(t_c1, clamp(uv - coy, 0.0, 1.0), 0.0);\n"
-    "  vec4 ca4 = fwd ? textureLod(t_c0, clamp(uv + coy, 0.0, 1.0), 0.0) : textureLod(t_c1, clamp(uv + coy, 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 cac = fwd ? textureLod(t_c0, clamp(uv, 0.0, 1.0), 0.0) : textureLod(t_c1, clamp(uv, 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 ca1 = fwd ? textureLod(t_c0, clamp(uv - cox, 0.0, 1.0), 0.0) : textureLod(t_c1, clamp(uv - cox, 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 ca2 = fwd ? textureLod(t_c0, clamp(uv + cox, 0.0, 1.0), 0.0) : textureLod(t_c1, clamp(uv + cox, 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 ca3 = fwd ? textureLod(t_c0, clamp(uv - coy, 0.0, 1.0), 0.0) : textureLod(t_c1, clamp(uv - coy, 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 ca4 = fwd ? textureLod(t_c0, clamp(uv + coy, 0.0, 1.0), 0.0) : textureLod(t_c1, clamp(uv + coy, 0.0, 1.0), 0.0);\n"
     "  vec2 best_c = vec2(0.0);\n"
-    "  float best_cost = eval_c_plus(uv, cac, ca1, ca2, ca3, ca4, fwd, 1e9);\n"
+    "  mediump float best_cost = eval_c_plus(uv, cac, ca1, ca2, ca3, ca4, fwd, 1e4);\n"
     "  if (has_npu) {\n"
-    "    float pen = 0.0004 * length(npu_seed / kCoarseInv);\n"
-    "    float nc = eval_c_plus(uv + sgn * npu_seed, cac, ca1, ca2, ca3, ca4, fwd, best_cost - pen) + pen;\n"
+    "    mediump float pen = 0.0004 * length(npu_seed / kCoarseInv);\n"
+    "    mediump float nc = eval_c_plus(uv + sgn * npu_seed, cac, ca1, ca2, ca3, ca4, fwd, best_cost - pen) + pen;\n"
     "    if (nc < best_cost) { best_cost = nc; best_c = npu_seed; }\n"
     "  }\n"
     "  for (int i = 0; i < 20; i++) {\n"
     "    vec2 d = vec2(kC[i]);\n"
     "    vec2 dv = d * kCoarseInv;\n"
-    "    float pen = 0.0005 * length(d);\n"
-    "    float c = eval_c_plus(uv + sgn * dv, cac, ca1, ca2, ca3, ca4, fwd, best_cost - pen) + pen;\n"
+    "    mediump float pen = 0.0005 * length(d);\n"
+    "    mediump float c = eval_c_plus(uv + sgn * dv, cac, ca1, ca2, ca3, ca4, fwd, best_cost - pen) + pen;\n"
     "    if (c < best_cost) { best_cost = c; best_c = dv; }\n"
     "  }\n"
     "  vec2 cbase = best_c;\n"
@@ -489,33 +524,33 @@ static const char k_me_bidir_frag_src[] =
     "    for (int dx = -1; dx <= 1; dx++) {\n"
     "      if (dx == 0 && dy == 0) continue;\n"
     "      vec2 dv = cbase + vec2(float(dx), float(dy)) * kCoarseInv;\n"
-    "      float pen = 0.0005 * length(dv / kCoarseInv);\n"
-    "      float c = eval_c_plus(uv + sgn * dv, cac, ca1, ca2, ca3, ca4, fwd, best_cost - pen) + pen;\n"
+    "      mediump float pen = 0.0005 * length(dv / kCoarseInv);\n"
+    "      mediump float c = eval_c_plus(uv + sgn * dv, cac, ca1, ca2, ca3, ca4, fwd, best_cost - pen) + pen;\n"
     "      if (c < best_cost) { best_cost = c; best_c = dv; }\n"
     "    }\n"
     "  }\n"
     "  vec2 fd = kFineInv * 2.0;\n"
-    "  vec4 fac = fwd ? textureLod(t_f0, clamp(uv, 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv, 0.0, 1.0), 0.0);\n"
-    "  vec4 fa1 = fwd ? textureLod(t_f0, clamp(uv + vec2(-fd.x, -fd.y), 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv + vec2(-fd.x, -fd.y), 0.0, 1.0), 0.0);\n"
-    "  vec4 fa2 = fwd ? textureLod(t_f0, clamp(uv + vec2( fd.x, -fd.y), 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv + vec2( fd.x, -fd.y), 0.0, 1.0), 0.0);\n"
-    "  vec4 fa3 = fwd ? textureLod(t_f0, clamp(uv + vec2(-fd.x,  fd.y), 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv + vec2(-fd.x,  fd.y), 0.0, 1.0), 0.0);\n"
-    "  vec4 fa4 = fwd ? textureLod(t_f0, clamp(uv + vec2( fd.x,  fd.y), 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv + vec2( fd.x,  fd.y), 0.0, 1.0), 0.0);\n"
-    "  float tex_var = anchor_tex_var(uv, fac.a, fwd);\n"
+    "  mediump vec4 fac = fwd ? textureLod(t_f0, clamp(uv, 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv, 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 fa1 = fwd ? textureLod(t_f0, clamp(uv + vec2(-fd.x, -fd.y), 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv + vec2(-fd.x, -fd.y), 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 fa2 = fwd ? textureLod(t_f0, clamp(uv + vec2( fd.x, -fd.y), 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv + vec2( fd.x, -fd.y), 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 fa3 = fwd ? textureLod(t_f0, clamp(uv + vec2(-fd.x,  fd.y), 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv + vec2(-fd.x,  fd.y), 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 fa4 = fwd ? textureLod(t_f0, clamp(uv + vec2( fd.x,  fd.y), 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv + vec2( fd.x,  fd.y), 0.0, 1.0), 0.0);\n"
+    "  mediump float tex_var = anchor_tex_var(uv, fac.a, fwd);\n"
     "  vec2 best_f = best_c;\n"
-    "  float fcost = eval_f_x(uv + sgn * best_f, fac, fa1, fa2, fa3, fa4, fwd, 1e9);\n"
-    "  float zcost = eval_f_x(uv, fac, fa1, fa2, fa3, fa4, fwd, fcost - 0.008);\n"
+    "  mediump float fcost = eval_f_x(uv + sgn * best_f, fac, fa1, fa2, fa3, fa4, fwd, 1e4);\n"
+    "  mediump float zcost = eval_f_x(uv, fac, fa1, fa2, fa3, fa4, fwd, fcost - 0.008);\n"
     "  if (zcost + 0.008 < fcost) { fcost = zcost; best_f = vec2(0.0); }\n"
     "  if (tex_var >= 0.025) {\n"
     "    if (has_npu) {\n"
-    "      float pen = 0.0002 * length(npu_seed / kFineInv);\n"
-    "      float nf = eval_f_x(uv + sgn * npu_seed, fac, fa1, fa2, fa3, fa4, fwd, fcost - pen) + pen;\n"
+    "      mediump float pen = 0.0002 * length(npu_seed / kFineInv);\n"
+    "      mediump float nf = eval_f_x(uv + sgn * npu_seed, fac, fa1, fa2, fa3, fa4, fwd, fcost - pen) + pen;\n"
     "      if (nf < fcost) { fcost = nf; best_f = npu_seed; }\n"
     "    }\n"
     "    vec2 fbase = best_f;\n"
     "    for (int i = 0; i < 4; i++) {\n"
     "      vec2 dv = fbase + vec2(kFine4[i]) * kFineInv;\n"
-    "      float pen = 0.0002 * length(dv / kFineInv);\n"
-    "      float c = eval_f_x(uv + sgn * dv, fac, fa1, fa2, fa3, fa4, fwd, fcost - pen) + pen;\n"
+    "      mediump float pen = 0.0002 * length(dv / kFineInv);\n"
+    "      mediump float c = eval_f_x(uv + sgn * dv, fac, fa1, fa2, fa3, fa4, fwd, fcost - pen) + pen;\n"
     "      if (c < fcost) { fcost = c; best_f = dv; }\n"
     "    }\n"
     "  }\n"
@@ -526,24 +561,24 @@ static const char k_me_bidir_frag_src[] =
     "  bool has_npu = pc.a.x > 0.5;\n"
     "  vec2 npu_seed = vec2(0.0);\n"
     "  if (has_npu) {\n"
-    "    vec4 f0 = textureLod(t_npu0, uv, 0.0);\n"
-    "    npu_seed = clamp(f0.xy, vec2(-6.0), vec2(6.0)) / max(pc.a.yz, vec2(1.0));\n"
+    "    mediump vec4 f0 = textureLod(t_npu0, uv, 0.0);\n"
+    "    npu_seed = clamp(vec2(f0.xy), vec2(-6.0), vec2(6.0)) / max(pc.a.yz, vec2(1.0));\n"
     "  }\n"
     "  o_fwd = solve_dir(uv, true, npu_seed, has_npu);\n"
     "  o_bwd = solve_dir(uv, false, npu_seed, has_npu);\n"
     "}\n";
 
-// v96e Stage A2: Ultra-Fast 2-Pass Discrete PatchMatch Jump-Flood + Subpixel Refine (120x54 MRTx2 RGBA16F).
+// v96e/v98 Stage A2: Ultra-Fast 2-Pass Discrete PatchMatch Jump-Flood + Subpixel Refine (120x54 MRTx2 RGBA16F, FP16 ALU).
 // Hoists 5-tap X-pattern anchor once + exact 1-tap lower-bound early-out (16 wide taps Pass 1, 10 local taps Pass 2).
 static const char k_me_prop_frag_src[] =
     "#version 450\n"
-    "layout(set = 0, binding = 0) uniform sampler2D t_f0;\n"
-    "layout(set = 0, binding = 1) uniform sampler2D t_f1;\n"
+    "layout(set = 0, binding = 0) uniform mediump sampler2D t_f0;\n"
+    "layout(set = 0, binding = 1) uniform mediump sampler2D t_f1;\n"
     "layout(set = 0, binding = 2) uniform sampler2D t_in_fwd;\n"
     "layout(set = 0, binding = 3) uniform sampler2D t_in_bwd;\n"
     "layout(push_constant) uniform P { vec4 a; } pc;\n"
-    "layout(location = 0) out vec4 o_fwd;\n"
-    "layout(location = 1) out vec4 o_bwd;\n"
+    "layout(location = 0) out mediump vec4 o_fwd;\n"
+    "layout(location = 1) out mediump vec4 o_bwd;\n"
     "const vec2 kMvDim = vec2(120.0, 54.0);\n"
     "const vec2 kMvInv = vec2(1.0 / 120.0, 1.0 / 54.0);\n"
     "const vec2 kFineInv = vec2(1.0 / 320.0, 1.0 / 144.0);\n"
@@ -556,76 +591,76 @@ static const char k_me_prop_frag_src[] =
     "  ivec2(-1, 0), ivec2( 1, 0), ivec2( 0,-1), ivec2( 0, 1),\n"
     "  ivec2(-2, 0), ivec2( 2, 0), ivec2(-5, 0), ivec2( 5, 0)\n"
     ");\n"
-    "float sad4(vec4 a, vec4 b) {\n"
-    "  vec4 d = abs(a - b);\n"
+    "mediump float sad4(mediump vec4 a, mediump vec4 b) {\n"
+    "  mediump vec4 d = abs(a - b);\n"
     "  return (d.r + d.g + d.b) * 0.25 + d.a * 0.50;\n"
     "}\n"
-    "float eval_x_fast(vec2 uv, vec2 v, vec4 ac, vec4 a1, vec4 a2, vec4 a3, vec4 a4, bool fwd, float bound, out float ps_out) {\n"
+    "mediump float eval_x_fast(vec2 uv, vec2 v, mediump vec4 ac, mediump vec4 a1, mediump vec4 a2, mediump vec4 a3, mediump vec4 a4, bool fwd, mediump float bound, out mediump float ps_out) {\n"
     "  vec2 u1 = fwd ? (uv + v) : (uv - v);\n"
-    "  vec4 bc = fwd ? textureLod(t_f1, clamp(u1, 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1, 0.0, 1.0), 0.0);\n"
-    "  float sc = sad4(ac, bc);\n"
-    "  if (sc * (1.0 / 3.0) >= bound) { ps_out = 1e9; return 1e9; }\n"
+    "  mediump vec4 bc = fwd ? textureLod(t_f1, clamp(u1, 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1, 0.0, 1.0), 0.0);\n"
+    "  mediump float sc = sad4(ac, bc);\n"
+    "  if (sc * (1.0 / 3.0) >= bound) { ps_out = 1e4; return 1e4; }\n"
     "  vec2 d = kFineInv * 2.0;\n"
-    "  vec4 b1 = fwd ? textureLod(t_f1, clamp(u1 + vec2(-d.x, -d.y), 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 + vec2(-d.x, -d.y), 0.0, 1.0), 0.0);\n"
-    "  vec4 b2 = fwd ? textureLod(t_f1, clamp(u1 + vec2( d.x, -d.y), 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 + vec2( d.x, -d.y), 0.0, 1.0), 0.0);\n"
-    "  vec4 b3 = fwd ? textureLod(t_f1, clamp(u1 + vec2(-d.x,  d.y), 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 + vec2(-d.x,  d.y), 0.0, 1.0), 0.0);\n"
-    "  vec4 b4 = fwd ? textureLod(t_f1, clamp(u1 + vec2( d.x,  d.y), 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 + vec2( d.x,  d.y), 0.0, 1.0), 0.0);\n"
-    "  float s = sc * 2.0 + sad4(a1, b1) + sad4(a2, b2) + sad4(a3, b3) + sad4(a4, b4);\n"
-    "  float gs = abs((a1.a - ac.a) - (b1.a - bc.a)) + abs((a2.a - ac.a) - (b2.a - bc.a)) +\n"
-    "             abs((a3.a - ac.a) - (b3.a - bc.a)) + abs((a4.a - ac.a) - (b4.a - bc.a));\n"
-    "  float lsc = min(2.5, 1.0 / max(0.18, 0.5 * (ac.a + bc.a) + 0.08));\n"
+    "  mediump vec4 b1 = fwd ? textureLod(t_f1, clamp(u1 + vec2(-d.x, -d.y), 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 + vec2(-d.x, -d.y), 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 b2 = fwd ? textureLod(t_f1, clamp(u1 + vec2( d.x, -d.y), 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 + vec2( d.x, -d.y), 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 b3 = fwd ? textureLod(t_f1, clamp(u1 + vec2(-d.x,  d.y), 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 + vec2(-d.x,  d.y), 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 b4 = fwd ? textureLod(t_f1, clamp(u1 + vec2( d.x,  d.y), 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 + vec2( d.x,  d.y), 0.0, 1.0), 0.0);\n"
+    "  mediump float s = sc * 2.0 + sad4(a1, b1) + sad4(a2, b2) + sad4(a3, b3) + sad4(a4, b4);\n"
+    "  mediump float gs = abs((a1.a - ac.a) - (b1.a - bc.a)) + abs((a2.a - ac.a) - (b2.a - bc.a)) +\n"
+    "                     abs((a3.a - ac.a) - (b3.a - bc.a)) + abs((a4.a - ac.a) - (b4.a - bc.a));\n"
+    "  mediump float lsc = min(2.5, 1.0 / max(0.18, 0.5 * (ac.a + bc.a) + 0.08));\n"
     "  ps_out = s * (1.0 / 6.0) + gs * 0.095 * lsc;\n"
-    "  if (ps_out >= bound) return 1e9;\n"
+    "  if (ps_out >= bound) return 1e4;\n"
     "  vec2 v_opp = fwd ? textureLod(t_in_bwd, clamp(u1, 0.0, 1.0), 0.0).xy : textureLod(t_in_fwd, clamp(u1, 0.0, 1.0), 0.0).xy;\n"
-    "  float fb = length(v - v_opp);\n"
+    "  mediump float fb = length(v - v_opp);\n"
     "  return ps_out + 0.45 * min(fb, 0.14) + 0.0002 * length(v / kFineInv);\n"
     "}\n"
-    "float eval_plus_fine(vec2 u1, vec4 pc0, vec4 p1, vec4 p2, vec4 p3, vec4 p4, bool fwd) {\n"
+    "mediump float eval_plus_fine(vec2 u1, mediump vec4 pc0, mediump vec4 p1, mediump vec4 p2, mediump vec4 p3, mediump vec4 p4, bool fwd) {\n"
     "  vec2 ox = vec2(kFineInv.x, 0.0), oy = vec2(0.0, kFineInv.y);\n"
-    "  vec4 bc = fwd ? textureLod(t_f1, clamp(u1, 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1, 0.0, 1.0), 0.0);\n"
-    "  vec4 b1 = fwd ? textureLod(t_f1, clamp(u1 - ox, 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 - ox, 0.0, 1.0), 0.0);\n"
-    "  vec4 b2 = fwd ? textureLod(t_f1, clamp(u1 + ox, 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 + ox, 0.0, 1.0), 0.0);\n"
-    "  vec4 b3 = fwd ? textureLod(t_f1, clamp(u1 - oy, 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 - oy, 0.0, 1.0), 0.0);\n"
-    "  vec4 b4 = fwd ? textureLod(t_f1, clamp(u1 + oy, 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 + oy, 0.0, 1.0), 0.0);\n"
-    "  float s = sad4(pc0, bc) * 2.0 + sad4(p1, b1) + sad4(p2, b2) + sad4(p3, b3) + sad4(p4, b4);\n"
-    "  float gs = abs((p1.a - pc0.a) - (b1.a - bc.a)) + abs((p2.a - pc0.a) - (b2.a - bc.a)) +\n"
-    "             abs((p3.a - pc0.a) - (b3.a - bc.a)) + abs((p4.a - pc0.a) - (b4.a - bc.a));\n"
-    "  float lsc = min(2.5, 1.0 / max(0.18, 0.5 * (pc0.a + bc.a) + 0.08));\n"
+    "  mediump vec4 bc = fwd ? textureLod(t_f1, clamp(u1, 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1, 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 b1 = fwd ? textureLod(t_f1, clamp(u1 - ox, 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 - ox, 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 b2 = fwd ? textureLod(t_f1, clamp(u1 + ox, 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 + ox, 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 b3 = fwd ? textureLod(t_f1, clamp(u1 - oy, 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 - oy, 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 b4 = fwd ? textureLod(t_f1, clamp(u1 + oy, 0.0, 1.0), 0.0) : textureLod(t_f0, clamp(u1 + oy, 0.0, 1.0), 0.0);\n"
+    "  mediump float s = sad4(pc0, bc) * 2.0 + sad4(p1, b1) + sad4(p2, b2) + sad4(p3, b3) + sad4(p4, b4);\n"
+    "  mediump float gs = abs((p1.a - pc0.a) - (b1.a - bc.a)) + abs((p2.a - pc0.a) - (b2.a - bc.a)) +\n"
+    "                     abs((p3.a - pc0.a) - (b3.a - bc.a)) + abs((p4.a - pc0.a) - (b4.a - bc.a));\n"
+    "  mediump float lsc = min(2.5, 1.0 / max(0.18, 0.5 * (pc0.a + bc.a) + 0.08));\n"
     "  return s * (1.0 / 6.0) + gs * 0.0875 * lsc;\n"
     "}\n"
     "vec4 prop_dir(vec2 uv, bool fwd, bool pass2) {\n"
     "  vec4 self = fwd ? textureLod(t_in_fwd, uv, 0.0) : textureLod(t_in_bwd, uv, 0.0);\n"
     "  vec2 d = kFineInv * 2.0;\n"
-    "  vec4 ac = fwd ? textureLod(t_f0, clamp(uv, 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv, 0.0, 1.0), 0.0);\n"
-    "  vec4 a1 = fwd ? textureLod(t_f0, clamp(uv + vec2(-d.x, -d.y), 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv + vec2(-d.x, -d.y), 0.0, 1.0), 0.0);\n"
-    "  vec4 a2 = fwd ? textureLod(t_f0, clamp(uv + vec2( d.x, -d.y), 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv + vec2( d.x, -d.y), 0.0, 1.0), 0.0);\n"
-    "  vec4 a3 = fwd ? textureLod(t_f0, clamp(uv + vec2(-d.x,  d.y), 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv + vec2(-d.x,  d.y), 0.0, 1.0), 0.0);\n"
-    "  vec4 a4 = fwd ? textureLod(t_f0, clamp(uv + vec2( d.x,  d.y), 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv + vec2( d.x,  d.y), 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 ac = fwd ? textureLod(t_f0, clamp(uv, 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv, 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 a1 = fwd ? textureLod(t_f0, clamp(uv + vec2(-d.x, -d.y), 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv + vec2(-d.x, -d.y), 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 a2 = fwd ? textureLod(t_f0, clamp(uv + vec2( d.x, -d.y), 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv + vec2( d.x, -d.y), 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 a3 = fwd ? textureLod(t_f0, clamp(uv + vec2(-d.x,  d.y), 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv + vec2(-d.x,  d.y), 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 a4 = fwd ? textureLod(t_f0, clamp(uv + vec2( d.x,  d.y), 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv + vec2( d.x,  d.y), 0.0, 1.0), 0.0);\n"
     "  vec2 best_v = self.xy;\n"
-    "  float best_ps = 0.0;\n"
-    "  float best_sc = eval_x_fast(uv, best_v, ac, a1, a2, a3, a4, fwd, 1e9, best_ps);\n"
+    "  mediump float best_ps = 0.0;\n"
+    "  mediump float best_sc = eval_x_fast(uv, best_v, ac, a1, a2, a3, a4, fwd, 1e4, best_ps);\n"
     "  int nt = pass2 ? 8 : 12;\n"
     "  for (int i = 0; i < nt; i++) {\n"
     "    vec2 off = vec2(pass2 ? kTapLoc[i] : kTapWide[i]) * kMvInv;\n"
     "    vec2 suv = clamp(uv + off, 0.0, 1.0);\n"
     "    vec2 cv = fwd ? textureLod(t_in_fwd, suv, 0.0).xy : textureLod(t_in_bwd, suv, 0.0).xy;\n"
     "    if (length(cv - best_v) < 0.001) continue;\n"
-    "    float cps;\n"
-    "    float csc = eval_x_fast(uv, cv, ac, a1, a2, a3, a4, fwd, best_sc - 0.0012, cps);\n"
+    "    mediump float cps;\n"
+    "    mediump float csc = eval_x_fast(uv, cv, ac, a1, a2, a3, a4, fwd, best_sc - 0.0012, cps);\n"
     "    if (csc + 0.0012 < best_sc) { best_sc = csc; best_ps = cps; best_v = cv; }\n"
     "  }\n"
     "  if (pass2) {\n"
     "    float sgn = fwd ? 1.0 : -1.0;\n"
     "    vec2 vx = vec2(kFineInv.x, 0.0), vy = vec2(0.0, kFineInv.y);\n"
-    "    vec4 p1 = fwd ? textureLod(t_f0, clamp(uv - vx, 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv - vx, 0.0, 1.0), 0.0);\n"
-    "    vec4 p2 = fwd ? textureLod(t_f0, clamp(uv + vx, 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv + vx, 0.0, 1.0), 0.0);\n"
-    "    vec4 p3 = fwd ? textureLod(t_f0, clamp(uv - vy, 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv - vy, 0.0, 1.0), 0.0);\n"
-    "    vec4 p4 = fwd ? textureLod(t_f0, clamp(uv + vy, 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv + vy, 0.0, 1.0), 0.0);\n"
-    "    float f0 = eval_plus_fine(uv + sgn * best_v, ac, p1, p2, p3, p4, fwd);\n"
-    "    float xm = eval_plus_fine(uv + sgn * (best_v - vx), ac, p1, p2, p3, p4, fwd);\n"
-    "    float xp = eval_plus_fine(uv + sgn * (best_v + vx), ac, p1, p2, p3, p4, fwd);\n"
-    "    float ym = eval_plus_fine(uv + sgn * (best_v - vy), ac, p1, p2, p3, p4, fwd);\n"
-    "    float yp = eval_plus_fine(uv + sgn * (best_v + vy), ac, p1, p2, p3, p4, fwd);\n"
+    "    mediump vec4 p1 = fwd ? textureLod(t_f0, clamp(uv - vx, 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv - vx, 0.0, 1.0), 0.0);\n"
+    "    mediump vec4 p2 = fwd ? textureLod(t_f0, clamp(uv + vx, 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv + vx, 0.0, 1.0), 0.0);\n"
+    "    mediump vec4 p3 = fwd ? textureLod(t_f0, clamp(uv - vy, 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv - vy, 0.0, 1.0), 0.0);\n"
+    "    mediump vec4 p4 = fwd ? textureLod(t_f0, clamp(uv + vy, 0.0, 1.0), 0.0) : textureLod(t_f1, clamp(uv + vy, 0.0, 1.0), 0.0);\n"
+    "    mediump float f0 = eval_plus_fine(uv + sgn * best_v, ac, p1, p2, p3, p4, fwd);\n"
+    "    mediump float xm = eval_plus_fine(uv + sgn * (best_v - vx), ac, p1, p2, p3, p4, fwd);\n"
+    "    mediump float xp = eval_plus_fine(uv + sgn * (best_v + vx), ac, p1, p2, p3, p4, fwd);\n"
+    "    mediump float ym = eval_plus_fine(uv + sgn * (best_v - vy), ac, p1, p2, p3, p4, fwd);\n"
+    "    mediump float yp = eval_plus_fine(uv + sgn * (best_v + vy), ac, p1, p2, p3, p4, fwd);\n"
     "    vec2 step_d = vec2(0.0);\n"
     "    if (xm < f0 && xm <= xp) step_d.x = -kFineInv.x;\n"
     "    else if (xp < f0 && xp < xm) step_d.x = kFineInv.x;\n"
@@ -650,17 +685,17 @@ static const char k_me_prop_frag_src[] =
     "  o_bwd = prop_dir(uv, false, pass2);\n"
     "}\n";
 
-// v96e Stage B: Discrete Midpoint Resolver, Clean Disocclusion & Mosaic-Proof Trust (120x54 RGBA16F).
+// v96e/v98 Stage B: Discrete Midpoint Resolver, Clean Disocclusion & Mosaic-Proof Trust (120x54 RGBA16F, FP16 ALU).
 // Competes discrete refined fwd/bwd + 12 trajectory probes with exact 1-tap early-out (0 velocity averaging!),
 // recovers disoccluded background behind moving pillars, and collapses isolated head-clip/2x-zoom blocks cleanly.
 static const char k_me_resolve_frag_src[] =
     "#version 450\n"
-    "layout(set = 0, binding = 0) uniform sampler2D t_l0_prev;\n"
-    "layout(set = 0, binding = 1) uniform sampler2D t_l0_curr;\n"
+    "layout(set = 0, binding = 0) uniform mediump sampler2D t_l0_prev;\n"
+    "layout(set = 0, binding = 1) uniform mediump sampler2D t_l0_curr;\n"
     "layout(set = 0, binding = 2) uniform sampler2D t_fwd;\n"
     "layout(set = 0, binding = 3) uniform sampler2D t_bwd;\n"
     "layout(push_constant) uniform P { vec4 a; } pc;\n"
-    "layout(location = 0) out vec4 o;\n"
+    "layout(location = 0) out mediump vec4 o;\n"
     "const vec2 kOutDim = vec2(120.0, 54.0);\n"
     "const vec2 kL0Inv = vec2(1.0 / 320.0, 1.0 / 144.0);\n"
     "const vec2 kMvInv = vec2(1.0 / 120.0, 1.0 / 54.0);\n"
@@ -669,42 +704,42 @@ static const char k_me_resolve_frag_src[] =
     "  vec2(-4.0, 0.0), vec2( 4.0, 0.0),\n"
     "  vec2(-11.0, 0.0), vec2( 11.0, 0.0)\n"
     ");\n"
-    "float sad4(vec4 a, vec4 b) {\n"
-    "  vec4 d = abs(a - b);\n"
+    "mediump float sad4(mediump vec4 a, mediump vec4 b) {\n"
+    "  mediump vec4 d = abs(a - b);\n"
     "  return (d.r + d.g + d.b) * 0.25 + d.a * 0.50;\n"
     "}\n"
-    "float mid_sad_l0(vec2 uv, vec2 v, float t, float bound) {\n"
+    "mediump float mid_sad_l0(vec2 uv, vec2 v, float t, mediump float bound) {\n"
     "  vec2 u0 = uv - t * v;\n"
     "  vec2 u1 = uv + (1.0 - t) * v;\n"
-    "  vec4 ac = textureLod(t_l0_prev, clamp(u0, 0.0, 1.0), 0.0);\n"
-    "  vec4 bc = textureLod(t_l0_curr, clamp(u1, 0.0, 1.0), 0.0);\n"
-    "  float sc = sad4(ac, bc);\n"
-    "  if (sc * (1.0 / 3.0) >= bound) return 1e9;\n"
+    "  mediump vec4 ac = textureLod(t_l0_prev, clamp(u0, 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 bc = textureLod(t_l0_curr, clamp(u1, 0.0, 1.0), 0.0);\n"
+    "  mediump float sc = sad4(ac, bc);\n"
+    "  if (sc * (1.0 / 3.0) >= bound) return 1e4;\n"
     "  vec2 ox = vec2(kL0Inv.x, 0.0), oy = vec2(0.0, kL0Inv.y);\n"
-    "  vec4 a1 = textureLod(t_l0_prev, clamp(u0 - ox, 0.0, 1.0), 0.0);\n"
-    "  vec4 b1 = textureLod(t_l0_curr, clamp(u1 - ox, 0.0, 1.0), 0.0);\n"
-    "  vec4 a2 = textureLod(t_l0_prev, clamp(u0 + ox, 0.0, 1.0), 0.0);\n"
-    "  vec4 b2 = textureLod(t_l0_curr, clamp(u1 + ox, 0.0, 1.0), 0.0);\n"
-    "  vec4 a3 = textureLod(t_l0_prev, clamp(u0 - oy, 0.0, 1.0), 0.0);\n"
-    "  vec4 b3 = textureLod(t_l0_curr, clamp(u1 - oy, 0.0, 1.0), 0.0);\n"
-    "  vec4 a4 = textureLod(t_l0_prev, clamp(u0 + oy, 0.0, 1.0), 0.0);\n"
-    "  vec4 b4 = textureLod(t_l0_curr, clamp(u1 + oy, 0.0, 1.0), 0.0);\n"
-    "  float s = sc * 2.0 + sad4(a1, b1) + sad4(a2, b2) + sad4(a3, b3) + sad4(a4, b4);\n"
-    "  float gs = abs((a1.a - ac.a) - (b1.a - bc.a)) + abs((a2.a - ac.a) - (b2.a - bc.a)) +\n"
-    "             abs((a3.a - ac.a) - (b3.a - bc.a)) + abs((a4.a - ac.a) - (b4.a - bc.a));\n"
-    "  float lsc = min(2.5, 1.0 / max(0.18, 0.5 * (ac.a + bc.a) + 0.08));\n"
+    "  mediump vec4 a1 = textureLod(t_l0_prev, clamp(u0 - ox, 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 b1 = textureLod(t_l0_curr, clamp(u1 - ox, 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 a2 = textureLod(t_l0_prev, clamp(u0 + ox, 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 b2 = textureLod(t_l0_curr, clamp(u1 + ox, 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 a3 = textureLod(t_l0_prev, clamp(u0 - oy, 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 b3 = textureLod(t_l0_curr, clamp(u1 - oy, 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 a4 = textureLod(t_l0_prev, clamp(u0 + oy, 0.0, 1.0), 0.0);\n"
+    "  mediump vec4 b4 = textureLod(t_l0_curr, clamp(u1 + oy, 0.0, 1.0), 0.0);\n"
+    "  mediump float s = sc * 2.0 + sad4(a1, b1) + sad4(a2, b2) + sad4(a3, b3) + sad4(a4, b4);\n"
+    "  mediump float gs = abs((a1.a - ac.a) - (b1.a - bc.a)) + abs((a2.a - ac.a) - (b2.a - bc.a)) +\n"
+    "                     abs((a3.a - ac.a) - (b3.a - bc.a)) + abs((a4.a - ac.a) - (b4.a - bc.a));\n"
+    "  mediump float lsc = min(2.5, 1.0 / max(0.18, 0.5 * (ac.a + bc.a) + 0.08));\n"
     "  return s * (1.0 / 6.0) + gs * 0.0875 * lsc;\n"
     "}\n"
-    "float cand_score(vec2 uv, vec2 v, float t, float bound, out float raw_s, out float fb_out) {\n"
+    "mediump float cand_score(vec2 uv, vec2 v, float t, mediump float bound, out mediump float raw_s, out mediump float fb_out) {\n"
     "  raw_s = mid_sad_l0(uv, v, t, bound + 0.021);\n"
-    "  if (raw_s >= bound + 0.021) { fb_out = 1.0; return 1e9; }\n"
+    "  if (raw_s >= bound + 0.021) { fb_out = 1.0; return 1e4; }\n"
     "  vec4 tf = textureLod(t_fwd, clamp(uv - t * v, 0.0, 1.0), 0.0);\n"
     "  vec4 tb = textureLod(t_bwd, clamp(uv + (1.0 - t) * v, 0.0, 1.0), 0.0);\n"
     "  fb_out = length(tf.xy - tb.xy) + 0.5 * (length(tf.xy - v) + length(tb.xy - v));\n"
-    "  float min_tv = min(tf.w, tb.w);\n"
-    "  float fg_bonus = 0.020 * smoothstep(0.004, 0.025, length(v)) *\n"
-    "                   smoothstep(0.06, 0.20, min_tv) *\n"
-    "                   (1.0 - smoothstep(0.006, 0.020, fb_out));\n"
+    "  mediump float min_tv = min(tf.w, tb.w);\n"
+    "  mediump float fg_bonus = 0.020 * smoothstep(0.004, 0.025, length(v)) *\n"
+    "                           smoothstep(0.06, 0.20, min_tv) *\n"
+    "                           (1.0 - smoothstep(0.006, 0.020, fb_out));\n"
     "  return raw_s + 0.28 * min(fb_out, 0.20) - fg_bonus;\n"
     "}\n"
     "void main() {\n"
@@ -713,10 +748,10 @@ static const char k_me_resolve_frag_src[] =
     "  vec4 c_f = textureLod(t_fwd, uv, 0.0);\n"
     "  vec4 c_b = textureLod(t_bwd, uv, 0.0);\n"
     "  vec2 v_bg = c_f.xy;\n"
-    "  float best_bg_cons = 1e9;\n"
-    "  float best_bg_spd = 1e9;\n"
-    "  float flow_spread = 0.0;\n"
-    "  float nb_bad = 0.0;\n"
+    "  float best_bg_cons = 1e4;\n"
+    "  float best_bg_spd = 1e4;\n"
+    "  mediump float flow_spread = 0.0;\n"
+    "  mediump float nb_bad = 0.0;\n"
     "  for (int dy = -1; dy <= 1; dy++) {\n"
     "    for (int dx = -1; dx <= 1; dx++) {\n"
     "      vec2 suv = clamp(uv + vec2(float(dx), float(dy)) * kMvInv, 0.0, 1.0);\n"
@@ -749,13 +784,13 @@ static const char k_me_resolve_frag_src[] =
     "    vec2 opp = textureLod(t_bwd, clamp(suv + tfv, 0.0, 1.0), 0.0).xy;\n"
     "    if (length(tfv - opp) > 0.018) nb_bad += 1.0;\n"
     "  }\n"
-    "  float div_signed = abs((fr2.x - fl2.x) + (fd2.y - fu2.y));\n"
+    "  mediump float div_signed = abs((fr2.x - fl2.x) + (fd2.y - fu2.y));\n"
     "  vec2 best_v = c_f.xy;\n"
-    "  float best_raw = 0.0, best_fb = 0.0;\n"
-    "  float best_sc = cand_score(uv, best_v, t, 1e9, best_raw, best_fb);\n"
+    "  mediump float best_raw = 0.0, best_fb = 0.0;\n"
+    "  mediump float best_sc = cand_score(uv, best_v, t, 1e4, best_raw, best_fb);\n"
     "  if (length(c_b.xy - best_v) > 0.002) {\n"
-    "    float rs_b, fb_b;\n"
-    "    float sc_b = cand_score(uv, c_b.xy, t, best_sc, rs_b, fb_b);\n"
+    "    mediump float rs_b, fb_b;\n"
+    "    mediump float sc_b = cand_score(uv, c_b.xy, t, best_sc, rs_b, fb_b);\n"
     "    if (sc_b < best_sc) { best_sc = sc_b; best_v = c_b.xy; best_raw = rs_b; best_fb = fb_b; }\n"
     "  }\n"
     "  for (int i = 0; i < 8; i++) {\n"
@@ -772,25 +807,25 @@ static const char k_me_resolve_frag_src[] =
     "    }\n"
     "    vec4 pf = textureLod(t_fwd, clamp(uv - t * fs.xy, 0.0, 1.0), 0.0);\n"
     "    if (length(pf.xy - best_v) > 0.004) {\n"
-    "      float rs1, fb1;\n"
-    "      float sc1 = cand_score(uv, pf.xy, t, best_sc - 0.001, rs1, fb1);\n"
+    "      mediump float rs1, fb1;\n"
+    "      mediump float sc1 = cand_score(uv, pf.xy, t, best_sc - 0.001, rs1, fb1);\n"
     "      if (sc1 + 0.001 < best_sc) { best_sc = sc1; best_v = pf.xy; best_raw = rs1; best_fb = fb1; }\n"
     "    }\n"
     "    vec4 bs_opp = textureLod(t_bwd, clamp(uv - off, 0.0, 1.0), 0.0);\n"
     "    vec4 pb = textureLod(t_bwd, clamp(uv + (1.0 - t) * bs_opp.xy, 0.0, 1.0), 0.0);\n"
     "    if (length(pb.xy - best_v) > 0.004) {\n"
-    "      float rs2, fb2;\n"
-    "      float sc2 = cand_score(uv, pb.xy, t, best_sc - 0.001, rs2, fb2);\n"
+    "      mediump float rs2, fb2;\n"
+    "      mediump float sc2 = cand_score(uv, pb.xy, t, best_sc - 0.001, rs2, fb2);\n"
     "      if (sc2 + 0.001 < best_sc) { best_sc = sc2; best_v = pb.xy; best_raw = rs2; best_fb = fb2; }\n"
     "    }\n"
     "  }\n"
     "  vec2 out_v = best_v;\n"
-    "  float occ_w = t;\n"
-    "  float min_end = best_raw;\n"
+    "  mediump float occ_w = t;\n"
+    "  mediump float min_end = best_raw;\n"
     "  bool clean_disocc = false;\n"
-    "  float eff_err = max(best_raw, best_fb * 2.5);\n"
+    "  mediump float eff_err = max(best_raw, best_fb * 2.5);\n"
     "  if (eff_err > 0.055) {\n"
-    "    float om = smoothstep(0.055, 0.150, eff_err);\n"
+    "    mediump float om = smoothstep(0.055, 0.150, eff_err);\n"
     "    vec2 u0_bg = clamp(uv - t * v_bg, 0.0, 1.0);\n"
     "    vec2 u1_bg = clamp(uv + (1.0 - t) * v_bg, 0.0, 1.0);\n"
     "    vec4 f0_bg = textureLod(t_fwd, u0_bg, 0.0);\n"
@@ -800,24 +835,24 @@ static const char k_me_resolve_frag_src[] =
     "    bool intr0 = (length(f0_bg.xy - v_bg) > 0.006 && length(bm0.xy - f0_bg.xy) < 0.012);\n"
     "    bool intr1 = (length(b1_bg.xy - v_bg) > 0.006 && length(fm1.xy - b1_bg.xy) < 0.012);\n"
     "    if (intr0 && !intr1 && best_bg_cons < 0.012) {\n"
-    "      out_v = mix(best_v, v_bg, om);\n"
+    "      out_v = mix(best_v, v_bg, float(om));\n"
     "      occ_w = mix(occ_w, 1.0, om);\n"
     "      min_end = min(best_raw, b1_bg.z);\n"
     "      clean_disocc = true;\n"
     "    } else if (intr1 && !intr0 && best_bg_cons < 0.012) {\n"
-    "      out_v = mix(best_v, v_bg, om);\n"
+    "      out_v = mix(best_v, v_bg, float(om));\n"
     "      occ_w = mix(occ_w, 0.0, om);\n"
     "      min_end = min(best_raw, f0_bg.z);\n"
     "      clean_disocc = true;\n"
     "    }\n"
     "  }\n"
-    "  float trust;\n"
+    "  mediump float trust;\n"
     "  if (clean_disocc) {\n"
     "    trust = 1.0 - smoothstep(0.18, 0.36, min_end);\n"
     "  } else {\n"
-    "    float bad_frac = nb_bad * (1.0 / 17.0);\n"
-    "    float kin_err = max(best_raw, best_fb * 2.2) + (best_fb > 0.010 ? flow_spread * 1.35 : 0.0) +\n"
-    "                    max(0.0, bad_frac - 0.28) * 0.42 + max(0.0, div_signed - 0.025) * 2.0;\n"
+    "    mediump float bad_frac = nb_bad * (1.0 / 17.0);\n"
+    "    mediump float kin_err = max(best_raw, best_fb * 2.2) + (best_fb > 0.010 ? flow_spread * 1.35 : 0.0) +\n"
+    "                            max(0.0, bad_frac - 0.28) * 0.42 + max(0.0, div_signed - 0.025) * 2.0;\n"
     "    trust = 1.0 - smoothstep(0.060, 0.135, kin_err);\n"
     "  }\n"
     "  o = vec4(out_v.x, out_v.y, occ_w, trust);\n"
@@ -848,48 +883,48 @@ static const char k_npu_pack_comp_src[] =
 
 static const char k_npu_synth_frag_src[] =
     "#version 450\n"
-    "layout(set = 0, binding = 0) uniform sampler2D t_prev;\n"
-    "layout(set = 0, binding = 1) uniform sampler2D t_curr;\n"
-    "layout(set = 0, binding = 2) uniform sampler2D t_final;\n"
-    "layout(set = 0, binding = 3) uniform sampler2D t_clean_out;\n"
-    "layout(set = 0, binding = 4) uniform sampler2D t_npu0;\n"
-    "layout(set = 0, binding = 5) uniform sampler2D t_npu1;\n"
+    "layout(set = 0, binding = 0) uniform mediump sampler2D t_prev;\n"
+    "layout(set = 0, binding = 1) uniform mediump sampler2D t_curr;\n"
+    "layout(set = 0, binding = 2) uniform mediump sampler2D t_final;\n"
+    "layout(set = 0, binding = 3) uniform mediump sampler2D t_clean_out;\n"
+    "layout(set = 0, binding = 4) uniform mediump sampler2D t_npu0;\n"
+    "layout(set = 0, binding = 5) uniform mediump sampler2D t_npu1;\n"
     "layout(set = 0, binding = 6) uniform sampler2D t_mv;\n"
     "layout(push_constant) uniform P { vec4 a; vec4 b; vec4 c; vec4 d; } pc;\n"
-    "layout(location = 0) out vec4 o;\n"
-    "vec3 apply_hud_sep_pre(vec3 scene_rgb, vec2 uv, vec4 cln4) {\n"
+    "layout(location = 0) out mediump vec4 o;\n"
+    "mediump vec3 apply_hud_sep_pre(mediump vec3 scene_rgb, vec2 uv, mediump vec4 cln4) {\n"
     "  if (pc.b.z < 0.5) return scene_rgb;\n"
     "  if (pc.b.z > 1.5) {\n"
-    "    float hw = cln4.a;\n"
+    "    mediump float hw = cln4.a;\n"
     "    if (hw <= (1.0 / 255.0)) return scene_rgb;\n"
-    "    vec3 fin = textureLod(t_final, uv, 0.0).rgb;\n"
-    "    vec3 cln = cln4.rgb;\n"
+    "    mediump vec3 fin = textureLod(t_final, uv, 0.0).rgb;\n"
+    "    mediump vec3 cln = cln4.rgb;\n"
     "    if (all(lessThanEqual(fin, cln + vec3(0.006))) && all(greaterThan(cln, vec3(0.06)))) {\n"
-    "      vec3 rat = fin / cln;\n"
-    "      float rmin = min(rat.r, min(rat.g, rat.b));\n"
-    "      float rmax = max(rat.r, max(rat.g, rat.b));\n"
+    "      mediump vec3 rat = fin / cln;\n"
+    "      mediump float rmin = min(rat.r, min(rat.g, rat.b));\n"
+    "      mediump float rmax = max(rat.r, max(rat.g, rat.b));\n"
     "      if ((rmax - rmin) < 0.08 && rmin > 0.10 && rmax < 0.94) {\n"
     "        return scene_rgb * ((rat.r + rat.g + rat.b) * (1.0 / 3.0));\n"
     "      }\n"
     "    }\n"
     "    return mix(scene_rgb, fin, hw);\n"
     "  }\n"
-    "  vec3 fin = textureLod(t_final, uv, 0.0).rgb;\n"
-    "  vec3 cln = cln4.rgb;\n"
-    "  vec3 df = abs(fin - cln);\n"
-    "  float dmax = max(df.r, max(df.g, df.b));\n"
-    "  const float eps_lo = 1.5 / 255.0;\n"
-    "  const float eps_hi = 12.0 / 255.0;\n"
+    "  mediump vec3 fin = textureLod(t_final, uv, 0.0).rgb;\n"
+    "  mediump vec3 cln = cln4.rgb;\n"
+    "  mediump vec3 df = abs(fin - cln);\n"
+    "  mediump float dmax = max(df.r, max(df.g, df.b));\n"
+    "  const mediump float eps_lo = 1.5 / 255.0;\n"
+    "  const mediump float eps_hi = 12.0 / 255.0;\n"
     "  if (dmax <= eps_lo) return scene_rgb;\n"
     "  if (all(lessThanEqual(fin, cln + vec3(0.004))) && all(greaterThan(cln, vec3(0.06)))) {\n"
-    "    vec3 rat = fin / cln;\n"
-    "    float rmin = min(rat.r, min(rat.g, rat.b));\n"
-    "    float rmax = max(rat.r, max(rat.g, rat.b));\n"
+    "    mediump vec3 rat = fin / cln;\n"
+    "    mediump float rmin = min(rat.r, min(rat.g, rat.b));\n"
+    "    mediump float rmax = max(rat.r, max(rat.g, rat.b));\n"
     "    if ((rmax - rmin) < 0.08 && rmin > 0.10 && rmax < 0.92) {\n"
     "      return scene_rgb * ((rat.r + rat.g + rat.b) * (1.0 / 3.0));\n"
     "    }\n"
     "  }\n"
-    "  float w = smoothstep(eps_lo, eps_hi, dmax);\n"
+    "  mediump float w = smoothstep(eps_lo, eps_hi, dmax);\n"
     "  return mix(scene_rgb, fin, w);\n"
     "}\n"
     "void main() {\n"
@@ -900,18 +935,17 @@ static const char k_npu_synth_frag_src[] =
     "  if ((mode_raw & 8) != 0) wn.y = 1.0 - wn.y;\n"
     "  vec2 uv = pc.d.xy + wn * pc.d.zw;\n"
     "  if (mode == 2) {\n"
-    "    vec3 gen_rgb = textureLod(t_prev, uv, 0.0).rgb;\n"
-    "    vec4 cln4 = pc.b.z >= 0.5 ? textureLod(t_clean_out, uv, 0.0) : vec4(0.0);\n"
+    "    mediump vec3 gen_rgb = textureLod(t_prev, uv, 0.0).rgb;\n"
+    "    mediump vec4 cln4 = pc.b.z >= 0.5 ? textureLod(t_clean_out, uv, 0.0) : vec4(0.0);\n"
     "    o = vec4(apply_hud_sep_pre(gen_rgb, uv, cln4), 1.0);\n"
     "    return;\n"
     "  }\n"
-    "  vec4 cln4_shared = vec4(0.0);\n"
+    "  mediump vec4 cln4_shared = vec4(0.0);\n"
     "  bool have_cln4 = false;\n"
-    "  vec3 scene_rgb;\n"
+    "  mediump vec3 scene_rgb;\n"
     "  if (mode == 1) {\n"
     "    float t = pc.b.x;\n"
-    "    // v96h: Direct-to-Swapchain Joint Edge-Aware 4-Corner MV Interpolation on 120x54 grid (VK_FILTER_NEAREST).\n"
-    "    // Eliminates redundant full-res t_npu0 re-warp and shares unwarped t_curr fetch with apply_hud_sep!\n"
+    "    // v96h/v98: Direct-to-Swapchain Joint Edge-Aware 4-Corner MV Interpolation (highp UV/MV, mediump RGB/blend).\n"
     "    const vec2 kMvDim = vec2(120.0, 54.0);\n"
     "    const vec2 kMvInv = vec2(1.0 / 120.0, 1.0 / 54.0);\n"
     "    vec2 g = uv * kMvDim - 0.5;\n"
@@ -927,12 +961,12 @@ static const char k_npu_synth_frag_src[] =
     "    vec4 m11 = textureLod(t_mv, u11, 0.0);\n"
     "    vec4 m_min = min(min(m00, m10), min(m01, m11));\n"
     "    vec4 m_max = max(max(m00, m10), max(m01, m11));\n"
-    "    float tr_bilin = mix(mix(m00.w, m10.w, ff.x), mix(m01.w, m11.w, ff.x), ff.y);\n"
+    "    mediump float tr_bilin = mix(mix(m00.w, m10.w, ff.x), mix(m01.w, m11.w, ff.x), ff.y);\n"
     "    vec2 mv_span = m_max.xy - m_min.xy;\n"
     "    bool smooth_cell = (max(mv_span.x, mv_span.y) < 0.008) && ((m_max.z - m_min.z) < 0.20);\n"
     "    vec4 best_mv;\n"
-    "    vec3 bc0, bc1;\n"
-    "    float best_e;\n"
+    "    mediump vec3 bc0, bc1;\n"
+    "    mediump float best_e;\n"
     "    if (smooth_cell) {\n"
     "      best_mv = mix(mix(m00, m10, ff.x), mix(m01, m11, ff.x), ff.y);\n"
     "      if (max(abs(best_mv.x), abs(best_mv.y)) < 1.5e-4) {\n"
@@ -946,33 +980,33 @@ static const char k_npu_synth_frag_src[] =
     "      }\n"
     "      best_e = length(bc1 - bc0);\n"
     "    } else {\n"
-    "      float w00 = (1.0 - ff.x) * (1.0 - ff.y);\n"
-    "      float w10 = ff.x * (1.0 - ff.y);\n"
-    "      float w01 = (1.0 - ff.x) * ff.y;\n"
-    "      float w11 = ff.x * ff.y;\n"
+    "      mediump float w00 = (1.0 - ff.x) * (1.0 - ff.y);\n"
+    "      mediump float w10 = ff.x * (1.0 - ff.y);\n"
+    "      mediump float w01 = (1.0 - ff.x) * ff.y;\n"
+    "      mediump float w11 = ff.x * ff.y;\n"
     "      best_mv = m00;\n"
     "      bc0 = textureLod(t_prev, clamp(uv - t * m00.xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
     "      bc1 = textureLod(t_curr, clamp(uv + (1.0 - t) * m00.xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
     "      best_e = length(bc1 - bc0);\n"
     "      bool d0 = abs(m00.z - t) > 0.25;\n"
-    "      float best_sc = (d0 ? min(best_e, 0.055) : best_e) + 0.35 * (1.0 - m00.w) + 0.015 * (1.0 - w00);\n"
+    "      mediump float best_sc = (d0 ? min(best_e, 0.055) : best_e) + 0.35 * (1.0 - m00.w) + 0.015 * (1.0 - w00);\n"
     "      vec4 cands[3] = vec4[3](m10, m01, m11);\n"
-    "      float ws[3] = float[3](w10, w01, w11);\n"
+    "      mediump float ws[3] = float[3](w10, w01, w11);\n"
     "      for (int i = 0; i < 3; i++) {\n"
-    "        vec3 cc0 = textureLod(t_prev, clamp(uv - t * cands[i].xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
-    "        vec3 cc1 = textureLod(t_curr, clamp(uv + (1.0 - t) * cands[i].xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
-    "        float ce = length(cc1 - cc0);\n"
+    "        mediump vec3 cc0 = textureLod(t_prev, clamp(uv - t * cands[i].xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
+    "        mediump vec3 cc1 = textureLod(t_curr, clamp(uv + (1.0 - t) * cands[i].xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
+    "        mediump float ce = length(cc1 - cc0);\n"
     "        bool dc = abs(cands[i].z - t) > 0.25;\n"
-    "        float csc = (dc ? min(ce, 0.055) : ce) + 0.35 * (1.0 - cands[i].w) + 0.015 * (1.0 - ws[i]);\n"
+    "        mediump float csc = (dc ? min(ce, 0.055) : ce) + 0.35 * (1.0 - cands[i].w) + 0.015 * (1.0 - ws[i]);\n"
     "        if (csc < best_sc) { best_sc = csc; best_e = ce; best_mv = cands[i]; bc0 = cc0; bc1 = cc1; }\n"
     "      }\n"
     "    }\n"
-    "    float occ_t = clamp(mix(t, best_mv.z, 0.92), 0.0, 1.0);\n"
-    "    vec3 w_rgb = mix(bc0, bc1, occ_t);\n"
+    "    mediump float occ_t = clamp(mix(t, best_mv.z, 0.92), 0.0, 1.0);\n"
+    "    mediump vec3 w_rgb = mix(bc0, bc1, occ_t);\n"
     "    bool is_disocc = abs(best_mv.z - t) > 0.25;\n"
-    "    float fr_ok = is_disocc ? 1.0 : (1.0 - smoothstep(0.10, 0.24, best_e));\n"
-    "    float tr_cell = smooth_cell ? tr_bilin : (tr_bilin * min(1.0, best_mv.w * 1.35));\n"
-    "    float eff_tr = tr_cell * fr_ok;\n"
+    "    mediump float fr_ok = is_disocc ? 1.0 : (1.0 - smoothstep(0.10, 0.24, best_e));\n"
+    "    mediump float tr_cell = smooth_cell ? tr_bilin : (tr_bilin * min(1.0, best_mv.w * 1.35));\n"
+    "    mediump float eff_tr = tr_cell * fr_ok;\n"
     "    if (eff_tr < 0.99) {\n"
     "      if (!have_cln4) { cln4_shared = textureLod(t_curr, uv, 0.0); have_cln4 = true; }\n"
     "      scene_rgb = mix(cln4_shared.rgb, w_rgb, eff_tr);\n"
@@ -984,23 +1018,23 @@ static const char k_npu_synth_frag_src[] =
     "    have_cln4 = true;\n"
     "    scene_rgb = cln4_shared.rgb;\n"
     "  }\n"
-    "  float sr_amt = pc.b.y;\n"
+    "  mediump float sr_amt = pc.b.y;\n"
     "  if (has_npu && sr_amt > 0.001) {\n"
-    "    vec4 f1 = textureLod(t_npu1, uv, 0.0);\n"
-    "    float edge_w = clamp(f1.w, 0.0, 1.0);\n"
+    "    mediump vec4 f1 = textureLod(t_npu1, uv, 0.0);\n"
+    "    mediump float edge_w = clamp(f1.w, 0.0, 1.0);\n"
     "    vec2 tang = f1.xy;\n"
     "    float tlen = length(tang);\n"
     "    if (edge_w > 0.08 && tlen > 1e-4) {\n"
     "      vec2 dir = (tang / tlen) * pc.a.xy * 0.65;\n"
-    "      vec3 sa = textureLod(t_curr, clamp(uv + dir, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
-    "      vec3 sb = textureLod(t_curr, clamp(uv - dir, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
-    "      vec3 sc = textureLod(t_curr, clamp(uv + vec2(-dir.y, dir.x), vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
-    "      vec3 sd = textureLod(t_curr, clamp(uv - vec2(-dir.y, dir.x), vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
-    "      vec3 aa_rgb = mix(scene_rgb, 0.5 * scene_rgb + 0.25 * (sa + sb), clamp(edge_w * 0.45, 0.0, 0.45));\n"
-    "      vec3 avg4 = 0.25 * (sa + sb + sc + sd);\n"
-    "      vec3 mn = min(scene_rgb, min(min(sa, sb), min(sc, sd)));\n"
-    "      vec3 mx = max(scene_rgb, max(max(sa, sb), max(sc, sd)));\n"
-    "      float gain = clamp(f1.z * sr_amt, 0.0, 0.65);\n"
+    "      mediump vec3 sa = textureLod(t_curr, clamp(uv + dir, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
+    "      mediump vec3 sb = textureLod(t_curr, clamp(uv - dir, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
+    "      mediump vec3 sc = textureLod(t_curr, clamp(uv + vec2(-dir.y, dir.x), vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
+    "      mediump vec3 sd = textureLod(t_curr, clamp(uv - vec2(-dir.y, dir.x), vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
+    "      mediump vec3 aa_rgb = mix(scene_rgb, 0.5 * scene_rgb + 0.25 * (sa + sb), clamp(edge_w * 0.45, 0.0, 0.45));\n"
+    "      mediump vec3 avg4 = 0.25 * (sa + sb + sc + sd);\n"
+    "      mediump vec3 mn = min(scene_rgb, min(min(sa, sb), min(sc, sd)));\n"
+    "      mediump vec3 mx = max(scene_rgb, max(max(sa, sb), max(sc, sd)));\n"
+    "      mediump float gain = clamp(f1.z * sr_amt, 0.0, 0.65);\n"
     "      scene_rgb = clamp(aa_rgb + (aa_rgb - avg4) * gain, mn, mx);\n"
     "    }\n"
     "  }\n"
@@ -1008,88 +1042,89 @@ static const char k_npu_synth_frag_src[] =
     "  o = vec4(apply_hud_sep_pre(scene_rgb, uv, cln4_shared), 1.0);\n"
     "}\n";
 
-// v95b Perceptual-HDR NPU-Guided 12-Tap Edge-Directed Super-Resolution (replaces SGSR1 in scene_upscale).
+// v95b/v100b Perceptual-HDR NPU-Guided 12-Tap Edge-Directed Super-Resolution (replaces SGSR1 in scene_upscale).
 // Runs directly on linear HDR RS_SCENE (VK_FORMAT_B10G11R11_UFLOAT_PACK32 / RGBA16F / RGBA8) -> RS_OUT BEFORE HUD.
 // Samples pre-unpacked 480x270 AFBC RGBA16F NPU edge-tangent texture via 1 hardware TMU bilinear tap (0 SSBO loads!).
+// Hardware A/B on Mali-G925 (f=1500): mediump FP16 ALU with highp UVs ran 1.129 ms (3.7%) vs FP32 1.287 ms (4.5%) = -14% faster!
 static const char k_npu_upscale_hdr_frag_src[] =
     "#version 450\n"
-    "layout(set = 0, binding = 0) uniform sampler2D t_src;\n"
-    "layout(set = 0, binding = 1) uniform sampler2D t_npu1;\n"
+    "layout(set = 0, binding = 0) uniform mediump sampler2D t_src;\n"
+    "layout(set = 0, binding = 1) uniform mediump sampler2D t_npu1;\n"
     "layout(push_constant) uniform P { vec4 a; vec4 b; vec4 c; } pc;\n"
-    "layout(location = 0) out vec4 o;\n"
-    "const float kEdgeThr = 11.0 / 255.0;\n"
-    "float fastLanczos2(float x) { float wA = x - 4.0; float wB = x * wA - wA; wA *= wA; return wB * wA; }\n"
-    "vec2 edgeDirection(vec4 left, vec4 right) {\n"
-    "  float RxLz = right.x - left.z;\n"
-    "  float RwLy = right.w - left.y;\n"
-    "  vec2 delta = vec2(RxLz + RwLy, RwLy - RxLz);\n"
-    "  return delta * inversesqrt(dot(delta, delta) + 3.075740e-05);\n"
+    "layout(location = 0) out mediump vec4 o;\n"
+    "const mediump float kEdgeThr = 11.0 / 255.0;\n"
+    "mediump float fastLanczos2(mediump float x) { mediump float wA = x - 4.0; mediump float wB = x * wA - wA; wA *= wA; return wB * wA; }\n"
+    "mediump vec2 edgeDirection(mediump vec4 left, mediump vec4 right) {\n"
+    "  mediump float RxLz = right.x - left.z;\n"
+    "  mediump float RwLy = right.w - left.y;\n"
+    "  mediump vec2 delta = vec2(RxLz + RwLy, RwLy - RxLz);\n"
+    "  return delta * inversesqrt(dot(delta, delta) + 1.0e-4);\n"
     "}\n"
-    "vec2 weightY(float dx, float dy, float c, vec3 data) {\n"
-    "  float edgeDis = dx * data.z + dy * data.y;\n"
-    "  float x = clamp(fma(edgeDis * edgeDis, clamp(c * c * data.x, 0.0, 1.0) * 0.72 - 1.0, dx * dx + dy * dy), 0.0, 4.0);\n"
-    "  float w = fastLanczos2(x);\n"
+    "mediump vec2 weightY(mediump float dx, mediump float dy, mediump float c, mediump vec3 data) {\n"
+    "  mediump float edgeDis = dx * data.z + dy * data.y;\n"
+    "  mediump float x = clamp(fma(edgeDis * edgeDis, clamp(c * c * data.x, 0.0, 1.0) * 0.72 - 1.0, dx * dx + dy * dy), 0.0, 4.0);\n"
+    "  mediump float w = fastLanczos2(x);\n"
     "  return vec2(w, w * c);\n"
     "}\n"
     "void main() {\n"
     "  vec4 vi = pc.a;\n"
     "  vec2 uv = gl_FragCoord.xy / pc.b.xy;\n"
-    "  vec4 color = textureLod(t_src, uv, 0.0);\n"
-    "  float alpha = color.w;\n"
-    "  float baseG = max(color.y, 0.0);\n"
-    "  float baseP = sqrt(baseG);\n"
+    "  mediump vec4 color = textureLod(t_src, uv, 0.0);\n"
+    "  mediump float alpha = color.w;\n"
+    "  mediump float baseG = max(color.y, 0.0);\n"
+    "  mediump float baseP = sqrt(baseG);\n"
     "  vec2 imgCoord = uv * vi.zw + vec2(-0.5, 0.5);\n"
     "  vec2 imgCoordPixel = floor(imgCoord);\n"
     "  vec2 coord = imgCoordPixel * vi.xy;\n"
-    "  vec2 pl = imgCoord - imgCoordPixel;\n"
-    "  vec4 left = sqrt(max(textureGather(t_src, coord, 1), vec4(0.0)));\n"
-    "  float edgeVote = abs(left.z - left.y) + abs(baseP - left.y) + abs(baseP - left.z);\n"
+    "  mediump vec2 pl = vec2(imgCoord - imgCoordPixel);\n"
+    "  mediump vec4 left = sqrt(max(textureGather(t_src, coord, 1), vec4(0.0)));\n"
+    "  mediump float edgeVote = abs(left.z - left.y) + abs(baseP - left.y) + abs(baseP - left.z);\n"
     "  if (edgeVote > kEdgeThr * 0.5) {\n"
     "    coord.x += vi.x;\n"
-    "    vec4 right = sqrt(max(textureGather(t_src, coord + vec2(vi.x, 0.0), 1), vec4(0.0)));\n"
-    "    vec4 upDown;\n"
+    "    mediump vec4 right = sqrt(max(textureGather(t_src, coord + vec2(vi.x, 0.0), 1), vec4(0.0)));\n"
+    "    mediump vec4 upDown;\n"
     "    upDown.xy = sqrt(max(textureGather(t_src, coord + vec2(0.0, -vi.y), 1).wz, vec2(0.0)));\n"
     "    upDown.zw = sqrt(max(textureGather(t_src, coord + vec2(0.0, vi.y), 1).yx, vec2(0.0)));\n"
-    "    float maxP = max(max(left.y, left.z), max(right.x, right.w));\n"
-    "    float minP = min(min(left.y, left.z), min(right.x, right.w));\n"
-    "    float mean = (left.y + left.z + right.x + right.w) * 0.25;\n"
-    "    vec4 lC = left - vec4(mean), rC = right - vec4(mean), udC = upDown - vec4(mean);\n"
-    "    float cP = baseP - mean;\n"
-    "    float sum = abs(lC.x) + abs(lC.y) + abs(lC.z) + abs(lC.w) + abs(rC.x) + abs(rC.y) +\n"
-    "                abs(rC.z) + abs(rC.w) + abs(udC.x) + abs(udC.y) + abs(udC.z) + abs(udC.w);\n"
-    "    float sumMean = 1.014185e+01 / max(sum, 1.0e-4);\n"
-    "    float std = sumMean * sumMean;\n"
-    "    vec2 ldir = edgeDirection(lC, rC);\n"
-    "    vec2 dir = ldir;\n"
-    "    float sharp = pc.c.y;\n"
-    "    float aaBlend = 0.0;\n"
+    "    mediump float maxP = max(max(left.y, left.z), max(right.x, right.w));\n"
+    "    mediump float minP = min(min(left.y, left.z), min(right.x, right.w));\n"
+    "    mediump float mean = (left.y + left.z + right.x + right.w) * 0.25;\n"
+    "    mediump vec4 lC = left - vec4(mean), rC = right - vec4(mean), udC = upDown - vec4(mean);\n"
+    "    mediump float cP = baseP - mean;\n"
+    "    mediump float sum = abs(lC.x) + abs(lC.y) + abs(lC.z) + abs(lC.w) + abs(rC.x) + abs(rC.y) +\n"
+    "                        abs(rC.z) + abs(rC.w) + abs(udC.x) + abs(udC.y) + abs(udC.z) + abs(udC.w);\n"
+    "    float sumMean = 1.014185e+01 / max(float(sum), 1.0e-3);\n"
+    "    mediump float std = min(sumMean * sumMean, 32768.0);\n"
+    "    mediump vec2 ldir = edgeDirection(lC, rC);\n"
+    "    mediump vec2 dir = ldir;\n"
+    "    mediump float sharp = pc.c.y;\n"
+    "    mediump float aaBlend = 0.0;\n"
     "    if (pc.c.x > 0.5) {\n"
-    "      vec4 f1m = textureLod(t_npu1, uv, 0.0);\n"
-    "      vec2 ndir = f1m.xy;\n"
-    "      float nlen = length(ndir);\n"
-    "      float econf = clamp(f1m.w, 0.0, 1.0);\n"
-    "      if (nlen > 1.0e-4 && econf > 0.06) {\n"
+    "      mediump vec4 f1m = textureLod(t_npu1, uv, 0.0);\n"
+    "      mediump vec2 ndir = f1m.xy;\n"
+    "      mediump float nlen = length(ndir);\n"
+    "      mediump float econf = clamp(f1m.w, 0.0, 1.0);\n"
+    "      if (nlen > 1.0e-3 && econf > 0.06) {\n"
     "        ndir /= nlen;\n"
     "        if (dot(ndir, ldir) < 0.0) ndir = -ndir;\n"
-    "        float agree = smoothstep(0.35, 0.90, dot(ndir, ldir));\n"
-    "        float w_npu = clamp(econf * agree * 0.55, 0.0, 0.55);\n"
-    "        vec2 fused = mix(ldir, ndir, w_npu);\n"
-    "        dir = fused * inversesqrt(dot(fused, fused) + 1.0e-6);\n"
+    "        mediump float agree = smoothstep(0.35, 0.90, dot(ndir, ldir));\n"
+    "        mediump float w_npu = clamp(econf * agree * 0.55, 0.0, 0.55);\n"
+    "        mediump vec2 fused = mix(ldir, ndir, w_npu);\n"
+    "        dir = fused * inversesqrt(dot(fused, fused) + 1.0e-4);\n"
     "        sharp = mix(pc.c.y, pc.c.y + 0.34, clamp(f1m.z * econf * agree, 0.0, 1.0));\n"
     "        aaBlend = clamp(pc.c.z * econf * agree, 0.0, 0.20);\n"
     "      }\n"
     "    }\n"
     "    if (aaBlend > 0.01) {\n"
-    "      vec2 tang = vec2(dir.x, -dir.y) * vi.xy * 0.35;\n"
-    "      vec3 sa = max(textureLod(t_src, clamp(uv + tang, vec2(0.0), vec2(1.0)), 0.0).rgb, vec3(0.0));\n"
-    "      vec3 sb = max(textureLod(t_src, clamp(uv - tang, vec2(0.0), vec2(1.0)), 0.0).rgb, vec3(0.0));\n"
+    "      vec2 tang = vec2(float(dir.x), -float(dir.y)) * vi.xy * 0.35;\n"
+    "      mediump vec3 sa = max(textureLod(t_src, clamp(uv + tang, vec2(0.0), vec2(1.0)), 0.0).rgb, vec3(0.0));\n"
+    "      mediump vec3 sb = max(textureLod(t_src, clamp(uv - tang, vec2(0.0), vec2(1.0)), 0.0).rgb, vec3(0.0));\n"
     "      color.xyz = mix(color.xyz, 0.5 * color.xyz + 0.25 * (sa + sb), aaBlend);\n"
     "      baseG = max(color.y, 0.0);\n"
     "      baseP = sqrt(baseG);\n"
     "      cP = baseP - mean;\n"
     "    }\n"
-    "    vec3 data = vec3(std, dir);\n"
-    "    vec2 aWY = weightY(pl.x, pl.y + 1.0, udC.x, data);\n"
+    "    mediump vec3 data = vec3(std, dir);\n"
+    "    mediump vec2 aWY = weightY(pl.x, pl.y + 1.0, udC.x, data);\n"
     "    aWY += weightY(pl.x - 1.0, pl.y + 1.0, udC.y, data);\n"
     "    aWY += weightY(pl.x - 1.0, pl.y - 2.0, udC.z, data);\n"
     "    aWY += weightY(pl.x, pl.y - 2.0, udC.w, data);\n"
@@ -1101,13 +1136,13 @@ static const char k_npu_upscale_hdr_frag_src[] =
     "    aWY += weightY(pl.x - 2.0, pl.y - 1.0, rC.y, data);\n"
     "    aWY += weightY(pl.x - 2.0, pl.y, rC.z, data);\n"
     "    aWY += weightY(pl.x - 1.0, pl.y, rC.w, data);\n"
-    "    float finalY = aWY.y / max(aWY.x, 1.0e-5);\n"
-    "    float minC = minP - mean, maxC = maxP - mean;\n"
-    "    float deltaP = clamp(sharp * finalY, minC, maxC) - cP;\n"
-    "    float k = smoothstep(kEdgeThr * 0.5, kEdgeThr * 1.5, edgeVote);\n"
+    "    mediump float finalY = aWY.y / max(aWY.x, 1.0e-4);\n"
+    "    mediump float minC = minP - mean, maxC = maxP - mean;\n"
+    "    mediump float deltaP = clamp(sharp * finalY, minC, maxC) - cP;\n"
+    "    mediump float k = smoothstep(kEdgeThr * 0.5, kEdgeThr * 1.5, edgeVote);\n"
     "    deltaP = clamp(deltaP, -28.0 / 255.0, 28.0 / 255.0) * k;\n"
-    "    float targetP = clamp(baseP + deltaP, minP, maxP);\n"
-    "    float dLinear = targetP * targetP - baseG;\n"
+    "    mediump float targetP = clamp(baseP + deltaP, minP, maxP);\n"
+    "    mediump float dLinear = targetP * targetP - baseG;\n"
     "    color.xyz = max(color.xyz + vec3(dLinear), vec3(0.0));\n"
     "  }\n"
     "  o = vec4(color.xyz, alpha);\n"
@@ -1440,8 +1475,20 @@ static bool ensure_npu_ready(void) {
     return N.npu_ok;
 }
 
+static inline void fg_barrier_color_to_frag(VkCommandBuffer cb) {
+    VkMemoryBarrier2 mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+    };
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    vkCmdPipelineBarrier2(cb, &di);
+}
+
 static void run_pyr_downsample(VkCommandBuffer cb, VkImageView src_v, FgImg *dst, bool box9) {
-    vk_full_barrier(cb);
+    fg_barrier_color_to_frag(cb);
     VkRenderingAttachmentInfo ca = {
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
         .imageView = dst->view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
@@ -1908,6 +1955,13 @@ static void fg_poll_and_unpack_npu(VkCommandBuffer cb, uint64_t cur_frame) {
 static void fg_ring_release_all(void) {
     fg_ring_init();
     N.pending_kick_kind = 0;
+    if (N.fused_kick_armed) {
+        vk_submit_attach_signal(VK_NULL_HANDLE);
+        if (N.fused_kick_slot >= 0) npu_fg_release_slot(N.fused_kick_slot, 0);
+        N.fused_kick_armed = false;
+        N.fused_kick_slot = -1;
+        N.fused_kick_sem = VK_NULL_HANDLE;
+    }
     N.npu_tex_valid = false;
     for (int i = 0; i < 4; i++) {
         if (N.slot_ring[i] >= 0) {
@@ -1917,8 +1971,9 @@ static void fg_ring_release_all(void) {
     }
 }
 
-// Kick NPU 890 asynchronously for a pair of sRGB-domain views (prev_v, curr_v) into N.slot_ring[frame_id & 3].
-static void fg_kick_npu_pair(VkCommandBuffer cb, VkImageView prev_v, VkImageView curr_v, uint64_t frame_id) {
+// Record npu_pack_comp + foreign-queue release barrier into `cb`. When `defer_submit` is true and sync_fd is
+// supported, attaches `gpu_done_sem` to the upcoming present vkQueueSubmit2 (eliminating 1 full vkQueueSubmit/frame!).
+static void fg_kick_npu_pair_ex(VkCommandBuffer cb, VkImageView prev_v, VkImageView curr_v, uint64_t frame_id, bool defer_submit) {
     int cur = (int)(frame_id & 3ull);
     if (N.slot_ring[cur] >= 0 && N.slot_ring_frame[cur] == frame_id) return;
     if (N.slot_ring[cur] >= 0) {
@@ -1931,7 +1986,15 @@ static void fg_kick_npu_pair(VkCommandBuffer cb, VkImageView prev_v, VkImageView
     int slot = npu_fg_acquire_slot(frame_id, &in_buf, &in_bytes, &gpu_done_sem);
     if (slot < 0) return;
 
-    vk_full_barrier(cb);
+    VkMemoryBarrier2 c2c = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+    };
+    VkDependencyInfo cdi = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &c2c};
+    vkCmdPipelineBarrier2(cb, &cdi);
     VkDescriptorSet pds = vk_alloc_set(N.pack_dsl);
     VkSampler smp = vk_default_sampler(true);
     VkDescriptorImageInfo pii[2] = {
@@ -1968,6 +2031,15 @@ static void fg_kick_npu_pair(VkCommandBuffer cb, VkImageView prev_v, VkImageView
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                          0, 0, NULL, 1, &rel, 0, NULL);
 
+    if (defer_submit && g_vk.sem_sync_fd && gpu_done_sem && N.pfn_get_sem_fd) {
+        vk_submit_attach_signal(gpu_done_sem);
+        N.fused_kick_armed = true;
+        N.fused_kick_slot = slot;
+        N.fused_kick_frame = frame_id;
+        N.fused_kick_sem = gpu_done_sem;
+        return;
+    }
+
     int in_fd = -1;
     if (g_vk.sem_sync_fd && gpu_done_sem && N.pfn_get_sem_fd) {
         vk_submit_extra(VK_NULL_HANDLE, gpu_done_sem, VK_NULL_HANDLE);
@@ -1990,8 +2062,7 @@ static void fg_kick_npu_pair(VkCommandBuffer cb, VkImageView prev_v, VkImageView
     }
 }
 
-// v94: Flush deferred NPU pair kick once at end-of-frame (after vk_end_pass), avoiding mid-frame vkQueueSubmit splits.
-static void fg_flush_pending_kick(void) {
+static void fg_flush_pending_kick_ex(bool defer_submit) {
     int kind = N.pending_kick_kind;
     if (!kind) return;
     N.pending_kick_kind = 0;
@@ -2007,7 +2078,53 @@ static void fg_flush_pending_kick(void) {
         curr_v = N.clean[cur].view;
         prev_v = (N.pending_kick_have_prev && N.clean[prev].view) ? N.clean[prev].view : curr_v;
     }
-    if (curr_v && prev_v) fg_kick_npu_pair(vk_cmd(), prev_v, curr_v, N.pending_kick_frame);
+    if (curr_v && prev_v) fg_kick_npu_pair_ex(vk_cmd(), prev_v, curr_v, N.pending_kick_frame, defer_submit);
+}
+
+static void fg_flush_pending_kick(void) {
+    fg_flush_pending_kick_ex(false);
+}
+
+// v98: Record NPU pack + attach signal semaphore right before present's vk_frame_begin() so the present
+// vkQueueSubmit2 submits both present + NPU kick in ONE submission (-61 vkQueueSubmit / 2s!).
+void vk_fg_record_kick_for_present(void) {
+    if (!N.pending_kick_kind || N.fused_kick_armed) return;
+    fg_flush_pending_kick_ex(true);
+}
+
+void vk_fg_complete_kick_after_submit(void) {
+    if (!N.fused_kick_armed) {
+        if (N.pending_kick_kind) fg_flush_pending_kick();
+        return;
+    }
+    int slot = N.fused_kick_slot;
+    uint64_t frame_id = N.fused_kick_frame;
+    VkSemaphore sem = N.fused_kick_sem;
+    N.fused_kick_armed = false;
+    N.fused_kick_slot = -1;
+    N.fused_kick_sem = VK_NULL_HANDLE;
+    if (vk_submit_extra_signal_pending()) {
+        // Present aborted before vk_submit_extra (e.g. minimized window): detach and release cleanly.
+        vk_submit_attach_signal(VK_NULL_HANDLE);
+        if (slot >= 0) npu_fg_release_slot(slot, 0);
+        return;
+    }
+    int in_fd = -1;
+    if (sem && N.pfn_get_sem_fd) {
+        VkSemaphoreGetFdInfoKHR gfi = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
+            .semaphore = sem,
+            .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+        };
+        if (N.pfn_get_sem_fd(g_vk.dev, &gfi, &in_fd) != VK_SUCCESS) in_fd = -1;
+    }
+    int cur = (int)(frame_id & 3ull);
+    if (slot >= 0 && npu_fg_submit_slot(slot, frame_id, in_fd)) {
+        N.slot_ring[cur] = slot;
+        N.slot_ring_frame[cur] = frame_id;
+    } else if (slot >= 0) {
+        npu_fg_release_slot(slot, 0);
+    }
 }
 
 // v93 Direct Replacement for SGSR1 inside exec.c:scene_upscale()!
@@ -2145,14 +2262,32 @@ void vk_fg_capture_clean_scene(TexBackend *rt_clean, uint64_t frame_id) {
     int hb = (int)(frame_id & 1ull);
     if (!fg_img_ensure(&N.pre_hud_hdr[hb], rt_clean->width, rt_clean->height, rt_clean->format, 0)) return;
     VkCommandBuffer cb = vk_cmd();
-    vk_full_barrier(cb);
+    extern void vk_gpuprof_mark(VkCommandBuffer cb, const char *label);
+    vk_gpuprof_mark(cb, "fg: pre_hud_hdr_copy");
+    VkMemoryBarrier2 mb_pre = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+        .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+    };
+    VkDependencyInfo di_pre = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb_pre};
+    vkCmdPipelineBarrier2(cb, &di_pre);
     VkImageCopy ic = {
         .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
         .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
         .extent = {rt_clean->width, rt_clean->height, 1},
     };
     vkCmdCopyImage(cb, rt_clean->image, VK_IMAGE_LAYOUT_GENERAL, N.pre_hud_hdr[hb].tex.image, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
-    vk_full_barrier(cb);
+    VkMemoryBarrier2 mb_post = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+        .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+    };
+    VkDependencyInfo di_post = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb_post};
+    vkCmdPipelineBarrier2(cb, &di_post);
 
     N.pre_hud_frame[hb] = frame_id;
     N.post_hud_rt = rt_clean;
@@ -2185,7 +2320,9 @@ static bool fg_finalize_clean_scene(TexBackend *b, uint64_t frame_id) {
                       N.pre_hud_hdr[hb].tex.format == VK_FORMAT_R16G16B16A16_SFLOAT);
 
     VkCommandBuffer cb = vk_cmd();
-    vk_full_barrier(cb);
+    extern void vk_gpuprof_mark(VkCommandBuffer cb, const char *label);
+    vk_gpuprof_mark(cb, "fg: clean_ext_hud_sep");
+    fg_barrier_color_to_frag(cb);
     static const VkComponentMapping id = {0};
     VkImageView v_pre = N.pre_hud_hdr[hb].view;
     VkImageView v_post = has_hdr_pair
@@ -2234,11 +2371,11 @@ static bool fg_finalize_clean_scene(TexBackend *b, uint64_t frame_id) {
     vkCmdDraw(cb, 3, 1, 0, 0);
     vk_end_rendering(cb);
 
-    // v96b: Build 2-level anti-aliased 20:9 motion pyramid (320x144 9-tap -> 80x36 4-tap)
+    // v98: 4-tap hardware bilinear 2x2 box pyramid (2760x1256 -> 320x144 -> 80x36): 2.25x less DRAM traffic vs 9-tap!
     int pb = (int)(frame_id & 3ull);
     if (fg_img_ensure(&N.pyr_fine[pb], 320u, 144u, VK_FORMAT_R8G8B8A8_UNORM, 0) &&
         fg_img_ensure(&N.pyr_coarse[pb], 80u, 36u, VK_FORMAT_R8G8B8A8_UNORM, 0)) {
-        run_pyr_downsample(cb, N.clean[cur].view, &N.pyr_fine[pb], true);
+        run_pyr_downsample(cb, N.clean[cur].view, &N.pyr_fine[pb], false);
         run_pyr_downsample(cb, N.pyr_fine[pb].view, &N.pyr_coarse[pb], false);
         N.pyr_frame[pb] = frame_id;
     }
@@ -2528,10 +2665,11 @@ TexBackend *vk_fg_npu_sr_apply(TexBackend *b) {
 int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen[3], TexBackend **real_override) {
     *hold = 0;
     if (real_override) *real_override = NULL;
+    N.direct_gen.ready = false;
     fg_ring_init();
 
     if (!fg_on()) {
-        fg_flush_pending_kick();
+        // v98: Leave pending_kick_kind armed for device.c vk_fg_record_kick_for_present() to merge into present submit!
 #ifdef TOTK_LSFG
         if (F.chain) { teardown_lsfg(); LOG("[lsfg] off\n"); }
 #endif
@@ -2545,7 +2683,7 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
 
     bool had_clean = fg_finalize_clean_scene(b, cur_frame);
     N.clean_valid_this_frame = false;
-    fg_flush_pending_kick();
+    // v98: NPU pair kick is merged into the upcoming present vkQueueSubmit2 by device.c (0 extra submits/frame!).
 
     int pref = fg_backend_pref();
     bool use_dll = (pref == 2) ? lsfg_available_dll()
@@ -2623,7 +2761,7 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
                     N.clamp_backoff_s = 0;
                 }
             } else if (N.paused_low_fps) {
-                if (now >= N.pause_until_ns && !single_hitch && last_dt <= 0.039 && N.interval <= (1.0 / 26.0))
+                if (now >= N.pause_until_ns && !single_hitch && last_dt <= 0.044 && N.interval <= (1.0 / 21.5))
                     N.steady_streak++;
                 else
                     N.steady_streak = 0;
@@ -2643,7 +2781,9 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
             return 0;
         }
 
-        int mult = env_int("LARECOMP_LSFG_MULT", g_settings.lsfg_mult);
+        static int mult_env = -2;
+        if (mult_env == -2) { const char *e = getenv("LARECOMP_LSFG_MULT"); mult_env = (e && *e) ? atoi(e) : -1; }
+        int mult = mult_env >= 0 ? mult_env : g_settings.lsfg_mult;
         if (mult < 2) mult = 2;
         if (mult > 3) mult = 3;  // 2x (30->60.87) or 3x (40->121.74)
         size_t ng = (size_t)(mult - 1);
@@ -2682,9 +2822,11 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
         }
 
         N.direct_gen.ready = false;
+        static int direct_sc_env = -1;
+        if (direct_sc_env < 0) { const char *e = getenv("LARECOMP_FG_DIRECT_SC"); direct_sc_env = (!e || atoi(e) != 0) ? 1 : 0; }
         bool allow_direct = (ng == 1) && !g_settings.antialias &&
                             (g_settings.upscaler == UPSCALE_NPU_SR || g_settings.upscaler == 0) &&
-                            (!getenv("LARECOMP_FG_DIRECT_SC") || atoi(getenv("LARECOMP_FG_DIRECT_SC")) != 0);
+                            direct_sc_env;
         uint32_t out_w = b->width, out_h = b->height;
         if (!allow_direct) {
             for (size_t g = 0; g < ng; g++) {
@@ -2703,7 +2845,10 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
         // When Upscaler == MediaTek NPU SR, scene_upscale() already performed 10-bit HDR NPU-SR before HUD:
         // skip redundant post-HUD sr_out pass (0 double-sharpening + saves 1 full-screen 2760x1256 pass!).
         int sr_def = (g_settings.upscaler == UPSCALE_NPU_SR) ? 0 : 1;
-        float sr_str = (has_npu && env_int("LARECOMP_NPU_SR", sr_def)) ? 0.35f : 0.0f;
+        static int npu_sr_env = -2;
+        if (npu_sr_env == -2) { const char *e = getenv("LARECOMP_NPU_SR"); npu_sr_env = (e && *e) ? atoi(e) : -1; }
+        int sr_on = npu_sr_env >= 0 ? npu_sr_env : sr_def;
+        float sr_str = (has_npu && sr_on) ? 0.35f : 0.0f;
         bool do_sr_real = (sr_str > 0.0f) &&
                           fg_img_ensure(&N.sr_out[out_bank], out_w, out_h, VK_FORMAT_R8G8B8A8_UNORM, 0);
 
@@ -2781,7 +2926,7 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
         NpuFgStats st;
         npu_fg_get_stats(&st);
         char s[160];
-        snprintf(s, sizeof s, "generating: %zux NPU-LSFG v96i (%s %ux%u+PM-ME, HUD-sep%s)",
+        snprintf(s, sizeof s, "generating: %zux NPU-LSFG v98 (%s %ux%u+PM-ME, HUD-sep%s)",
                  ng + 1, st.device_name, st.grid_w, st.grid_h,
                  g_settings.upscaler == UPSCALE_NPU_SR ? "+NPU-SR-HDR" : sr_str > 0 ? "+SR" : "");
         status(s);
@@ -2808,7 +2953,11 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
         status("on, but the game's image can't be read: not generating");
         return 0;
     }
-    int mult = env_int("LARECOMP_LSFG_MULT", g_settings.lsfg_mult), flow = env_int("LARECOMP_LSFG_FLOW", g_settings.lsfg_flow);
+    static int mult_env2 = -2, flow_env = -2;
+    if (mult_env2 == -2) { const char *e = getenv("LARECOMP_LSFG_MULT"); mult_env2 = (e && *e) ? atoi(e) : -1; }
+    if (flow_env == -2) { const char *e = getenv("LARECOMP_LSFG_FLOW"); flow_env = (e && *e) ? atoi(e) : -1; }
+    int mult = mult_env2 >= 0 ? mult_env2 : g_settings.lsfg_mult;
+    int flow = flow_env >= 0 ? flow_env : g_settings.lsfg_flow;
     if (mult < 2) mult = 2;
     if (mult > 4) mult = 4;
     if (flow && flow < 25) flow = 25;

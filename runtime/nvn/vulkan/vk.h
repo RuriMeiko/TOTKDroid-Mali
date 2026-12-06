@@ -133,6 +133,8 @@ void vk_wait_seq(uint64_t seq);
 void vk_full_barrier(VkCommandBuffer cb);
 void vk_end_pass(void);
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra);  // submit + one more cb (present)
+void vk_submit_attach_signal(VkSemaphore sem);  // optional 2nd signal semaphore merged into the next vk_submit_extra
+bool vk_submit_extra_signal_pending(void);
 
 // Transient GPU-visible memory that lives until the submission it was allocated for completes.
 typedef struct { VkBuffer buf; uint64_t off; void *ptr; } VkSpan;
@@ -195,9 +197,13 @@ typedef struct TexBackend {
     uint16_t view_slots[4];  // tracked view_tab slots for O(1) views_forget (textures.c)
     uint8_t view_count;      // 0..4 exact slots; >4 means overflow (fall back to full scan)
     bool is_revz;            // Reversed-Z [1,0] depth convention active (exec.c, LARECOMP_REVZ=1)
+    uint64_t total_size;     // v98: cached tegra_total_size(&t->layout) (avoids per-frame tegra_layer_size loops)
+    uint64_t last_vk1[2], last_vk2[2];  // v99: 2-slot L1 MRU VkImageView fast-path (RT + Sampled views never thrash view_tab)
+    VkImageView last_view[2];
     uint64_t *strip_hashes;     // v95c: per-GOB-row-strip hashes for incremental large BC uploads
     uint32_t strip_hashes_cap;  // allocated capacity of strip_hashes
     bool strip_hashes_valid;    // true when strip_hashes matches current b->image contents
+    uint64_t sampled_sub_seq;   // v98: vk_pending_seq() when b was last bound for sampling/rendering
 } TexBackend;
 
 VkFormat vk_view_format(NvnTexture *t, VkFormat vf);  // the format a view asking for vf gets (textures.c)
@@ -240,6 +246,7 @@ int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now
 int vk_pages_changed_cached(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now,
                             uint32_t *cgen, uint32_t *cflags, bool *cvalid, bool allow_cached);
 uint32_t vk_pool_flush_seq(void);
+bool vk_pool_range_flushed_since(uint64_t addr, uint64_t size, uint32_t since, uint32_t *cur_seq_out);
 bool vk_main_cmd_begun(void);
 bool vk_in_pass(void);
 void vk_feedback_forget_texture(NvnTexture *t);
@@ -248,6 +255,7 @@ void vk_sync_lock(void);
 void vk_sync_unlock(void);
 void vk_run_serialized(void (*fn)(void *), void *arg);
 void vk_tex_pool_finalize(uint64_t addr, uint64_t size);
+extern uint32_t g_tex_cw_pending;
 bool vk_tex_flush_pending_writes(NvnTexture *t);
 void renderer_flush_exclusive(void);
 
@@ -263,9 +271,15 @@ void vk_ss_forget(void);
 bool vk_fg_wants_pre_hud(void);
 int vk_fg_active_mult(void);
 bool vk_fg_wants_headroom(void);
+bool vk_fg_wants_cadence_hold(void);
 void vk_fg_capture_clean_scene(TexBackend *rt_clean, uint64_t frame_id);
 TexBackend *vk_fg_npu_sr_apply(TexBackend *b);
 bool vk_fg_upscale_scene_npu(TexBackend *src, VkImageView src_view, TexBackend *dst, VkImageView dst_view, uint64_t frame_id);
+bool vk_present_deferred_pending(void);
+void vk_present_deferred_flush_if_tex(const TexBackend *b);
+void vk_present_deferred_on_destroy(const TexBackend *b);
+void vk_fg_record_kick_for_present(void);
+void vk_fg_complete_kick_after_submit(void);
 #endif
 bool vk_roaa_for(uint32_t ncolor);
 void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h);

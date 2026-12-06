@@ -557,6 +557,9 @@ static NvnPoolTable g_nvn_pool_table = NVN_POOL_TABLE_INIT;
 uint32_t nvn_pool_flags_at_gen(uint64_t addr, uint64_t size, uint32_t *gen_out) {
     return nvn_pool_table_flags_at(&g_nvn_pool_table, addr, size, gen_out);
 }
+uint32_t nvn_pool_flags_at_span(uint64_t addr, uint64_t size, uint32_t *gen_out, uint64_t *lo_out, uint64_t *hi_out) {
+    return nvn_pool_table_flags_at_span(&g_nvn_pool_table, addr, size, gen_out, lo_out, hi_out);
+}
 uint32_t nvn_pool_flags_at(uint64_t addr, uint64_t size) {
     return nvn_pool_table_flags_at(&g_nvn_pool_table, addr, size, NULL);
 }

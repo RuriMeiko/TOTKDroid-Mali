@@ -170,3 +170,62 @@ static inline int tex_pool_pages_changed(
     }
     return TEX_POOL_WATCH_CLEAN;
 }
+
+// v98: Range-exact flush check without requiring NVN pool flag trust.
+// Returns false iff writers are quiescent AND zero 4 KB pages in [addr, addr + size) were marked
+// by tex_pool_write_mark() with a sequence strictly newer than `since` (advancing *cur_seq_out = seq).
+// Conservatively returns true whenever a writer is active, `since == 0`, or the range is outside the heap.
+static inline bool tex_pool_range_flushed_since(
+    const TexPoolSeqTracker *tr,
+    const _Atomic uint32_t *page_gen, const _Atomic uint32_t *chunk_gen, uint64_t npages,
+    uint64_t heap_base, uint64_t heap_max, uint64_t page_size,
+    uint64_t addr, uint64_t size, uint32_t since, uint32_t *cur_seq_out) {
+    if (!tr) {
+        if (cur_seq_out) *cur_seq_out = 0u;
+        return true;
+    }
+    uint32_t act0 = atomic_load_explicit(&tr->active, memory_order_acquire);
+    uint32_t seq = atomic_load_explicit(&tr->seq, memory_order_acquire);
+    uint32_t act1 = atomic_load_explicit(&tr->active, memory_order_acquire);
+    if (!seq) seq = 1u;
+    bool quiescent = (act0 == 0u && act1 == 0u);
+    if (cur_seq_out) *cur_seq_out = seq;
+    if (quiescent && since == seq)
+        return false;
+    if (!quiescent || !since || !page_gen || !npages || !heap_base || !heap_max || !page_size ||
+        (page_size & (page_size - 1u)) != 0u || !addr || !size ||
+        addr < heap_base || addr - heap_base > heap_max || size > heap_max - (addr - heap_base))
+        return true;
+
+    uint64_t mask = page_size - 1u;
+    uint64_t hlo = (addr - heap_base) & ~mask;
+    uint64_t hhi = (addr - heap_base + size + mask) & ~mask;
+    uint64_t hp0 = hlo / page_size;
+    uint64_t hp1 = hhi / page_size;
+    if (hp1 > npages) hp1 = npages;
+    uint64_t nchunks = (npages + TEX_POOL_CHUNK_PAGES - 1u) >> TEX_POOL_CHUNK_SHIFT;
+    for (uint64_t hp = hp0; hp < hp1;) {
+        if (chunk_gen) {
+            uint64_t chunk_end = (hp & ~(TEX_POOL_CHUNK_PAGES - 1u)) + TEX_POOL_CHUNK_PAGES;
+            if (chunk_end > hp1) chunk_end = hp1;
+            uint64_t c = hp >> TEX_POOL_CHUNK_SHIFT;
+            if (c < nchunks) {
+                uint32_t cval = atomic_load_explicit(&chunk_gen[c], memory_order_relaxed);
+                if (!tex_pool_seq_is_newer(cval, since)) {
+                    hp = chunk_end;
+                    continue;
+                }
+                for (; hp < chunk_end; hp++) {
+                    uint32_t val = atomic_load_explicit(&page_gen[hp], memory_order_relaxed);
+                    if (tex_pool_seq_is_newer(val, since))
+                        return true;
+                }
+                continue;
+            }
+        }
+        uint32_t val = atomic_load_explicit(&page_gen[hp++], memory_order_relaxed);
+        if (tex_pool_seq_is_newer(val, since))
+            return true;
+    }
+    return false;
+}

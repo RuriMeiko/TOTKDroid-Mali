@@ -117,7 +117,11 @@ static VkFmt fmt_of(uint32_t f) {
     case 0x4A: return (VkFmt){VK_FORMAT_BC4_SNORM_BLOCK};
     case 0x4B: return (VkFmt){VK_FORMAT_BC5_UNORM_BLOCK};
     // 0x4C = signed RGTC2; LARECOMP_BC5_UNORM=1 decodes it unsigned (see metal.m / notes/PLAN.md)
-    case 0x4C: return (VkFmt){getenv("LARECOMP_BC5_UNORM") ? VK_FORMAT_BC5_UNORM_BLOCK : VK_FORMAT_BC5_SNORM_BLOCK};
+    case 0x4C: {
+        static int bc5u = -1;
+        if (bc5u < 0) bc5u = getenv("LARECOMP_BC5_UNORM") != NULL;
+        return (VkFmt){bc5u ? VK_FORMAT_BC5_UNORM_BLOCK : VK_FORMAT_BC5_SNORM_BLOCK};
+    }
     case 0x4D: return (VkFmt){VK_FORMAT_BC7_UNORM_BLOCK};
     case 0x4E: return (VkFmt){VK_FORMAT_BC7_SRGB_BLOCK};
     case 0x4F: return (VkFmt){VK_FORMAT_BC6H_SFLOAT_BLOCK};
@@ -883,6 +887,7 @@ static uint64_t bc_upload_blocks(VkCommandBuffer cb, TexBackend *b, const uint8_
 
 static void destroy_image(TexBackend *b) {
 #ifdef __ANDROID__
+    vk_present_deferred_on_destroy(b);
     bc_shadow_destroy(b);
 #endif
     b->strip_hashes_valid = false;
@@ -1306,6 +1311,13 @@ static void adopt_early_rgba_locked(NvnTexture *t, TexBackend *b) {
     __atomic_fetch_add(&b->view_gen, 1, __ATOMIC_RELEASE);
 }
 
+static inline uint64_t tex_total_size(const NvnTexture *t, TexBackend *b) {
+    if (b && b->total_size) return b->total_size;
+    uint64_t sz = tegra_total_size(&t->layout);
+    if (b) b->total_size = sz;
+    return sz;
+}
+
 static TexBackend *tex_backend(NvnTexture *t) {
     TexBackend *b = t->backend;
     if (b) {
@@ -1317,6 +1329,7 @@ static TexBackend *tex_backend(NvnTexture *t) {
     }
     vk_collect_dead();
     b = calloc(1, sizeof *b);
+    b->total_size = tegra_total_size(&t->layout);
     b->rs_group = tex_scale_group(t);
     create_image(t, b);
     pthread_mutex_lock(&pending_lock);
@@ -1328,6 +1341,7 @@ static TexBackend *tex_backend(NvnTexture *t) {
 }
 
 static void texture_snapshot_forget(TexBackend *b);
+static void texture_snapshot_reset_all(void);
 static void tex_check_forget(TexBackend *b);
 
 static void texture_destroyed_now(void *arg) {
@@ -1338,7 +1352,16 @@ static void texture_destroyed_now(void *arg) {
     vk_alias_texture_destroyed(t);
     vk_feedback_forget_texture(t);
     live_remove(b);
+#ifdef __ANDROID__
+    vk_present_deferred_on_destroy(b);
+#endif
     if (!tex_cache_put(t, b)) destroy_image(b);
+#ifdef __ANDROID__
+    if (b->wp_slot > 0 && t->addr) {
+        extern void plat_tex_wp_release(int *slot, uint64_t addr, uint64_t size);
+        plat_tex_wp_release(&b->wp_slot, t->addr, tex_total_size(t, b));
+    }
+#endif
     texture_snapshot_forget(b);
     tex_check_forget(b);
     pthread_mutex_lock(&cw_mu);
@@ -1346,7 +1369,10 @@ static void texture_destroyed_now(void *arg) {
     b->cw_rects_dyn = NULL;
     b->cw_nrects = 0;
     b->cw_cap = 0;
-    b->cw = 0;
+    if (b->cw) {
+        __atomic_store_n(&b->cw, 0, __ATOMIC_RELEASE);
+        __atomic_fetch_sub(&g_tex_cw_pending, 1u, __ATOMIC_RELEASE);
+    }
     pthread_mutex_unlock(&cw_mu);
     free(cw_dyn);
     pthread_mutex_lock(&pending_lock);
@@ -1385,6 +1411,7 @@ void vk_textures_reset(void) {
     vk_alias_reset();
     g_in_textures_reset = true;
     while (g_nlive > 0) backend_texture_destroyed(g_live[g_nlive - 1]);
+    texture_snapshot_reset_all();
     tex_cache_clear();
     g_in_textures_reset = false;
     vk_collect_dead();
@@ -1544,43 +1571,95 @@ static uint8_t *texture_scratch(size_t size) {
     return upload_scratch;
 }
 
-// Exact comparisons replace repeated hashing for stable dynamic textures without relying on page tracking.
-// At most eight 1 MB snapshots. The hash tag prevents reuse after an upload bypassed this cache.
-typedef struct { TexBackend *owner; uint64_t hash, size; uint8_t *bytes; } TextureSnapshot;
-static TextureSnapshot texture_snapshots[64];
+// Exact comparisons replace repeated hashing for small stable dynamic textures without relying on page tracking.
+// v98: 4-way set-associative LRU (64 sets x 4 ways = 256 slots, <=256 KB per texture, 24 MB total budget, 0 on low-RAM).
+// Larger dynamic textures (>=32 KB) use hardware MMU write-protection (plat_tex_wp_check) or 1x-read ARMv8 CRC32 hash.
+enum { TEX_SNAP_SETS = 64, TEX_SNAP_WAYS = 4, TEX_SNAP_MAX_ONE = 256u << 10, TEX_SNAP_BUDGET = 24u << 20 };
+typedef struct { TexBackend *owner; uint64_t hash, size, alloc_sz; uint32_t lru; uint8_t *bytes; } TextureSnapshot;
+static TextureSnapshot texture_snapshots[TEX_SNAP_SETS][TEX_SNAP_WAYS];
+static uint64_t tex_snap_total_bytes;
+static uint32_t tex_snap_tick;
+static void texture_snapshot_clear_slot(TextureSnapshot *e) {
+    if (e->bytes) {
+        free(e->bytes);
+        e->bytes = NULL;
+        tex_snap_total_bytes = tex_snap_total_bytes > e->alloc_sz ? tex_snap_total_bytes - e->alloc_sz : 0;
+        e->alloc_sz = 0;
+    }
+    e->owner = NULL;
+    e->size = 0;
+    e->hash = 0;
+}
 static void texture_snapshot_forget(TexBackend *b) {
-    for (int i = 0; i < 64; i++) if (texture_snapshots[i].owner == b) texture_snapshots[i].owner = NULL;
+    uint32_t set = ((uintptr_t)b >> 6) & (TEX_SNAP_SETS - 1);
+    for (int w = 0; w < TEX_SNAP_WAYS; w++) {
+        TextureSnapshot *e = &texture_snapshots[set][w];
+        if (e->owner == b) texture_snapshot_clear_slot(e);
+    }
+}
+static void texture_snapshot_reset_all(void) {
+    for (int s = 0; s < TEX_SNAP_SETS; s++)
+        for (int w = 0; w < TEX_SNAP_WAYS; w++) texture_snapshot_clear_slot(&texture_snapshots[s][w]);
 }
 static bool texture_unchanged(TexBackend *b, const uint8_t *mem, uint64_t size) {
+    extern bool vk_low_ram(void);
     static int enabled = -1;
     if (enabled < 0) { const char *e = getenv("LARECOMP_TEX_SNAPSHOTS"); enabled = !e || atoi(e) != 0; }
-    if (!enabled || !size || size > (1u << 20)) return false;
-    TextureSnapshot *e = &texture_snapshots[((uintptr_t)b >> 6) & 63];
+    if (!enabled || !size || size > TEX_SNAP_MAX_ONE || vk_low_ram()) return false;
+    uint32_t set = ((uintptr_t)b >> 6) & (TEX_SNAP_SETS - 1);
+    TextureSnapshot *row = texture_snapshots[set];
+    TextureSnapshot *hit = NULL, *victim = &row[0];
+    for (int w = 0; w < TEX_SNAP_WAYS; w++) {
+        if (row[w].owner == b) { hit = &row[w]; break; }
+        if (!row[w].owner && victim->owner) victim = &row[w];
+        else if (victim->owner && row[w].owner && (int32_t)(row[w].lru - victim->lru) < 0) victim = &row[w];
+    }
+    TextureSnapshot *e = hit ? hit : victim;
+    bool mine = hit && e->hash == b->data_hash && e->size == size && e->bytes;
+    bool same = mine && !memcmp(e->bytes, mem, size);
     {   // LARECOMP_LOG_TEX_SNAP=1 (diagnosis): every 2 s, the snapshot compares - same, changed, or the slot another's
         static int on = -1;
         static uint64_t n_same, n_changed, n_other, bytes, last;
         if (on < 0) on = getenv("LARECOMP_LOG_TEX_SNAP") != NULL;
         if (on) {
-            bool mine = e->owner == b && e->hash == b->data_hash && e->size == size;
-            if (!mine) n_other++; else if (!memcmp(e->bytes, mem, size)) n_same++; else n_changed++;
+            if (!mine) n_other++; else if (same) n_same++; else n_changed++;
             bytes += size;
             uint64_t now = SDL_GetTicksNS();
             if (now - last > 2000000000ull) {
                 last = now;
-                LOG("[texsnap] 2 s: %llu same, %llu changed, %llu slot taken by another; %.1f MB\n", (unsigned long long)n_same,
-                    (unsigned long long)n_changed, (unsigned long long)n_other, bytes / 1048576.0);
+                LOG("[texsnap] 2 s: %llu same, %llu changed, %llu slot taken by another; %.1f MB (cached %.1f MB)\n",
+                    (unsigned long long)n_same, (unsigned long long)n_changed, (unsigned long long)n_other,
+                    bytes / 1048576.0, tex_snap_total_bytes / 1048576.0);
                 n_same = n_changed = n_other = bytes = 0;
             }
         }
     }
-    if (e->owner == b && e->hash == b->data_hash && e->size == size && !memcmp(e->bytes, mem, size)) return true;
-    if (e->size != size) {
+    if (same) {
+        e->lru = ++tex_snap_tick;
+        return true;
+    }
+    // Enforce global snapshot memory budget by evicting oldest live slots if needed.
+    uint64_t need_grow = size > e->alloc_sz ? size - e->alloc_sz : 0;
+    while (tex_snap_total_bytes + need_grow > TEX_SNAP_BUDGET) {
+        TextureSnapshot *oldest = NULL;
+        for (int s = 0; s < TEX_SNAP_SETS; s++)
+            for (int w = 0; w < TEX_SNAP_WAYS; w++) {
+                TextureSnapshot *c = &texture_snapshots[s][w];
+                if (c == e || !c->bytes) continue;
+                if (!oldest || (int32_t)(c->lru - oldest->lru) < 0) oldest = c;
+            }
+        if (!oldest) return false;
+        texture_snapshot_clear_slot(oldest);
+    }
+    if (size > e->alloc_sz || (e->alloc_sz > size * 2 && e->alloc_sz > (256u << 10))) {
         uint8_t *next = realloc(e->bytes, size ? size : 1);
         if (!next) return false;
+        tex_snap_total_bytes = tex_snap_total_bytes - e->alloc_sz + size;
         e->bytes = next;
+        e->alloc_sz = size;
     }
     memcpy(e->bytes, mem, size);
-    e->owner = b; e->hash = b->data_hash; e->size = size;
+    e->owner = b; e->hash = b->data_hash; e->size = size; e->lru = ++tex_snap_tick;
     return false;
 }
 
@@ -1909,7 +1988,9 @@ static bool bc_try_incremental_strip_upload(NvnTexture *t, TexBackend *b, uint32
     }
 
     VkCommandBuffer cb = vk_upload_cmd();
-    bool mid_sub = vk_main_cmd_begun();
+    // v98: vk_upload_cmd() executes BEFORE main_cmd in submission order; only need copy+patch new VkImage
+    // when b->image was ALREADY bound by an earlier draw/pass in this same submission (sampled_sub_seq == pend).
+    bool mid_sub = vk_main_cmd_begun() && (b->sampled_sub_seq == vk_pending_seq());
     if (mid_sub) {
         VkImage old_img = b->image;
         VmaAllocation old_mem = b->mem;
@@ -2058,26 +2139,37 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
     const FormatInfo *fi = t->layout.fmt;
     if (!fi || !fi->bpb) return;
     VkFmt mf = fmt_of(t->format);
+    uint64_t total = tex_total_size(t, b);
     uint32_t cur_flush_seq = vk_pool_flush_seq();
+    bool cpu_watched = !b->gpu_owned;
+    uint32_t eff_flush_seq = cur_flush_seq;
+    // v98: Check whether THIS texture's own heap range [t->addr, t->addr + total) was flushed since flush_seq_seen
+    // (O(1) 256 KB chunk check) instead of invalidating all 1,985 textures on every unrelated CMD_UPDATE_UNIFORM_BUFFER!
+    if (cpu_watched && cur_flush_seq != b->flush_seq_seen) {
+        uint32_t safe_seq = cur_flush_seq;
+        if (!vk_pool_range_flushed_since(t->addr, total, b->flush_seq_seen, &safe_seq)) {
+            b->flush_seq_seen = safe_seq;
+            eff_flush_seq = safe_seq;
+        }
+    }
     bool pool_maybe_dirty = b->wgen && b->pool_valid &&
                             ((b->pool_flags & NVN_POOL_FLAG_CPU_MASK) == NVN_POOL_FLAG_CPU_CACHED) &&
-                            !(t->flags & 0x10) && cur_flush_seq != b->wgen;
+                            !(t->flags & 0x10) && eff_flush_seq != b->wgen &&
+                            vk_pool_range_flushed_since(t->addr, total, b->wgen, NULL);
     bool is_array = (t->target == 4 || t->layout.layers > 1);
     bool is_terrain_tile = terrain_tile_is_260(terrain_tile_sync != 0, t->target, t->layout.layers, t->width, t->height);
     bool suspect_now = __atomic_load_n(&b->check_suspect, __ATOMIC_ACQUIRE) != 0;
-    bool cpu_watched = !b->gpu_owned;
     if (!force_upload && tex_same_frame_can_skip(b->uploaded, b->checked_frame, frame, suspect_now, pool_maybe_dirty,
-                                                 cur_flush_seq, b->flush_seq_seen, cpu_watched))
+                                                 eff_flush_seq, b->flush_seq_seen, cpu_watched))
         return;
     bool uncached_pool = b->pool_valid && ((b->pool_flags & NVN_POOL_FLAG_CPU_MASK) == NVN_POOL_FLAG_CPU_UNCACHED);
     uint64_t check_mask = (is_array || is_terrain_tile || (lin_every && (t->flags & 0x50))) ? 0u : (uncached_pool ? 1u : 7u);
     if (!force_upload && b->uploaded && !b->dynamic && !pool_maybe_dirty &&
         ((frame + ((uintptr_t)b >> 6)) & check_mask) && !suspect_now &&
-        !(cpu_watched && cur_flush_seq != b->flush_seq_seen))
+        !(cpu_watched && eff_flush_seq != b->flush_seq_seen))
         return;
-    uint64_t total = tegra_total_size(&t->layout);
     b->checked_frame = frame;
-    b->flush_seq_seen = cur_flush_seq;
+    b->flush_seq_seen = eff_flush_seq;
     prof_tex_checks++;
     bool suspect = suspect_now && __atomic_exchange_n(&b->check_suspect, 0, __ATOMIC_ACQ_REL);
     if (terrain_tile_mark_dynamic_eager(t->flags, is_terrain_tile)) b->dynamic = true;
@@ -2114,8 +2206,15 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
         // (no page tracking over this memory - the Mali BDA heap: the texture's own pages write-protected instead, for
         // the dynamic ones big enough that sampling them was the alternative; platform/android.c plat_tex_wp_check)
         extern int plat_tex_wp_check(int *slot, uint64_t addr, uint64_t size, uint64_t frame);
+        // v98b: Default OFF (opt-in via LARECOMP_TEX_WP_STATIC=1). Hardware A/B on Find X8 5,816f journey proved
+        // arming ~1,300 streaming static textures caused 3,780 VMA splits + 2,366 mprotect + 1,685 SIGSEGV faults/30s
+        // (+6 to +14 ms/frame CPU regression & OplusCpuLimitManager mngLevel=2). Zero-syscall calm periodic backoff
+        // below eliminates 80% of static unchanged hashes with 0 syscalls, 0 faults, and 0 VMAs.
+        static int tex_wp_static = -1;
+        if (tex_wp_static < 0) { const char *e = getenv("LARECOMP_TEX_WP_STATIC"); tex_wp_static = e && atoi(e) != 0; }
         bool wp = false;
-        if (ch < 0 && !now && b->dynamic && total >= (64u << 10)) {
+        uint64_t wp_min = b->dynamic ? (32u << 10) : (64u << 10);
+        if (ch < 0 && !now && b->wp_slot >= 0 && (b->dynamic || tex_wp_static) && total >= wp_min) {
             ch = plat_tex_wp_check(&b->wp_slot, t->addr, total, frame);
             wp = ch >= 0;
         }
@@ -2128,11 +2227,15 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
         }
         if (ch > 0 && watch_full) written = full = true;
         // (safety net: a full hash now and then - skip completely for CPU_NO_ACCESS pools, relax to 600 frames for
-        // non-linear CPU_CACHED pools with FlushMappedRange tracking, keep 120 frames otherwise)
+        // non-linear CPU_CACHED pools with FlushMappedRange tracking OR calm non-dynamic swizzled textures that passed
+        // >=3 consecutive full hashes unchanged, keep 120 frames for dynamic/linear textures)
+        static int calm_periodic = -1;
+        if (calm_periodic < 0) { const char *e = getenv("LARECOMP_TEX_CALM_PERIODIC"); calm_periodic = !e || atoi(e) != 0; }
         uint32_t cpu_access = b->pool_valid ? (b->pool_flags & NVN_POOL_FLAG_CPU_MASK) : 0u;
         bool noaccess_pool = b->pool_valid && cpu_access == NVN_POOL_FLAG_CPU_NO_ACCESS;
         bool cached_pool = b->pool_valid && cpu_access == NVN_POOL_FLAG_CPU_CACHED && !(t->flags & 0x10);
-        uint64_t periodic_every = cached_pool ? 600 : 120;
+        bool calm_static = calm_periodic && !b->dynamic && !(t->flags & 0x10) && b->same_run >= 3;
+        uint64_t periodic_every = (cached_pool || calm_static) ? 600 : 120;
         periodic = !noaccess_pool && (frame - b->full_frame >= periodic_every) &&
                    (full_hash_budget >= total || full_hash_budget == (4u << 20));
         {   static int lw = -2, lh, n;  // LARECOMP_LOG_TEXWATCH=<w>x<h> (diagnosis): that texture's page checks
@@ -2178,9 +2281,9 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
                         t->layout.layers, t->flags, t->target, (unsigned long long)t->addr, (unsigned long long)total);
             }
             if (!ch && !force_upload && b->uploaded && !restyle) {
-                // (low RAM: no periodic full hash of a texture the CPU hasn't written - it read every texture back
-                // in from swap, ~90 MB each 2 s on a 4 GB tablet; LARECOMP_TEX_PERIODIC=1 / 0)
-                if (!periodic || !tex_periodic()) { prof_tex_watch_skips++; return; }
+                // v98: When hardware MMU write-protection (watch_wp) is physically armed and returned ch==0,
+                // any CPU byte write triggers SIGSEGV immediately (0-frame lag) -> skip redundant periodic full-hashes!
+                if (watch_wp || !periodic || !tex_periodic()) { prof_tex_watch_skips++; return; }
                 if (b->dynamic) full_hash_budget = full_hash_budget > total ? full_hash_budget - total : 0;  // (the others took theirs below)
             }
         }
@@ -2188,7 +2291,7 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
         periodic = frame - b->full_frame >= 120 && (full_hash_budget >= total || full_hash_budget == (4u << 20));
     }
     if (!full && periodic) { full = true; full_hash_budget = full_hash_budget > total ? full_hash_budget - total : 0; }
-    if (!force_upload && b->uploaded && (b->dynamic || is_terrain_tile) && !always_full && !restyle && !periodic && total <= (1u << 20)) {
+    if (!force_upload && b->uploaded && (b->dynamic || is_terrain_tile) && !always_full && !restyle && !periodic && total <= TEX_SNAP_MAX_ONE) {
         prof_tex_snap_bytes += total;
         if (texture_unchanged(b, mem, total)) {
             if (watch_now && !watch_wp && !b->wgen) b->wgen = watch_now;
@@ -2211,7 +2314,7 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
     static int dyn_every = -1, calm_linear = -1, calm_min_kb = -1;
     if (dyn_every < 0) {
         const char *e = getenv("LARECOMP_TEX_DYN_EVERY");
-        dyn_every = e ? atoi(e) : (g_vk.props.vendorID == 0x13B5 ? 2 : 4);
+        dyn_every = e ? atoi(e) : 4;  // v100: unify Mali with Adreno (4 frames; linear/font textures remain excluded!)
     }
     if (calm_linear < 0) calm_linear = getenv("LARECOMP_TEX_CALM_LINEAR") && atoi(getenv("LARECOMP_TEX_CALM_LINEAR"));
     if (calm_min_kb < 0) {
@@ -2266,9 +2369,11 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
             LOG("[tex] CPU-written %ux%u fmt %#x flags %#x (%llu KB): a change its samples missed, uploaded now\n", t->width,
                 t->height, t->format, t->flags, (unsigned long long)(total >> 10));
     }
-    if (b->dynamic && total >= calm_min && fast) {
+    // v100: Update same_run for calm non-dynamic swizzled textures too (previously gated on b->dynamic only,
+    // which prevented calm_static's 600-frame periodic backoff from ever activating!).
+    if (fast && (b->dynamic ? total >= calm_min : !(t->flags & 0x10))) {
         b->same_run = b->uploaded && h == b->data_hash ? (b->same_run < 0xFFFF ? b->same_run + 1 : b->same_run) : 0;
-        b->dyn_sample = tex_hash_sample(mem, total);
+        if (b->dynamic) b->dyn_sample = tex_hash_sample(mem, total);
     }
     if (!force_upload && b->discarded && h == b->disc_hash && !restyle) return;  // (its zero pages, as discarded: nothing new)
     if (!force_upload && b->uploaded && h == b->data_hash && !restyle) { prof_tex_same_bytes += total; return; }
@@ -2277,7 +2382,7 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
             NvnTexture *e = g_live[i];
             TexBackend *eb = e ? e->backend : NULL;
             if (!eb || eb == b || !eb->discarded || !e->addr) continue;
-            uint64_t ee = e->addr + tegra_total_size(&e->layout);
+            uint64_t ee = e->addr + tex_total_size(e, eb);
             if (e->addr >= t->addr + total || ee <= t->addr) continue;
             tex_alias_logs++;
             LOG("[discard] frame %llu: %ux%ux%u fmt %#x levels %u at %llx+%llx first uploaded over the discarded %ux%ux%u fmt "
@@ -2315,7 +2420,7 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
         for (int i = 0; on && (long)frame >= on && n < 60 && i < g_nlive; i++) {
             NvnTexture *e = g_live[i];
             if (e == t || !e->addr || !e->backend || !((TexBackend *)e->backend)->gpu_owned) continue;
-            uint64_t ee = e->addr + tegra_total_size(&e->layout);
+            uint64_t ee = e->addr + tex_total_size(e, (TexBackend *)e->backend);
             if (e->addr >= t->addr + total || ee <= t->addr) continue;
             n++;
             LOG("[stale] frame %llu: %ux%u fmt %#x flags %#x at %llx+%llx uploaded from memory under the drawn target "
@@ -2526,6 +2631,7 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
 // only it, so what the GPU drew elsewhere stays. Texels that need a decode (ASTC, BC on Mali, RGB8) or several levels
 // written: the whole texture from memory. LARECOMP_NO_TEXEL_WRITES=1: off, as before.
 // (cw_mu declared above texture_destroyed_now)
+uint32_t g_tex_cw_pending;
 static void tex_flush_cw_serialized(void *arg) {
     vk_tex_flush_pending_writes((NvnTexture *)arg);
 }
@@ -2545,6 +2651,7 @@ void renderer_texels_written(NvnTexture *t, uint32_t level, uint32_t layer0, uin
         pthread_mutex_lock(&cw_mu);
         if (!b->cw_rects_dyn && b->cw_nrects < 16) {
             b->cw_rects_inline[b->cw_nrects++] = rec;
+            if (!b->cw) __atomic_fetch_add(&g_tex_cw_pending, 1u, __ATOMIC_RELEASE);
             __atomic_store_n(&b->cw, 1, __ATOMIC_RELEASE);
             __atomic_fetch_add(&b->view_gen, 1, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&cw_mu);
@@ -2567,6 +2674,7 @@ void renderer_texels_written(NvnTexture *t, uint32_t level, uint32_t layer0, uin
         }
         if (room) {
             b->cw_rects_dyn[b->cw_nrects++] = rec;
+            if (!b->cw) __atomic_fetch_add(&g_tex_cw_pending, 1u, __ATOMIC_RELEASE);
             __atomic_store_n(&b->cw, 1, __ATOMIC_RELEASE);
             __atomic_fetch_add(&b->view_gen, 1, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&cw_mu);
@@ -2640,7 +2748,10 @@ static void upload_texels_written(NvnTexture *t, TexBackend *b, bool can_end_pas
             memcpy(inline_rects, b->cw_rects_inline, (size_t)nrects * sizeof inline_rects[0]);
         }
     }
-    __atomic_store_n(&b->cw, 0, __ATOMIC_RELEASE);
+    if (cw) {
+        __atomic_store_n(&b->cw, 0, __ATOMIC_RELEASE);
+        __atomic_fetch_sub(&g_tex_cw_pending, 1u, __ATOMIC_RELEASE);
+    }
     b->cw_nrects = 0;
     pthread_mutex_unlock(&cw_mu);
     if (!cw) { free(dyn_rects); return; }
@@ -2973,21 +3084,31 @@ TexBackend *vk_tex(NvnTexture *t, bool for_render) {
     if (for_render && !is_gpu && t->addr) {  // (LARECOMP_LOG_STALE_UPLOAD: textures uploaded before, over it)
         static int on = -1, n;
         if (on < 0) on = getenv("LARECOMP_LOG_STALE_UPLOAD") != NULL;
-        uint64_t te = t->addr + tegra_total_size(&t->layout);
-        for (int i = 0; on && n < 60 && i < g_nlive; i++) {
-            NvnTexture *e = g_live[i];
-            TexBackend *eb = e->backend;
-            if (e == t || !e->addr || !eb || eb->gpu_owned || !eb->uploaded) continue;
-            uint64_t ee = e->addr + tegra_total_size(&e->layout);
-            if (e->addr >= te || ee <= t->addr) continue;
-            n++;
-            LOG("[stale] frame %llu: target %ux%u fmt %#x flags %#x at %llx+%llx first drawn over %ux%u fmt %#x flags %#x "
-                "at %llx+%llx, uploaded from memory\n", (unsigned long long)vk_frame_counter(), t->width, t->height, t->format,
-                t->flags, (unsigned long long)t->addr, (unsigned long long)(te - t->addr), e->width, e->height, e->format,
-                e->flags, (unsigned long long)e->addr, (unsigned long long)(ee - e->addr));
+        if (on && n < 60) {
+            uint64_t te = t->addr + tex_total_size(t, b);
+            for (int i = 0; n < 60 && i < g_nlive; i++) {
+                NvnTexture *e = g_live[i];
+                TexBackend *eb = e->backend;
+                if (e == t || !e->addr || !eb || eb->gpu_owned || !eb->uploaded) continue;
+                uint64_t ee = e->addr + tex_total_size(e, eb);
+                if (e->addr >= te || ee <= t->addr) continue;
+                n++;
+                LOG("[stale] frame %llu: target %ux%u fmt %#x flags %#x at %llx+%llx first drawn over %ux%u fmt %#x flags %#x "
+                    "at %llx+%llx, uploaded from memory\n", (unsigned long long)vk_frame_counter(), t->width, t->height, t->format,
+                    t->flags, (unsigned long long)t->addr, (unsigned long long)(te - t->addr), e->width, e->height, e->format,
+                    e->flags, (unsigned long long)e->addr, (unsigned long long)(ee - e->addr));
+            }
         }
     }
-    if (for_render) atomic_store_explicit(&b->gpu_owned, true, memory_order_release);
+    if (for_render) {
+        atomic_store_explicit(&b->gpu_owned, true, memory_order_release);
+#ifdef __ANDROID__
+        if (b->wp_slot > 0 && t->addr) {
+            extern void plat_tex_wp_release(int *slot, uint64_t addr, uint64_t size);
+            plat_tex_wp_release(&b->wp_slot, t->addr, tex_total_size(t, b));
+        }
+#endif
+    }
     else if (!atomic_load_explicit(&b->gpu_owned, memory_order_acquire)) {
         extern uint64_t prof_up_ns;
         uint64_t t0 = prof_up_ns != ~0ull ? SDL_GetTicksNS() : 0;
@@ -3001,7 +3122,16 @@ TexBackend *vk_tex(NvnTexture *t, bool for_render) {
     return b;
 }
 
-void renderer_mark_gpu_owned(NvnTexture *t) { atomic_store_explicit(&tex_backend(t)->gpu_owned, true, memory_order_release); }
+void renderer_mark_gpu_owned(NvnTexture *t) {
+    TexBackend *b = tex_backend(t);
+    atomic_store_explicit(&b->gpu_owned, true, memory_order_release);
+#ifdef __ANDROID__
+    if (b->wp_slot > 0 && t->addr) {
+        extern void plat_tex_wp_release(int *slot, uint64_t addr, uint64_t size);
+        plat_tex_wp_release(&b->wp_slot, t->addr, tex_total_size(t, b));
+    }
+#endif
+}
 bool renderer_is_gpu_owned(NvnTexture *t) {
     TexBackend *b = t ? (TexBackend *)t->backend : NULL;
     return b && atomic_load_explicit(&b->gpu_owned, memory_order_acquire);
@@ -3167,7 +3297,10 @@ static void view_slot_detach(TexBackend *b, uint16_t slot) {
 void vk_views_forget(TexBackend *b) { views_forget(b); }
 uint32_t vk_view_gen;  // bumped whenever a cached view may be destroyed (exec.c's per-frame texture memo)
 static void views_forget(TexBackend *b) {
-    if (!b || !b->view_count) return;
+    if (!b) return;
+    b->last_view[0] = VK_NULL_HANDLE;
+    b->last_view[1] = VK_NULL_HANDLE;
+    if (!b->view_count) return;
     bool freed = false;
     if (b->view_count <= 4) {
         for (uint8_t i = 0; i < b->view_count; i++) {
@@ -3194,13 +3327,33 @@ static void views_forget(TexBackend *b) {
 
 VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uint32_t lv0, uint32_t nlv, uint32_t ly0,
                           uint32_t nly, VkComponentMapping sw, VkImageAspectFlags aspect) {
+    b->sampled_sub_seq = vk_pending_seq();
     uint64_t k1 = (uint64_t)type | (uint64_t)fmt << 8 | (uint64_t)lv0 << 40 | (uint64_t)nlv << 48 | (uint64_t)aspect << 56;
     uint64_t k2 = (uint64_t)ly0 | (uint64_t)nly << 16 | (uint64_t)sw.r << 32 | (uint64_t)sw.g << 40 | (uint64_t)sw.b << 48 | (uint64_t)sw.a << 56;
+    if (b->last_view[0] && b->last_vk1[0] == k1 && b->last_vk2[0] == k2) return b->last_view[0];
+    if (b->last_view[1] && b->last_vk1[1] == k1 && b->last_vk2[1] == k2) {
+        VkImageView v = b->last_view[1];
+        b->last_view[1] = b->last_view[0];
+        b->last_vk1[1] = b->last_vk1[0];
+        b->last_vk2[1] = b->last_vk2[0];
+        b->last_view[0] = v;
+        b->last_vk1[0] = k1;
+        b->last_vk2[0] = k2;
+        return v;
+    }
     uint64_t h = ((uint64_t)(uintptr_t)b * 0x9E3779B97F4A7C15ull) ^ (k1 * 0xC2B2AE3D27D4EB4Full) ^ (k2 * 0x165667B19E3779F9ull);
     uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (VIEW_TAB - 1);
     for (int probe = 0; probe < 16; probe++, slot = (slot + 1) & (VIEW_TAB - 1)) {
         ViewEnt *e = &view_tab[slot];
-        if (e->b == b && e->k1 == k1 && e->k2 == k2) return e->view;
+        if (e->b == b && e->k1 == k1 && e->k2 == k2) {
+            b->last_view[1] = b->last_view[0];
+            b->last_vk1[1] = b->last_vk1[0];
+            b->last_vk2[1] = b->last_vk2[0];
+            b->last_vk1[0] = k1;
+            b->last_vk2[0] = k2;
+            b->last_view[0] = e->view;
+            return e->view;
+        }
         if (!e->b) break;
     }
     extern uint64_t prof_views_created;
@@ -3223,11 +3376,19 @@ VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uin
     }
     ViewEnt *e = &view_tab[slot];
     if (e->b) {
+        if (e->b->last_view[0] == e->view) e->b->last_view[0] = VK_NULL_HANDLE;
+        if (e->b->last_view[1] == e->view) e->b->last_view[1] = VK_NULL_HANDLE;
         view_slot_detach(e->b, (uint16_t)slot);
         defer((Dead){.view = e->view});
         vk_view_gen++;
     }  // evict (16 probes taken)
     *e = (ViewEnt){b, k1, k2, v};
+    b->last_view[1] = b->last_view[0];
+    b->last_vk1[1] = b->last_vk1[0];
+    b->last_vk2[1] = b->last_vk2[0];
+    b->last_vk1[0] = k1;
+    b->last_vk2[0] = k2;
+    b->last_view[0] = v;
     if (b->view_count < 4) b->view_slots[b->view_count++] = (uint16_t)slot;
     else b->view_count = 5;
     return v;
@@ -3318,7 +3479,9 @@ static VkImageView vk_view_on_backend(NvnTexture *t, TexBackend *b, const NvnTex
             uint32_t d = b->depth >> lv0, z = v && (v->setmask & 2) ? v->min_layer : 0;
             if (!d) d = 1;
             if (z >= d) z = d - 1;
-            if (getenv("LARECOMP_LOG_3D_RT"))  // (which slices a 3D target's draws land in: one view per slice, or one for all)
+            static int log_3d_rt = -1;
+            if (log_3d_rt < 0) log_3d_rt = getenv("LARECOMP_LOG_3D_RT") != NULL;
+            if (log_3d_rt)  // (which slices a 3D target's draws land in: one view per slice, or one for all)
                 LOG("[vk] 3D target %p %ux%ux%u fmt %d level %u slice %u (view layers %u)\n", (void *)t, t->width, t->height,
                     b->depth, fmt, lv0, z, v && (v->setmask & 2) ? v->num_layers : 0);
             return vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, fmt, lv0, 1, z, 1, IDENTITY, b->aspect);

@@ -58,34 +58,42 @@ static uint8_t *shadow_find(uint64_t page, uint32_t *at) {
 
 int g_cmd_shadow_pages, g_cmd_host_chunks;  // (the memory mappings log: platform/android.c)
 
+static uint8_t *shadow_at_page(uint64_t page) {
+    uint32_t i;
+    uint8_t *m = shadow_find(page, &i);
+    if (!m) {
+        pthread_mutex_lock(&g_shadow_lock);
+        if (!(m = shadow_find(page, &i))) {  // (still missing: added at the empty slot it ended on)
+            m = malloc(SHADOW_PAGE * SHADOW_K + sizeof(CmdRec));
+            if (!m) FATAL("nvn: no memory for a command shadow page\n");
+            g_cmd_shadow_pages++;
+            g_shadow[i].mem = m;
+            __atomic_store_n(&g_shadow[i].page, page, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&g_shadow_lock);
+    }
+    return m;
+}
+
 static uint64_t shadow_at(uint64_t guest) {
     uint64_t page = guest / SHADOW_PAGE + 1;  // (+1: 0 marks an empty slot)
-    static __thread uint64_t tls_page;
-    static __thread uint8_t *tls_mem;
-    uint8_t *m = page == tls_page ? tls_mem : NULL;
-    if (!m) {
-        uint32_t i;
-        m = shadow_find(page, &i);
-        if (!m) {
-            pthread_mutex_lock(&g_shadow_lock);
-            if (!(m = shadow_find(page, &i))) {  // (still missing: added at the empty slot it ended on)
-                m = malloc(SHADOW_PAGE * SHADOW_K + sizeof(CmdRec));
-                if (!m) FATAL("nvn: no memory for a command shadow page\n");
-                g_cmd_shadow_pages++;
-                g_shadow[i].mem = m;
-                __atomic_store_n(&g_shadow[i].page, page, __ATOMIC_RELEASE);
-            }
-            pthread_mutex_unlock(&g_shadow_lock);
-        }
-        tls_page = page;
-        tls_mem = m;
-    }
-    return (uint64_t)(uintptr_t)m + guest % SHADOW_PAGE * SHADOW_K;
+    uint8_t *m = shadow_at_page(page);
+    return (uint64_t)(uintptr_t)m + (guest % SHADOW_PAGE) * SHADOW_K;
 }
 
 // The chunk records go to: cb->gmem (guest address; 0: host memory at cb->mem), cb->size and cb->used in game bytes.
-static uint64_t write_at(const NvnCmdBuf *cb) {
-    return cb->gmem ? shadow_at(cb->gmem + cb->used) : cb->mem + cb->used * SHADOW_K;
+// Per-NvnCmdBuf shadow page cache avoids Android dlopen __thread (tlsdesc_resolver_dynamic: ~2.95% of Thread-3).
+static uint64_t write_at(NvnCmdBuf *cb) {
+    if (!cb->gmem) return cb->mem + cb->used * SHADOW_K;
+    uint64_t g = cb->gmem + cb->used;
+    uint64_t page = g / SHADOW_PAGE + 1;
+    uint8_t *m = __builtin_expect(page == cb->shadow_page && cb->shadow_mem != NULL, 1) ? cb->shadow_mem : NULL;
+    if (!m) {
+        m = shadow_at_page(page);
+        cb->shadow_page = page;
+        cb->shadow_mem = m;
+    }
+    return (uint64_t)(uintptr_t)m + (g % SHADOW_PAGE) * SHADOW_K;
 }
 
 // The list being recorded goes on at `to` (a jump to it).

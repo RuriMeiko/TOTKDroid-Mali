@@ -123,22 +123,52 @@ static void nothread_cond_init(void) { kcond_init(&g_nothread_cond); }
 // takes the presenting thread's: a frame's busy time is its period minus this.
 __thread uint64_t g_blocked_ns;
 
+#ifdef __ANDROID__
+#include "settings.h"
+#endif
+
 // A wait first spins a few microseconds (g_klock released, as the condition wait does) for a wake: the game's job
 // workers hand work to each other hundreds of times a frame, and each wake through the futex waited for the host's
 // scheduler (TOTK at 60 fps: the presenting thread waits 13-28 ms a frame on its workers, whose own work is ~8 ms a
 // core). In-run A/B at Frame rate 60 in the user's cave save (2026-10-31): 20 us +1.1%, 150 us +3.6%, 400 us +4.3%.
-// LARECOMP_KSPIN_US=<us> (default 25 on Android; 0: none); LARECOMP_AB=<n>:kspin (1: the spin, 0: none).
+// v99: On 30fps (including 2x FG) or warm/hot thermals, trim busy-spin (4 us cool, 0 us hot) to cut Cortex-X4 idle
+// spin watts, and use ARM64 hardware cntvct_el0 instead of vDSO clock_gettime (4.63% of Thread-3 in simpleperf).
+// LARECOMP_KSPIN_US=<us> (overrides adaptive spin; 0: none); LARECOMP_AB=<n>:kspin (1: the spin, 0: none).
+#if defined(__aarch64__)
+static inline uint64_t kwait_cntvct(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+}
+static inline uint64_t kwait_cntfrq(void) {
+    static uint64_t frq;
+    if (__builtin_expect(!frq, 0)) __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+    return frq;
+}
+#endif
 static int kspin_ns(void) {
-    static int ns = -1;
+    static int env_set = -1, env_ns = 0;
 #ifdef __ANDROID__
     enum { KSPIN_DEFAULT_US = 25 };
 #else
     enum { KSPIN_DEFAULT_US = 0 };  // (measured on the phone only)
 #endif
-    if (ns < 0) ns = (getenv("LARECOMP_KSPIN_US") ? atoi(getenv("LARECOMP_KSPIN_US")) : KSPIN_DEFAULT_US) * 1000;
+    if (__builtin_expect(env_set < 0, 0)) {
+        const char *e = getenv("LARECOMP_KSPIN_US");
+        if (e && *e) { env_set = 1; env_ns = atoi(e) * 1000; }
+        else { env_set = 0; env_ns = KSPIN_DEFAULT_US * 1000; }
+    }
+    int ns = env_ns;
 #ifdef __ANDROID__
+    if (!env_set) {
+        extern int framepace_thermal_level(void);
+        int fm = __atomic_load_n(&g_settings.fps_mode, __ATOMIC_RELAXED);
+        int tl = framepace_thermal_level();
+        if (fm == 1) ns = tl >= 2 ? 0 : 4000;
+        else if (tl >= 2) ns = 8000;
+    }
     static int ab = -1;
-    if (ab < 0) ab = getenv("LARECOMP_AB") != NULL;
+    if (__builtin_expect(ab < 0, 0)) ab = getenv("LARECOMP_AB") != NULL;
     if (ab) {
         extern int vk_ab(const char *what);
         int v = vk_ab("kspin");
@@ -150,29 +180,50 @@ static int kspin_ns(void) {
 static bool kwait(int64_t timeout_ns, const struct timespec *ts) {
     if (!t_cur) pthread_once(&g_nothread_once, nothread_cond_init);
     pthread_cond_t *cv = t_cur ? &t_cur->cond : &g_nothread_cond;
+#if defined(__aarch64__)
+    uint64_t frq = kwait_cntfrq();
+    uint64_t c0 = kwait_cntvct();
+#else
     uint64_t t0 = plat_now_ns();
+#endif
     bool r = true;
     int spin = t_cur ? kspin_ns() : 0;
     if (spin && (timeout_ns < 0 || timeout_ns > spin)) {
         uint32_t gen = __atomic_load_n(&t_cur->wake_gen, __ATOMIC_ACQUIRE);
         pthread_mutex_unlock(&g_klock);
         bool woke = false;
+#if defined(__aarch64__)
+        uint64_t spin_ticks = frq ? (uint64_t)(((__uint128_t)(uint64_t)spin * frq) / 1000000000ull) : 0;
+        while (!woke && kwait_cntvct() - c0 < spin_ticks)
+            for (int i = 0; i < 64 && !woke; i++) {
+                woke = __atomic_load_n(&t_cur->wake_gen, __ATOMIC_ACQUIRE) != gen;
+                __asm__ volatile("yield");
+            }
+#else
         while (!woke && plat_now_ns() - t0 < (uint64_t)spin)
             for (int i = 0; i < 32 && !woke; i++) {
                 woke = __atomic_load_n(&t_cur->wake_gen, __ATOMIC_ACQUIRE) != gen;
-#if defined(__aarch64__)
-                __asm__ volatile("yield");
-#endif
             }
+#endif
         pthread_mutex_lock(&g_klock);
         if (woke || __atomic_load_n(&t_cur->wake_gen, __ATOMIC_ACQUIRE) != gen) {
+#if defined(__aarch64__)
+            uint64_t dc = kwait_cntvct() - c0;
+            g_blocked_ns += frq ? (uint64_t)(((__uint128_t)dc * 1000000000ull) / frq) : 0;
+#else
             g_blocked_ns += plat_now_ns() - t0;
+#endif
             return true;
         }
     }
     if (timeout_ns < 0) pthread_cond_wait(cv, &g_klock);
     else r = pthread_cond_timedwait(cv, &g_klock, ts) == 0;
+#if defined(__aarch64__)
+    uint64_t dc = kwait_cntvct() - c0;
+    g_blocked_ns += frq ? (uint64_t)(((__uint128_t)dc * 1000000000ull) / frq) : 0;
+#else
     g_blocked_ns += plat_now_ns() - t0;
+#endif
     return r;
 }
 
@@ -1219,17 +1270,17 @@ uint64_t g_sync_tid;     // (nvn/objects.c: the guest thread that last waited on
 void rt_svc(Cpu *c, uint32_t imm, uint64_t pc) {
     rt_unwind_point();
     test_crash();
-    KThread *me = t_cur;
-    if (me) {
+    KThread *me = c->thread ? (KThread *)c->thread : t_cur;
+#ifdef __ANDROID__
+    kernel_preempt_point();
+    bool blocks = svc_blocks(imm);
+    if (blocks && imm == 0x0B && (int64_t)c->x[0] <= 0 && c0_yield_noop(me, (int64_t)c->x[0])) blocks = false;
+    if (me && blocks) {
         me->svc_since = plat_now_ns();
         for (int i = 0; i < 4; i++) me->svc_args[i] = c->x[i];
         me->svc_lr = c->x[30];
         me->svc_now = imm + 1;
     }
-#ifdef __ANDROID__
-    kernel_preempt_point();
-    bool blocks = svc_blocks(imm);
-    if (blocks && imm == 0x0B && (int64_t)c->x[0] <= 0 && c0_yield_noop(me, (int64_t)c->x[0])) blocks = false;
     bool traced = blocks && me && me->id == g_present_tid;  // (LARECOMP_FRAME_TIMELINE: the presenting thread's waits)
     extern void vk_tl(const char *what, uint64_t a, uint64_t b);
     bool traced_sync = blocks && me && !traced && me->id == g_sync_tid;  // (and the fence-waiting thread's)
@@ -1242,16 +1293,23 @@ void rt_svc(Cpu *c, uint32_t imm, uint64_t pc) {
     }
     if (traced) vk_tl("game: blocking svc (number, lr)", imm, c->x[30]);
     if (traced_sync) vk_tl("sync thread: blocking svc (number, lr)", imm, c->x[30]);
-    if (blocks) core0_release(t_cur);
+    if (blocks) core0_release(me);
     svc_entry(c, imm, pc);
-    if (blocks) core0_acquire(t_cur);
+    if (blocks) core0_acquire(me);
     if (traced) vk_tl("game: blocking svc end (number)", imm, 0);
     if (traced_sync) vk_tl("sync thread: blocking svc end (number)", imm, 0);
     kernel_preempt_point();
+    if (me && blocks) me->svc_now = 0;
 #else
+    if (me) {
+        me->svc_since = plat_now_ns();
+        for (int i = 0; i < 4; i++) me->svc_args[i] = c->x[i];
+        me->svc_lr = c->x[30];
+        me->svc_now = imm + 1;
+    }
     svc_entry(c, imm, pc);
-#endif
     if (me) me->svc_now = 0;
+#endif
     rt_unwind_point();
 }
 

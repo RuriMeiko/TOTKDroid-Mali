@@ -117,6 +117,8 @@ typedef struct {
     uint64_t callback, callback_data;
     bool recording;
     uint64_t guest;  // the guest NVNcommandBuffer*
+    uint64_t shadow_page;  // cached (guest / SHADOW_PAGE + 1) to avoid Android dynamic TLS resolver per record
+    uint8_t *shadow_mem;   // cached host shadow block matching shadow_page
 } NvnCmdBuf;
 
 // One recorded command: header, the call's integer and float arguments, then copied data.
@@ -167,4 +169,5 @@ float input_replay_world_step(uint64_t frame);
 // Active NVN memory pool flag/range queries (runtime/nvn/objects.c)
 uint32_t nvn_pool_flags_at(uint64_t addr, uint64_t size);
 uint32_t nvn_pool_flags_at_gen(uint64_t addr, uint64_t size, uint32_t *gen_out);
+uint32_t nvn_pool_flags_at_span(uint64_t addr, uint64_t size, uint32_t *gen_out, uint64_t *lo_out, uint64_t *hi_out);
 uint32_t nvn_pool_table_generation(void);

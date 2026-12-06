@@ -580,7 +580,9 @@ void framepace_gpu_sat_sample_ex(double gpu_ms_per_frame, double cpu_ms_per_fram
 #else
     int batt_dc = 0;
 #endif
-    if (lvl == 2 && fps > 3.0 && fps < 22.0 && (batt_dc <= 0 || batt_dc >= 400)) {
+    // v99d: Never escalate to lvl 3 via low_fps_hot when already in 30 fps mode (fm==1): lowering ADPF cap_pct
+    // to 106% in response to a dip creates a positive-feedback death spiral (v99c f=5700..6600).
+    if (fm != 1 && lvl == 2 && fps > 3.0 && fps < 22.0 && (batt_dc <= 0 || batt_dc >= 400)) {
         if (++low_streak >= 3) {
             low_streak = 0;
             __atomic_store_n(&g_low_fps_hot, 1, __ATOMIC_RELEASE);

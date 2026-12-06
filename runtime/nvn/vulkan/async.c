@@ -78,6 +78,7 @@ static void *render_main(void *arg);
 // Eager, once-only async initialization: creates the render thread once inside pthread_once so `on` and
 // `started` are immutable thereafter. Eliminates all post-entry async->sync fallbacks, texreg drift,
 // mixed plain/atomic `started` reads, and double-present races.
+static int async_ready;
 static void init_async_once(void) {
     const char *e = getenv("LARECOMP_VK_ASYNC");  // (on by default: =0 turns it off)
     bool want = !e || atoi(e) != 0;
@@ -86,20 +87,24 @@ static void init_async_once(void) {
     if (!want) {
         on = 0;
         started = false;
+        __atomic_store_n(&async_ready, 1, __ATOMIC_RELEASE);
         return;
     }
     if (pthread_create(&render_thread, NULL, render_main, NULL) != 0) {
         LOG("[vk] async: pthread_create failed, falling back to synchronous execution\n");
         on = 0;
         started = false;
+        __atomic_store_n(&async_ready, 1, __ATOMIC_RELEASE);
         return;
     }
     started = true;
     on = 1;
+    __atomic_store_n(&async_ready, 1, __ATOMIC_RELEASE);
     LOG("[vk] async: command lists translated on a render thread (%d frame%s ahead)\n", ahead, ahead > 1 ? "s" : "");
 }
 
 bool vk_async_on(void) {
+    if (__builtin_expect(__atomic_load_n(&async_ready, __ATOMIC_ACQUIRE), 1)) return on != 0;
     pthread_once(&async_init_once, init_async_once);
     return on != 0;
 }
@@ -201,7 +206,8 @@ static void *render_main(void *arg) {
             bool game_30 = rt_in_cutscene() || __atomic_load_n(&g_present_interval, __ATOMIC_RELAXED) >= 2;
             bool fg_hr = vk_fg_wants_headroom() && !rt_in_cutscene();
             uint64_t rtarget = fg_hr ? 23000000ull :
-                               game_30 ? 31000000ull : fm == 1 ? 29000000ull : fm == 3 ? 50000000ull : 16666667ull;
+                               fm == 1 ? 26500000ull :
+                               game_30 ? 31000000ull : fm == 3 ? 50000000ull : 16666667ull;
             __atomic_store_n(&last_frame_cpu, frame_cpu, __ATOMIC_RELAXED);
             plat_render_work(frame_cpu, rtarget);  // (ADPF: clocks for the active pace on this thread too)
             extern void plat_render_follow_clock(void);
@@ -400,6 +406,14 @@ static void mark_fences(uint64_t p, uint64_t id, int depth) {
 // thread: ~0.15 ms a frame of TOTK's).
 // (deep: a call deeper than 8 was copied as a record, its lists' fences not noted - the copy is walked for them, as
 // mark_fences does; from BOTWRecomp b6c0499)
+typedef struct { uint64_t base; uint32_t gen, flags; } SubmitPoolMemo;
+typedef struct { uint64_t lo, hi; uint32_t gen, flags; } SubmitSpanMemo;
+typedef struct {
+    SubmitSpanMemo spans[8];
+    SubmitPoolMemo pages[512];
+    uint8_t span_rr;
+} SubmitPoolCache;
+
 typedef struct {
     uint8_t *b; size_t n, cap;
     uint64_t *f; size_t nf, capf;
@@ -407,6 +421,7 @@ typedef struct {
     bool has_last_model;
     uint64_t last_model_addr;
     uint8_t last_model_data[NVN_MODEL_BLOCK_BYTES];
+    SubmitPoolCache *pc;
 } Snap;
 
 // Reuse idle list allocations after the render thread consumes their contents (upstream ffac1d3).
@@ -416,11 +431,16 @@ static pthread_mutex_t snap_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t *snap_pool[8];
 static int snap_npool;
 static _Thread_local size_t snap_hint = 0x10000;
+static _Thread_local SubmitPoolCache g_submit_pool_cache;
 static size_t snap_cap(const uint8_t *b) { return *(const size_t *)(b - SNAP_HDR); }
 static bool snap_pool_on(void) {
-    static _Thread_local int enabled = -1;
-    if (enabled < 0) enabled = env_flag("LARECOMP_LIST_COPY_POOL", true);
-    return enabled;
+    static int enabled = -1;
+    int v = __atomic_load_n(&enabled, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        v = env_flag("LARECOMP_LIST_COPY_POOL", true) ? 1 : 0;
+        __atomic_store_n(&enabled, v, __ATOMIC_RELAXED);
+    }
+    return v != 0;
 }
 static uint8_t *snap_buf_grow(uint8_t *b, size_t want) {
     uint8_t *h = realloc(b ? b - SNAP_HDR : NULL, SNAP_HDR + want);
@@ -456,50 +476,86 @@ static void snap_buf_put(uint8_t *b) {  // (the render thread, a list run)
     if (b) free(b - SNAP_HDR);
 }
 // The submitting thread owns the last stable CPU version of TOTK's per-object transform.
-static const void *model_block_at_submit(const CmdRec *r) {
+static const void *model_block_at_submit_pc(const CmdRec *r, SubmitPoolCache *pc) {
     if (r->op != CMD_BIND_UNIFORM_BUFFERS || r->x[0] != 0 || r->x[1] > NVN_MODEL_SLOT ||
         r->x[2] <= NVN_MODEL_SLOT - r->x[1]) return NULL;
     if (r->x[2] > 18 - r->x[1] || r->size != sizeof *r + r->x[2] * 16 || g_game_version != 143)
         return NULL;
-    static _Thread_local int enabled = -1;
-    if (enabled < 0) enabled = env_flag("LARECOMP_MODEL_SNAPSHOT", true);
-    if (!enabled) return NULL;
+    static int enabled = -1;
+    int en = __atomic_load_n(&enabled, __ATOMIC_RELAXED);
+    if (__builtin_expect(en < 0, 0)) {
+        en = env_flag("LARECOMP_MODEL_SNAPSHOT", true) ? 1 : 0;
+        __atomic_store_n(&enabled, en, __ATOMIC_RELAXED);
+    }
+    if (!en) return NULL;
     uint64_t range[2];
     memcpy(range, r->extra + (NVN_MODEL_SLOT - r->x[1]) * sizeof range, sizeof range);
     if (range[1] != NVN_MODEL_BLOCK_BYTES || range[0] < HEAP_BASE ||
         (range[0] & (NVN_MODEL_BLOCK_BYTES - 1)) || range[0] - HEAP_BASE > UINT32_MAX) return NULL;
     uint64_t heap = kernel_heap_size();
     if (range[0] - HEAP_BASE + NVN_MODEL_BLOCK_BYTES > heap) return NULL;
-    // A nonzero range result is valid for all of its subranges. Mixed or partially covered
-    // regions return zero, so resolve the individual page there, exactly as for small pools.
+    // v98/v99: 8-slot MRU exact pool-span cache fetched once per snap_list() (zero per-draw Android TLS calls).
     uint64_t page = range[0] & ~4095ull;
-    typedef struct { uint64_t base; uint32_t gen, flags; } PoolMemo;
-    static _Thread_local PoolMemo regions[64], pages[64];
-    static _Thread_local int use_regions = -1;
-    if (use_regions < 0) use_regions = env_flag("LARECOMP_MODEL_POOL_REGION", true);
+    static int use_regions_a = -1;
+    int use_regions = __atomic_load_n(&use_regions_a, __ATOMIC_RELAXED);
+    if (__builtin_expect(use_regions < 0, 0)) {
+        use_regions = env_flag("LARECOMP_MODEL_POOL_REGION", true) ? 1 : 0;
+        __atomic_store_n(&use_regions_a, use_regions, __ATOMIC_RELAXED);
+    }
     uint32_t gen = nvn_pool_table_generation();
     uint32_t flags = 0;
     if (use_regions) {
-        const uint64_t span = 256u * 1024u;
-        uint64_t base = page & ~(span - 1);
-        PoolMemo *entry = &regions[(base / span) & 63];
-        if (entry->base != base || entry->gen != gen) {
-            flags = nvn_pool_flags_at_gen(base, span, &gen);
-            *entry = (PoolMemo){base, gen, flags};
-        } else flags = entry->flags;
-    }
-    if (!flags) {
-        PoolMemo *entry = &pages[(page >> 12) & 63];
+        bool hit = false;
+        for (int i = 0; i < 8; i++) {
+            if (pc->spans[i].gen == gen && page >= pc->spans[i].lo && page + 4096ull <= pc->spans[i].hi) {
+                flags = pc->spans[i].flags;
+                if (i > 0) {
+                    SubmitSpanMemo tmp = pc->spans[i];
+                    pc->spans[i] = pc->spans[0];
+                    pc->spans[0] = tmp;
+                }
+                hit = true;
+                break;
+            }
+        }
+        if (!hit) {
+            SubmitPoolMemo *pentry = &pc->pages[(page >> 12) & 511];
+            if (pentry->base == page && pentry->gen == gen) {
+                flags = pentry->flags;
+            } else {
+                uint64_t slo = 0, shi = 0;
+                uint32_t sgen = gen;
+                flags = nvn_pool_flags_at_span(page, 4096, &sgen, &slo, &shi);
+                if (flags && shi > slo) {
+                    uint8_t ev = (uint8_t)(1u + (pc->span_rr++ % 7u));
+                    pc->spans[ev] = pc->spans[0];
+                    pc->spans[0] = (SubmitSpanMemo){slo, shi, sgen, flags};
+                } else {
+                    *pentry = (SubmitPoolMemo){page, sgen, flags};
+                }
+            }
+        }
+    } else {
+        SubmitPoolMemo *entry = &pc->pages[(page >> 12) & 511];
         if (entry->base != page || entry->gen != gen) {
             flags = nvn_pool_flags_at_gen(page, 4096, &gen);
-            *entry = (PoolMemo){page, gen, flags};
+            *entry = (SubmitPoolMemo){page, gen, flags};
         } else flags = entry->flags;
     }
     unsigned access = flags & NVN_POOL_FLAG_CPU_MASK;
     if (access != NVN_POOL_FLAG_CPU_CACHED && access != NVN_POOL_FLAG_CPU_UNCACHED) return NULL;
     return (const void *)(uintptr_t)range[0];
 }
+static const void *model_block_at_submit(const CmdRec *r) {
+    return model_block_at_submit_pc(r, &g_submit_pool_cache);
+}
 static void snap_add(Snap *s, uint64_t p, int depth) {
+    static int dedup_on_a = -1;
+    int dedup_on = __atomic_load_n(&dedup_on_a, __ATOMIC_RELAXED);
+    if (__builtin_expect(dedup_on < 0, 0)) {
+        dedup_on = env_flag("LARECOMP_MODEL_SNAPSHOT_DEDUP", true) ? 1 : 0;
+        __atomic_store_n(&dedup_on_a, dedup_on, __ATOMIC_RELAXED);
+    }
     for (int guard = 0; guard < 10000000; guard++) {
         const CmdRec *r = (const CmdRec *)(uintptr_t)p;
         if (r->op == CMD_END) return;
@@ -534,12 +590,10 @@ static void snap_add(Snap *s, uint64_t p, int depth) {
             }
             bool touches_model = (r->op == CMD_BIND_UNIFORM_BUFFERS && r->x[0] == 0 &&
                                   r->x[1] <= NVN_MODEL_SLOT && r->x[2] > NVN_MODEL_SLOT - r->x[1]);
-            const void *model = touches_model ? model_block_at_submit(r) : NULL;
+            const void *model = touches_model ? model_block_at_submit_pc(r, s->pc) : NULL;
             bool dedup = false;
             if (model) {
                 uint64_t model_addr = (uint64_t)(uintptr_t)model;
-                static _Thread_local int dedup_on = -1;
-                if (dedup_on < 0) dedup_on = env_flag("LARECOMP_MODEL_SNAPSHOT_DEDUP", true);
                 if (dedup_on && s->has_last_model && s->last_model_addr == model_addr &&
                     memcmp(model, s->last_model_data, NVN_MODEL_BLOCK_BYTES) == 0) {
                     dedup = true;
@@ -575,6 +629,7 @@ static void snap_add(Snap *s, uint64_t p, int depth) {
 }
 static uint8_t *snap_list(uint64_t handle, Snap *fences) {
     Snap s = {0};
+    s.pc = &g_submit_pool_cache;
     bool pooled = snap_pool_on();
     if (pooled) {
         s.b = snap_buf_get(snap_hint);

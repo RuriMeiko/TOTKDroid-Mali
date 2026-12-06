@@ -17,6 +17,10 @@ uint32_t nvn_pool_flags_at_gen(uint64_t addr, uint64_t size, uint32_t *gen) {
     queries++;
     return nvn_pool_table_flags_at(&pools, addr, size, gen);
 }
+uint32_t nvn_pool_flags_at_span(uint64_t addr, uint64_t size, uint32_t *gen, uint64_t *lo, uint64_t *hi) {
+    queries++;
+    return nvn_pool_table_flags_at_span(&pools, addr, size, gen, lo, hi);
+}
 void rt_fatal_message(const char *fmt, ...) { (void)fmt; abort(); }
 
 static void drain_snap_pool(void) {

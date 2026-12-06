@@ -29,6 +29,7 @@
 #include <unwind.h>
 
 #include "../paths.h"
+#include "adpf_policy.h"
 #include "../platform.h"
 #include "../rt.h"
 #include "../settings.h"
@@ -505,28 +506,69 @@ void plat_write_prepare(uint64_t addr, uint64_t size) {
 // texture's own pages are read-only: the game's first write since the last check faults once, the whole range turns
 // writable again and the texture is marked written; one unwritten since is skipped without hashing. Read-only is set
 // before the caller reads the memory, so a write racing the hash marks it again. LARECOMP_TEX_WP=0: off.
-typedef struct { uint64_t lo, hi, used; int state; } TwpSlot;  // state 0 free, 1 read-only, 2 writable (written)
-#define TWP_N 128
+typedef struct { uint64_t lo, hi, used, fault_win; uint16_t faults; int state; } TwpSlot;  // state 0 free, 1 read-only, 2 writable (written)
+typedef struct { uint64_t lo, hi; } TwpRecent;
+// v100b: Unified 1024-slot write-protection pool (v99d saturated 512/512 with ~470 dynamic textures + VBs,
+// causing 305-1,031 MB/2s spillover hashes at only ~10 faults/s; 1024 eliminates spillover with zero fault storm).
+#define TWP_N 1024
+#define TWP_RECENT_N 512
 static TwpSlot twp[TWP_N];
+static TwpRecent twp_recent[TWP_RECENT_N];
+static uint32_t twp_recent_pos;
+static bool twp_ever_armed;
 static atomic_flag twp_spin = ATOMIC_FLAG_INIT;
 static int twp_on = -1;
-static uint64_t twp_faults, twp_clean, twp_written;
+static uint64_t twp_faults, twp_clean, twp_written, twp_demoted;
 static void twp_lock(void) { while (atomic_flag_test_and_set_explicit(&twp_spin, memory_order_acquire)) {} }
 static void twp_unlock(void) { atomic_flag_clear_explicit(&twp_spin, memory_order_release); }
-// (locked) a slot made writable: every read-only slot sharing its pages too, as those pages turn writable with it
-static void twp_open(int i) {
-    if (twp[i].state != 1) return;
-    mprotect((void *)(uintptr_t)twp[i].lo, twp[i].hi - twp[i].lo, PROT_READ | PROT_WRITE);
-    twp[i].state = 2;
-    for (int k = 0; k < TWP_N; k++)
-        if (k != i && twp[k].state == 1 && twp[k].lo < twp[i].hi && twp[k].hi > twp[i].lo) twp_open(k);
+// (locked) a slot made writable: every read-only slot sharing its pages too, as those pages turn writable with it.
+// Iterative (O(1) stack) because twp_open() runs inside the SIGSEGV signal handler.
+static void twp_open(int seed) {
+    if (seed < 0 || seed >= TWP_N || twp[seed].state != 1) return;
+    uint64_t rlo = twp[seed].lo, rhi = twp[seed].hi;
+    twp_recent[twp_recent_pos++ & (TWP_RECENT_N - 1u)] = (TwpRecent){rlo, rhi};
+    mprotect((void *)(uintptr_t)rlo, rhi - rlo, PROT_READ | PROT_WRITE);
+    twp[seed].state = 2;
+    bool expanded = true;
+    while (expanded) {
+        expanded = false;
+        for (int k = 0; k < TWP_N; k++) {
+            if (twp[k].state == 1 && twp[k].lo < rhi && twp[k].hi > rlo) {
+                twp_recent[twp_recent_pos++ & (TWP_RECENT_N - 1u)] = (TwpRecent){twp[k].lo, twp[k].hi};
+                mprotect((void *)(uintptr_t)twp[k].lo, twp[k].hi - twp[k].lo, PROT_READ | PROT_WRITE);
+                twp[k].state = 2;
+                if (twp[k].lo < rlo) rlo = twp[k].lo;
+                if (twp[k].hi > rhi) rhi = twp[k].hi;
+                expanded = true;
+            }
+        }
+    }
 }
-static bool twp_fault(uint64_t a) {
-    if (twp_on <= 0) return false;
+static bool twp_fault(uint64_t a, int si_code, int wnr) {
+    if (si_code != SEGV_ACCERR || wnr == 0) return false;
+    if (twp_on <= 0 && !twp_ever_armed) return false;
     bool ours = false;
     twp_lock();
     for (int i = 0; i < TWP_N; i++)
-        if (twp[i].state == 1 && a >= twp[i].lo && a < twp[i].hi) { twp_open(i); ours = true; }
+        if (twp[i].state == 1 && a >= twp[i].lo && a < twp[i].hi) {
+            if (twp[i].faults < 65535u) twp[i].faults++;
+            twp_open(i);
+            ours = true;
+        }
+    if (!ours) {
+        // Race #1: sibling thread faulted on the same range and just opened it (state 1 -> 2) before we took twp_lock.
+        for (int i = 0; i < TWP_N; i++)
+            if (twp[i].state == 2 && a >= twp[i].lo && a < twp[i].hi) { ours = true; break; }
+    }
+    if (!ours) {
+        // Race #2: render thread released/invalidated/evicted the slot while this thread was in kernel SIGSEGV delivery.
+        for (int i = 0; i < TWP_RECENT_N; i++)
+            if (twp_recent[i].hi > twp_recent[i].lo && a >= twp_recent[i].lo && a < twp_recent[i].hi) {
+                mprotect((void *)(uintptr_t)(a & ~0xFFFull), 4096u, PROT_READ | PROT_WRITE);
+                ours = true;
+                break;
+            }
+    }
     if (ours) twp_faults++;
     twp_unlock();
     return ours;
@@ -539,11 +581,43 @@ static void twp_touch(uint64_t lo, uint64_t hi) {
         if (twp[i].state && twp[i].lo < hi && twp[i].hi > lo) { if (twp[i].state == 1) twp_open(i); }
     twp_unlock();
 }
-// *slot: the caller's (0 none, else index + 1). -1 not tracked (off, full, or mprotect refused); 0 not written since the
-// last call; 1 written (or first seen) - read-only again from now, read it after this
+// Release a WP slot when its owner texture or vertex buffer is destroyed/evicted.
+void plat_tex_wp_release(int *slot, uint64_t addr, uint64_t size) {
+    if (!slot || *slot <= 0) {
+        if (slot && *slot > 0) *slot = 0;
+        return;
+    }
+    int i = *slot - 1;
+    *slot = 0;
+    if (twp_on <= 0 || i < 0 || i >= TWP_N || !size) return;
+    uint64_t lo = addr & ~0xFFFull, hi = (addr + size + 0xFFF) & ~0xFFFull;
+    twp_lock();
+    if (twp[i].state && twp[i].lo == lo && twp[i].hi == hi) {
+        if (twp[i].state == 1) twp_open(i);
+        twp[i].state = 0;
+        twp[i].faults = 0;
+    }
+    twp_unlock();
+}
+// Open and free every WP slot overlapping [lo, hi) when a memory pool is finalized so reused memory starts clean.
+void plat_tex_wp_invalidate_range(uint64_t lo, uint64_t hi) {
+    if (twp_on <= 0 || hi <= lo) return;
+    twp_lock();
+    for (int i = 0; i < TWP_N; i++) {
+        if (twp[i].state && twp[i].lo < hi && twp[i].hi > lo) {
+            if (twp[i].state == 1) twp_open(i);
+            twp[i].state = 0;
+            twp[i].faults = 0;
+        }
+    }
+    twp_unlock();
+}
+// *slot: the caller's (0 none, <0 auto-demoted hot-faulting range, else index + 1).
+// Returns: -1 not tracked (off, demoted, full, or mprotect refused); 0 not written since last call;
+// 1 written (or first seen) - read-only again from now, read/hash memory after this returns.
 int plat_tex_wp_check(int *slot, uint64_t addr, uint64_t size, uint64_t frame) {
     if (twp_on < 0) twp_on = !getenv("LARECOMP_TEX_WP") || atoi(getenv("LARECOMP_TEX_WP")) != 0;
-    if (twp_on <= 0 || !size) return -1;
+    if (twp_on <= 0 || !size || *slot < 0) return -1;
     uint64_t lo = addr & ~0xFFFull, hi = (addr + size + 0xFFF) & ~0xFFFull;
     int i = *slot - 1;
     twp_lock();
@@ -552,18 +626,33 @@ int plat_tex_wp_check(int *slot, uint64_t addr, uint64_t size, uint64_t frame) {
         uint64_t oldest = ~0ull;
         for (int k = 0; k < TWP_N; k++) {
             if (!twp[k].state) { pick = k; break; }
-            if (twp[k].used + 600 < frame && twp[k].used < oldest) oldest = twp[k].used, pick = k;  // (unused 15 s: reused)
+            if (twp[k].used + 240 < frame && twp[k].used < oldest) oldest = twp[k].used, pick = k;  // (unused 8 s: reused)
         }
         if (pick < 0) { twp_unlock(); *slot = 0; return -1; }
         if (twp[pick].state == 1) twp_open(pick);
-        twp[pick] = (TwpSlot){lo, hi, frame, 2};
+        twp[pick] = (TwpSlot){lo, hi, frame, frame, 0, 2};
         i = pick;
         *slot = i + 1;
     }
     twp[i].used = frame;
     if (twp[i].state == 1) { twp_clean++; twp_unlock(); return 0; }
+    // Auto-demote ranges sharing a 4 KB page with hot CPU writes (>12 faults in 60 frames) so we never fault-storm.
+    if (frame > twp[i].fault_win + 60) {
+        twp[i].fault_win = frame;
+        twp[i].faults = 0;
+    } else if (twp[i].faults > 12) {
+        twp[i].state = 0;
+        twp[i].faults = 0;
+        *slot = -1;
+        twp_demoted++;
+        twp_unlock();
+        return -1;
+    }
+    twp_ever_armed = true;
     if (mprotect((void *)(uintptr_t)lo, hi - lo, PROT_READ) != 0) {
         int err = errno;
+        twp_recent[twp_recent_pos++ & (TWP_RECENT_N - 1u)] = (TwpRecent){lo, hi};
+        mprotect((void *)(uintptr_t)lo, hi - lo, PROT_READ | PROT_WRITE);
         twp[i].state = 0;
         *slot = 0;
         static int warned;
@@ -576,14 +665,15 @@ int plat_tex_wp_check(int *slot, uint64_t addr, uint64_t size, uint64_t frame) {
     }
     twp[i].state = 1;
     twp_written++;
-    {   static uint64_t next;  // (every ~20 s: how often the protected textures were skipped / written / faulted)
+    {   static uint64_t next;  // (every ~20 s: how often the protected ranges were skipped / written / faulted)
         if (frame >= next) {
             next = frame + 800;
             int n = 0;
             for (int k = 0; k < TWP_N; k++) n += twp[k].state != 0;
-            fprintf(stderr, "[texwp] %d textures tracked; since last: %llu checks clean, %llu written, %llu faults\n", n,
-                    (unsigned long long)twp_clean, (unsigned long long)twp_written, (unsigned long long)twp_faults);
-            twp_clean = twp_written = twp_faults = 0;
+            fprintf(stderr, "[texwp] %d ranges tracked; since last: %llu checks clean, %llu written, %llu faults, %llu demoted\n", n,
+                    (unsigned long long)twp_clean, (unsigned long long)twp_written, (unsigned long long)twp_faults,
+                    (unsigned long long)twp_demoted);
+            twp_clean = twp_written = twp_faults = twp_demoted = 0;
         }
     }
     twp_unlock();
@@ -901,27 +991,26 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     if (sig == SIGABRT && depth++ > 0) { signal(SIGABRT, SIG_DFL); abort(); }  // (nested: just die)
     uint64_t fa = (uint64_t)(uintptr_t)si->si_addr;
     uint64_t pc = uc->uc_mcontext.pc, lr = uc->uc_mcontext.regs[30];
-    {  // (the fault's ESR, when the kernel gives it: WnR, bit 6)
+    int local_wnr = -1;
+    {  // (the fault's ESR, when the kernel gives it: WnR, bit 6; stack-local so concurrent threads never clobber it)
         extern int g_fault_wnr;
-        g_fault_wnr = -1;
         struct _aarch64_ctx *h = (struct _aarch64_ctx *)(void *)uc->uc_mcontext.__reserved;
         for (int i = 0; i < 64 && h->magic && h->size; i++, h = (struct _aarch64_ctx *)((char *)h + h->size))
-            if (h->magic == ESR_MAGIC) { g_fault_wnr = (int)((((struct esr_context *)h)->esr >> 6) & 1); break; }
+            if (h->magic == ESR_MAGIC) { local_wnr = (int)((((struct esr_context *)h)->esr >> 6) & 1); break; }
+        g_fault_wnr = local_wnr;
     }
     if (rt_fault_watch(fa, pc)) return;  // (debugging watches first: a watched page may be write-tracked too)
     {   // (the null page read: zero, above)
-        extern int g_fault_wnr;
         if (sig == SIGSEGV && pc < 0x10000 && null_call_native(uc, pc)) return;
-        if (sig == SIGSEGV && g_fault_wnr != 1 && null_read(uc, fa, pc)) return;
+        if (sig == SIGSEGV && local_wnr != 1 && null_read(uc, fa, pc)) return;
     }
-    if (sig == SIGSEGV && twp_fault(fa)) return;  // (texture write protection: plat_tex_wp_check)
+    if (sig == SIGSEGV && twp_fault(fa, si->si_code, local_wnr)) return;  // (texture write protection: plat_tex_wp_check)
     if (sig == SIGSEGV && wt_fault(fa)) return;  // (write tracking - whatever the code: mprotect decides, #70)
     if (sig == SIGSEGV) {  // (what the next report needs: the kernel's code, and the page's tracking state)
-        extern int g_fault_wnr;
         uint64_t odd;
         int st = plat_write_tracking_state(fa, &odd);
         fprintf(stderr, "*** SIGSEGV code %d (%s), write %d, page tracking %d, odd write faults %llu\n", si->si_code,
-                si->si_code == SEGV_ACCERR ? "no access" : si->si_code == SEGV_MAPERR ? "not mapped" : "other", g_fault_wnr,
+                si->si_code == SEGV_ACCERR ? "no access" : si->si_code == SEGV_MAPERR ? "not mapped" : "other", local_wnr,
                 st, (unsigned long long)odd);
     }
     char what[32];
@@ -1853,10 +1942,32 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
     extern bool vk_fg_wants_headroom(void);
     bool game_30 = rt_in_cutscene() || __atomic_load_n(&g_present_interval, __ATOMIC_RELAXED) >= 2;
     bool fg_hr = vk_fg_wants_headroom() && !rt_in_cutscene();
+    extern int framepace_thermal_level(void);
+    int cur_tl = framepace_thermal_level();
+    int cur_bt = adpf_therm >= 2 ? read_batt_deci_c() : 0;
+    int cur_hm = adpf_therm >= 2 ? atomic_load_explicit(&g_headroom_milli, memory_order_relaxed) : 0;
+    // v99: Closed-loop thermal-efficient ADPF target for 30.43 fps (Native 30 & 2x FG, 32.87 ms period).
+    // Replaces permanent 23.0 ms overvolt (7.0-10.55 W -> ColorOS Stage 10 14 FPS cliff) with 26.5-28.0 ms cruise
+    // that instantaneously tightens toward 23.0 ms ONLY when actual/EMA work approaches the 32.87 ms deadline.
+    static int fg30_base_us = -1, fg30_auto = -1;
+    static AdpfFm1AutoState fm1_auto_st;
+    if (fg30_base_us < 0) {
+        const char *fe = getenv("LARECOMP_ADPF_FG30_US");
+        fg30_base_us = fe && atoi(fe) > 0 ? atoi(fe) : 0;
+        const char *fa = getenv("LARECOMP_ADPF_FG30_AUTO");
+        fg30_auto = fg30_base_us > 0 ? 0 : (!fa || atoi(fa) != 0);
+    }
+    int eff_fm1_us = fg30_base_us > 0 ? fg30_base_us : (fg_hr ? 23000 : 26500);
+    if (fm == 1 && !rt_in_cutscene() && fg30_auto && slot == 0) {
+        uint64_t crit_ns = work_ns > gpu_ns ? work_ns : gpu_ns;
+        eff_fm1_us = adpf_fm1_auto_target_us(&fm1_auto_st, (float)crit_ns / 1e6f, fg_hr, cur_tl, cur_hm, cur_bt);
+    } else if (fm == 1 && !rt_in_cutscene() && fg30_auto && fm1_auto_st.tgt_us > 0) {
+        eff_fm1_us = fm1_auto_st.tgt_us;
+    }
     if (!target_override_us) {
         extern int vk_between_fps(void);
         uint64_t mode_ns = 0;
-        if (fm == 1) mode_ns = fg_hr ? 23000000ull : 29000000ull;  // v96c: 23 ms ADPF headroom when 2x FG active on 1.2x Surface
+        if (fm == 1) mode_ns = rt_in_cutscene() ? 29500000ull : (uint64_t)eff_fm1_us * 1000ull;
         else if (fm == 3) mode_ns = 50000000ull;
         else if (game_30 && !fg_hr && (fm == 0 || fm == 2 || fm == 4 || fm == 5)) {
             mode_ns = 31000000ull;  // game itself is locked to 30 fps (cutscene / map / inventory / dialogue / Game Over)
@@ -1873,12 +1984,9 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             movie_showing_opening() && !getenv("LARECOMP_MOVIE_FPS"))
             mode_ns = 30000000ull;
 #endif
-        if (target_ns < mode_ns) target_ns = mode_ns;
+        if (fm == 1 && !rt_in_cutscene() && fg30_auto) target_ns = mode_ns;
+        else if (target_ns < mode_ns) target_ns = mode_ns;
     }
-    extern int framepace_thermal_level(void);
-    int cur_tl = framepace_thermal_level();
-    int cur_bt = adpf_therm >= 2 ? read_batt_deci_c() : 0;
-    int cur_hm = adpf_therm >= 2 ? atomic_load_explicit(&g_headroom_milli, memory_order_relaxed) : 0;
     int eff_margin = margin_pct;
     if (adpf_therm) {
         int tl = cur_tl;
@@ -1886,11 +1994,13 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         int bt = cur_bt;
         // Gate headroom inflation on cur_tl >= 1 so noisy headroom=0.85-0.91 at status 0 (cold room, 35.9C batt)
         // never downclocks 40.58 fps into 30/35 fps plateaus.
-        // v95d: In 30 fps mode (fm == 1) when SoC headroom < 0.92 (e.g. battery warmed by fast charging while SoC die
-        // is cool at 57 C), keep ADPF target <= 30.0 ms (~9% headroom inside 32.88 ms grid) instead of 33.33 ms.
-        uint64_t floor_30 = (fg_hr && tl <= 2 && hm < 800 && (bt <= 0 || bt < 410)) ? 23000000ull
-                          : (fg_hr && hm < 880) ? 26000000ull
-                          : (fm == 1 && hm < 920) ? 30000000ull : 33333333ull;
+        // v99: When fg30_auto manages fm==1, honor its closed-loop thermal-safe target directly instead of slamming
+        // a hard 29.5 ms floor; otherwise keep v98e's graded floor_30.
+        uint64_t floor_30 = (fm == 1 && !rt_in_cutscene() && fg30_auto) ? (uint64_t)eff_fm1_us * 1000ull
+                          : (fg_hr && tl <= 2 && hm < 800 && (bt <= 0 || bt < 410)) ? (uint64_t)eff_fm1_us * 1000ull
+                          : (fg_hr && hm < 880) ? 26500000ull
+                          : (fm == 1 && hm < 920) ? 29500000ull
+                          : (fm == 1) ? 31500000ull : 33333333ull;
         if (tl >= 3) {
             eff_margin = 0;
             if (target_ns < floor_30) target_ns = floor_30;
@@ -1899,7 +2009,8 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             if (target_ns < floor_30) target_ns = floor_30;
         } else if (adpf_therm >= 2 && ((tl >= 1 && hm >= 850) || (bt > 0 && bt >= batt_hot_dc))) {
             eff_margin = 0;
-            if (target_ns < 28500000ull) target_ns = 28500000ull;
+            if (fm != 1 && target_ns < 28500000ull) target_ns = 28500000ull;
+            else if (fm == 1 && target_ns < floor_30) target_ns = floor_30;
         } else if (tl == 1 || (adpf_therm >= 2 && (bt > 0 && bt >= batt_warm_dc))) {
             eff_margin = 0;
             uint64_t warm_ns = adpf_therm >= 2 ? 22800000ull : 20000000ull;
@@ -1911,6 +2022,16 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         int tl_cap = (cur_hm >= 920) ? 1
                    : (cur_tl >= 3 || (cur_tl >= 2 && (!fg_hr || cur_hm >= 800)) || (game_30 && !fg_hr) || (fm == 1 && !fg_hr && cur_tl >= 1)) ? 2
                    : (cur_tl >= 1 ? (fg_hr ? 3 : 2) : 4);
+        // v98: In 30 fps mode, guest game loop averages ~2-5 ms (Lookout Landing = 2.29 ms); avoid boosting 3-4 idle
+        // guest worker threads in ADPF unless s_game_ms actually climbs (saves -0.8 to -1.5 W on Cortex-X4 cluster!).
+        if (fm == 1) {
+            static int fm1_extra_cap = 0;
+            if (s_game_ms > 15.0f) fm1_extra_cap = 2;
+            else if (s_game_ms > 11.0f) { if (fm1_extra_cap < 1) fm1_extra_cap = 1; }
+            else if (s_game_ms < 8.0f) fm1_extra_cap = 0;
+            else if (s_game_ms < 12.5f && fm1_extra_cap > 1) fm1_extra_cap = 1;
+            if (tl_cap > fm1_extra_cap) tl_cap = fm1_extra_cap;
+        }
         if (eff_max_extra > tl_cap) eff_max_extra = tl_cap;
     }
     static int last_eff_max = -1;
@@ -2026,7 +2147,9 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             if (r != 0) { s_errors++; s_last_error = r; }
             target[0] = target_ns;
         }
-        if (slot == 0 && (!getenv("LARECOMP_THERMAL_UCLAMP_MAX") || atoi(getenv("LARECOMP_THERMAL_UCLAMP_MAX")) != 0)) {
+        static int uclamp_env = -1;
+        if (uclamp_env < 0) { const char *e = getenv("LARECOMP_THERMAL_UCLAMP_MAX"); uclamp_env = (!e || atoi(e) != 0) ? 1 : 0; }
+        if (slot == 0 && uclamp_env) {
             static int last_umax = 1024;
             int want_umax = cur_tl >= 3 ? 600 : (cur_tl == 2 ? 720 : 1024);
             if (want_umax != last_umax && !atomic_load_explicit(&g_uclamp_max_denied, memory_order_acquire)) {
@@ -2036,10 +2159,12 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
                 if (s_render_tid > 0) apply_uclamp_max(s_render_tid, want_umax, "render", &ur_log);
             }
         }
-        uint64_t cap_pct = cur_tl >= 3 ? 106ull : (cur_tl == 2 ? 108ull : (cur_tl == 1 ? 112ull : 120ull));
-        // v95d: When a frame actually misses 30 fps (work_ns > 36 ms, e.g. 66 ms under 622 MHz DVFS), do not hide the
-        // slowdown behind 106% cap — report up to 165% so ADPF boosts Cortex-X4 back up to sustain 30.4 fps.
-        if (work_ns > 36000000ull && cap_pct < 165ull) cap_pct = 165ull;
+        // v100c: Anti-Stage-10 cap_pct: never blast 165% ADPF overrun at hot tl==2 (cur_bt>=400 / hm>=650), which
+        // spiked SKIN to 45.35 C and tripped ColorOS horae Stage 10's 2.6 W / 15 FPS wall in v100b!
+        uint64_t cap_pct = cur_tl >= 3 ? 105ull : (cur_tl == 2 ? 110ull : (cur_tl == 1 ? 116ull : 122ull));
+        if (cur_tl <= 1 && work_ns > 36000000ull && cap_pct < 145ull) cap_pct = 145ull;
+        else if (cur_tl == 2 && cur_hm < 650 && (cur_bt <= 0 || cur_bt < 400) && work_ns > 36000000ull && cap_pct < 125ull) cap_pct = 125ull;
+        else if (cur_tl >= 3 && work_ns > 42000000ull && cap_pct < 112ull) cap_pct = 112ull;
         if (gpu_ns && wd) {
             int64_t now = (int64_t)plat_now_ns(), cpu = (int64_t)(work_ns ? work_ns : 1), gpu = (int64_t)gpu_ns;
             if (target_ns > 0) {

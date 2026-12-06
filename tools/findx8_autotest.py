@@ -618,6 +618,12 @@ def cmd_host(args: argparse.Namespace) -> int:
             "test_writeback_policy", ["tools/test_writeback_policy.c"], [],
             ["-O2", "-I", str(REPO_ROOT / "runtime")], [], [], tmp, strict=strict,
         ))
+        results.append(_run_c_host_test(
+            "test_v98_algorithms", ["tools/test_v98_algorithms.c"], [],
+            ["-O2", "-Wall", "-Wextra", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+             "-I", str(REPO_ROOT / "runtime")],
+            ["-fsanitize=address,undefined"], [], tmp, strict=strict,
+        ))
         results.append(_run_py_host_test(
             "test_shader_dispatch.py",
             ["tools/test_shader_dispatch.py", "tests/test_shader_dispatch.py"],

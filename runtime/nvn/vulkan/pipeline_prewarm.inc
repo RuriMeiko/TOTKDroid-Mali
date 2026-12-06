@@ -390,8 +390,7 @@ static void prewarm_tick(void) {
             memset(&k, 0, sizeof k);
             memcpy(&k.color, rec->baked, PW_BAKED_SIZE);
             k.prog = pr;
-            uint64_t ph = hash_words(0xcbf29ce484222325ull, &k, sizeof k);
-            if (!ph) ph = 1;
+            uint64_t ph = pipe_cache_hash(&k);
             if (pw_cache_find(&pipe_cache, ph)) {
                 pw_attempted[idx] = 1;
                 continue;
