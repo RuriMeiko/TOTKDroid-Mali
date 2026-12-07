@@ -1426,12 +1426,12 @@ static int fix_viewinfo_proj(Cpu *c) {
             cand.near_v = near_v;
             cand.far_v = far_v;
             cand.valid = 1u;
-            if (fg_cam_validate(&cand)) {
+            if (fg_cam_validate(&cand) && fg_cam_is_gameplay_aspect(&cand)) {
                 extern uint64_t renderer_present_count(void);
                 uint64_t cur = renderer_present_count();
                 pthread_mutex_lock(&g_fg_cam_mu);
                 FgCamSlot *slot = &g_fg_cam_tab[cur & 15u];
-                if (slot->frame != cur || cand.far_v >= slot->cam.far_v) {
+                if (slot->frame != cur || cand.far_v > slot->cam.far_v) {
                     slot->frame = cur;
                     slot->cam = cand;
                 }

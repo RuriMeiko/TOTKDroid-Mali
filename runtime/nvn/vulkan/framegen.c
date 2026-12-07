@@ -1038,7 +1038,12 @@ static const char k_me_engine_bidir_frag_src[] =
     "  }\n"
     "  vec2 u_dst = uv + sgn * best_v;\n"
     "  if (any(lessThan(u_dst, vec2(0.001))) || any(greaterThan(u_dst, vec2(0.999)))) {\n"
-    "    return vec4(best_v.x, best_v.y, min(best_c, 0.03), clamp(log2(max(best_z, 0.0625)), -4.0, 16.0));\n"
+    "    if (length(best_v) <= 0.22 && best_z >= 0.35) {\n"
+    "      return vec4(best_v.x, best_v.y, min(best_c, 0.03), clamp(log2(max(best_z, 0.0625)), -4.0, 16.0));\n"
+    "    }\n"
+    "    best_v = clamp(best_v, vec2(-0.18), vec2(0.18));\n"
+    "    best_c = 0.25;\n"
+    "    u_dst = clamp(uv + sgn * best_v, vec2(0.001), vec2(0.999));\n"
     "  }\n"
     "  float d_dst = fwd ? textureLod(t_d1, u_dst, 0.0).r : textureLod(t_d0, u_dst, 0.0).r;\n"
     "  float z_dst_act = linear_z(d_dst, dst_rz, dst_nf);\n"
@@ -1380,10 +1385,10 @@ static const char k_npu_pack_comp_src[] =
     "    vec4 vp = vec4((ndc.x + U.curr_unproj.z) * Z * U.curr_unproj.x,\n"
     "                   (ndc.y + U.curr_unproj.w) * Z * U.curr_unproj.y, -Z, 1.0);\n"
     "    float cw = dot(U.c2p[3], vp);\n"
-    "    if (cw > 1e-4) {\n"
+    "    if (cw > 1e-4 && Z >= 0.35) {\n"
     "      float iw = 1.0 / cw;\n"
     "      vec2 u_prev = vec2(dot(U.c2p[0], vp) * iw * 0.5 + 0.5, 0.5 - dot(U.c2p[1], vp) * iw * 0.5);\n"
-    "      if (all(greaterThanEqual(u_prev, vec2(0.0))) && all(lessThanEqual(u_prev, vec2(1.0)))) {\n"
+    "      if (length(u_prev - uv) <= 0.22 && all(greaterThanEqual(u_prev, vec2(0.0))) && all(lessThanEqual(u_prev, vec2(1.0)))) {\n"
     "        p = clamp(textureLod(t_prev, u_prev, 0.0).rgb, 0.0, 1.0);\n"
     "      } else {\n"
     "        p = c;\n"
@@ -2940,7 +2945,14 @@ bool vk_fg_upscale_scene_npu(TexBackend *src, VkImageView src_view, TexBackend *
     VkPipeline pipe = npu_upscale_pipe_for(dst->format);
     if (!pipe) return false;
 
-    bool npu_avail = ensure_npu_ready();
+    // v103: Do NOT run the heavy 147K-param NpuJointNet v2 optical-flow network when LSFG is OFF
+    // (unless explicitly requested via LARECOMP_NPU_SR_NET=1 or LARECOMP_NPU_SR=1). When LSFG is OFF,
+    // k_npu_upscale_hdr_frag_src runs pure 10-bit HDR 12-tap edge-directed Lanczos2 on Mali-G925 with
+    // 0 NPU power, 0 extra l2s pass, and 0 extra sync-fd submit; when LSFG is ON, it shares N.npu_f1 for free!
+    static int sr_net_env = -1;
+    if (sr_net_env < 0) sr_net_env = env_int("LARECOMP_NPU_SR_NET", 0) != 0 ? 1 : 0;
+    bool want_npu = use_npu_for_kick() || npu_sr_standalone_on() || (sr_net_env != 0);
+    bool npu_avail = want_npu && ensure_npu_ready();
     VkCommandBuffer cb = vk_cmd();
     if (npu_avail) {
         fg_poll_and_unpack_npu(cb, frame_id);

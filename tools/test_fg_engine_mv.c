@@ -262,12 +262,45 @@ static int test_npu_v2_weights_and_forward(void) {
     return 0;
 }
 
+static int test_scene_depth_and_aspect_guards(void) {
+    // 1) Gameplay 16:9 / 20:9 cameras accepted; square cubemap / reflection cameras rejected!
+    FgCameraMat wide = make_cam(0, 0, 0, 0, 0, 50.0 * M_PI / 180.0, 2760.0 / 1256.0, 0.1f, 25000.0f, 0, 0);
+    FgCameraMat hd16 = make_cam(0, 0, 0, 0, 0, 50.0 * M_PI / 180.0, 16.0 / 9.0, 0.1f, 25000.0f, 0, 0);
+    FgCameraMat cube = make_cam(0, 0, 0, 0, 0, 90.0 * M_PI / 180.0, 1.0, 0.1f, 25000.0f, 0, 0);
+    CHECK(fg_cam_is_gameplay_aspect(&wide), "20:9 camera rejected");
+    CHECK(fg_cam_is_gameplay_aspect(&hd16), "16:9 camera rejected");
+    CHECK(!fg_cam_is_gameplay_aspect(&cube), "square cubemap camera accepted");
+
+    // 2) TOTK scene depth selection: 2400x1120 D32_SFLOAT RevZ G-buffer MUST NOT be overwritten by
+    //    1200x560 ncolor=8 D24S8 lighting stencil pass or 2400x1120 ncolor=1 D24S8 pass!
+    CHECK(fg_should_select_scene_depth(false, 0, 0, false, false, 2400, 1120, true, true, 6),
+          "main G-buffer D32_SFLOAT RevZ rejected");
+    CHECK(!fg_should_select_scene_depth(true, 2400, 1120, true, true, 1200, 560, false, false, 8),
+          "half-res D24S8 lighting stencil overwrote G-buffer D32!");
+    CHECK(!fg_should_select_scene_depth(true, 2400, 1120, true, true, 1200, 560, true, true, 3),
+          "half-res D32 overwrote full-res G-buffer D32!");
+    CHECK(!fg_should_select_scene_depth(true, 2400, 1120, true, true, 2400, 1120, false, false, 1),
+          "full-res D24S8 overwrote full-res G-buffer D32!");
+    CHECK(!fg_should_select_scene_depth(true, 2400, 1120, true, true, 2400, 1120, true, false, 1),
+          "non-RevZ D32 overwrote RevZ D32 of same resolution!");
+    CHECK(fg_should_select_scene_depth(true, 2400, 1120, true, true, 2400, 1120, true, true, 1),
+          "same-res RevZ D32 forward pass rejected");
+    // Half-res D24S8 alone on a fresh frame MUST also be rejected
+    CHECK(!fg_should_select_scene_depth(false, 0, 0, false, false, 1200, 560, false, false, 8),
+          "half-res D24S8 accepted on fresh frame!");
+    // Cubemap 192x192 / 64x64 rejected
+    CHECK(!fg_should_select_scene_depth(false, 0, 0, false, false, 192, 192, true, true, 1),
+          "tiny cubemap depth accepted!");
+    return 0;
+}
+
 int main(void) {
     if (test_cam_validation_and_large_world()) return 1;
     if (test_fwd_bwd_symmetry_and_revz()) return 1;
     if (test_cut_detection()) return 1;
     if (test_depth_disocclusion_logic()) return 1;
+    if (test_scene_depth_and_aspect_guards()) return 1;
     if (test_npu_v2_weights_and_forward()) return 1;
-    printf("[test_fg_engine_mv] ALL PASS (FP64 M_rel, RevZ/StdZ symmetry, cuts, disocclusion, NpuJointNet v2)\n");
+    printf("[test_fg_engine_mv] ALL PASS (FP64 M_rel, RevZ/StdZ symmetry, cuts, disocclusion, depth/aspect guards, NpuJointNet v2)\n");
     return 0;
 }

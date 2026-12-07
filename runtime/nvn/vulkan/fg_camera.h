@@ -83,6 +83,41 @@ static inline bool fg_cam_validate(const FgCameraMat *c) {
     return isfinite(max_err) && max_err < 2e-2;
 }
 
+// Rejects square cubemap / shadow / reflection ViewInfos (P11 / P00 ~ 1.0) so they never overwrite
+// the 16:9 / 20:9 main gameplay camera (P11 / P00 ~ 1.78..2.22).
+static inline bool fg_cam_is_gameplay_aspect(const FgCameraMat *c) {
+    if (!c) return false;
+    float p00 = fabsf(c->proj[0]);
+    float p11 = fabsf(c->proj[5]);
+    return p00 > 1e-4f && p11 > p00 * 1.25f;
+}
+
+// Selects the true full-res main-scene D32_SFLOAT depth buffer for Engine-MV FrameGen.
+// Prevents TOTK's half-res D24S8 lighting stencil pass (800x448 ncolor=8 fmt=0x32) from overwriting
+// the 1600x896 D32_SFLOAT G-buffer depth (which caused revz=0/0 and light-tile teleport blocks in caves!).
+static inline bool fg_should_select_scene_depth(
+    bool cur_valid_same_frame,
+    uint32_t cur_w, uint32_t cur_h, bool cur_is_d32, bool cur_is_revz,
+    uint32_t cand_w, uint32_t cand_h, bool cand_is_d32, bool cand_is_revz,
+    int cand_ncolor) {
+    if (cand_w < 640u || cand_h < 360u) return false;
+    if (!cand_is_d32) {
+        if (cur_valid_same_frame && cur_is_d32) return false;
+        if (cand_ncolor < 3 || cand_w < 1280u || cand_h < 720u) return false;
+    } else {
+        if (cand_ncolor < 3 && (cand_w < 1280u || cand_h < 720u)) return false;
+    }
+    if (!cur_valid_same_frame) return true;
+    if (cand_is_d32 && !cur_is_d32) return true;
+    uint64_t cur_area = (uint64_t)cur_w * (uint64_t)cur_h;
+    uint64_t cand_area = (uint64_t)cand_w * (uint64_t)cand_h;
+    if (cand_area < cur_area) return false;
+    if (cand_area > cur_area) return true;
+    if (cand_is_revz && !cur_is_revz) return true;
+    if (!cand_is_revz && cur_is_revz) return false;
+    return true;
+}
+
 static inline void fg_mul_proj_rel_f64(const float proj[16], const double rel[16], float out_row_major[16]) {
     for (int r = 0; r < 4; r++) {
         for (int c = 0; c < 4; c++) {

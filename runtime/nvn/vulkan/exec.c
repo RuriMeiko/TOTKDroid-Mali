@@ -37,6 +37,7 @@
 #include "render_policy.h"
 #include "ui_font_snap_policy.h"
 #include "upsample_policy.h"
+#include "fg_camera.h"
 #include "vk.h"
 #if defined(__has_include)
 #if __has_include("mw_translator_id.h")
@@ -4220,17 +4221,20 @@ static void pass_dirty_record_current(const VkRenderingAttachmentInfo ca[8], boo
 static TexBackend *g_fg_scene_depth;
 static uint64_t g_fg_scene_depth_frame = UINT64_MAX;
 static bool g_fg_scene_depth_revz;
+static bool g_fg_scene_depth_is_d32;
 void vk_exec_fg_on_tex_destroy(const TexBackend *b) {
     if (b && g_fg_scene_depth == b) {
         g_fg_scene_depth = NULL;
         g_fg_scene_depth_frame = UINT64_MAX;
         g_fg_scene_depth_revz = false;
+        g_fg_scene_depth_is_d32 = false;
     }
 }
 RT_ON_RESET(fg_scene_depth_reset) {
     g_fg_scene_depth = NULL;
     g_fg_scene_depth_frame = UINT64_MAX;
     g_fg_scene_depth_revz = false;
+    g_fg_scene_depth_is_d32 = false;
 }
 #endif
 static void begin_pass_load_dont_care(const CmdRec *q, uint32_t pass_ncolor, VkRenderingAttachmentInfo ca[8],
@@ -4574,12 +4578,24 @@ static void begin_pass(void) {
             if (b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) { da = a; has_d = true; pass_depth = b->format; }
             if (b->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) { sa = a; has_s = true; pass_stencil = b->format; }
 #ifdef __ANDROID__
-            if (has_d && b->image && st.rt.ncolor >= 3 && st.rt.color[0] &&
-                vk_texture_scale_group(st.rt.color[0]) == RS_SCENE &&
-                b->width >= 640u && b->height >= 360u) {
-                g_fg_scene_depth = b;
-                g_fg_scene_depth_frame = renderer_present_count();
-                g_fg_scene_depth_revz = revz_tex_is_revz(st.rt.depth);
+            if (has_d && b->image && st.rt.color[0] &&
+                vk_texture_scale_group(st.rt.color[0]) == RS_SCENE) {
+                uint64_t f_now = renderer_present_count();
+                bool cur_same = (g_fg_scene_depth != NULL && g_fg_scene_depth->image != VK_NULL_HANDLE &&
+                                 g_fg_scene_depth_frame == f_now);
+                bool cand_d32 = (b->format == VK_FORMAT_D32_SFLOAT);
+                bool cand_revz = revz_tex_is_revz(st.rt.depth);
+                if (fg_should_select_scene_depth(cur_same,
+                                                 cur_same ? g_fg_scene_depth->width : 0u,
+                                                 cur_same ? g_fg_scene_depth->height : 0u,
+                                                 cur_same && g_fg_scene_depth_is_d32, g_fg_scene_depth_revz,
+                                                 b->width, b->height, cand_d32, cand_revz,
+                                                 st.rt.ncolor)) {
+                    g_fg_scene_depth = b;
+                    g_fg_scene_depth_frame = f_now;
+                    g_fg_scene_depth_revz = cand_revz;
+                    g_fg_scene_depth_is_d32 = cand_d32;
+                }
             }
 #endif
             uint32_t lv = st.rt.has_dview && (st.rt.dview.setmask & 1) ? st.rt.dview.base_level : 0;

@@ -34,16 +34,26 @@ static inline int adpf_fm1_auto_target_us(AdpfFm1AutoState *st, float cur_ms, bo
     //   -> 59.11/59.85 p50 FG across all 7 zones while staying status 0 (BAT 34.2->37.5 C, SKIN <= 44.25 C).
     // - warm (tl==2 || bt>=390): v100c_fg60_novid proved 26.5/27.5 ms cruise + 24.5 ms attack holds SKIN <= 44.66 C
     //   (BAT +0.2 C, 29.47/30.25 p50 fps) even while AC charging; nudging warm to 23.5 ms (v100d) crossed 45.18 C Stage 10.
-    // - hot (tl>=3 || hm>=750 || bt>=405): 27.5/28.5 ms cruise + 25.5 ms floor guarantees zero thermal runaway.
-    bool is_hot  = (tl >= 3 || hm >= 750 || (bt > 0 && bt >= 405));
-    bool is_warm = !is_hot && (tl == 2 || (bt > 0 && bt >= 390));
-    int cruise_us = is_hot  ? (fg_hr ? 27500 : 28500)
-                  : is_warm ? (fg_hr ? 26500 : 27500)
-                            : (fg_hr ? 25000 : 25500);
-    int attack_us = is_hot ? 25500 : (is_warm ? 24500 : 23000);
-    float spike_ms   = is_hot ? 29.0f : (is_warm ? 28.5f : 27.5f);
-    float ramp_lo_ms = is_hot ? 25.0f : (is_warm ? 24.5f : 23.5f);
-    float ramp_hi_ms = is_hot ? 28.0f : (is_warm ? 27.5f : 26.0f);
+    // - hot (tl>=3 || hm>=750 || bt>=405): 27.5/29.5 ms cruise + 25.5/26.5 ms floor guarantees zero thermal runaway.
+    // v103: Native 30 (!fg_hr, LSFG OFF) has ~2.5 ms more slack inside 32.87 ms than 2x FG; giving it cooler cruise/attack
+    // targets and earlier warm transition (bt>=380) prevents 1.20x Native 30 from slowly climbing into horae Stage 10 (12 FPS).
+    bool is_hot  = (tl >= 3 || hm >= 750 || (bt > 0 && bt >= (fg_hr ? 405 : 400)));
+    bool is_warm = !is_hot && (tl == 2 || (bt > 0 && bt >= (fg_hr ? 390 : 380)));
+    int cruise_us = fg_hr
+                  ? (is_hot ? 27500 : (is_warm ? 26500 : 25000))
+                  : (is_hot ? 29500 : (is_warm ? 28500 : 27000));
+    int attack_us = fg_hr
+                  ? (is_hot ? 25500 : (is_warm ? 24500 : 23000))
+                  : (is_hot ? 26500 : (is_warm ? 25500 : 24500));
+    float spike_ms   = fg_hr
+                     ? (is_hot ? 29.0f : (is_warm ? 28.5f : 27.5f))
+                     : (is_hot ? 30.0f : (is_warm ? 29.5f : 29.0f));
+    float ramp_lo_ms = fg_hr
+                     ? (is_hot ? 25.0f : (is_warm ? 24.5f : 23.5f))
+                     : (is_hot ? 26.5f : (is_warm ? 26.0f : 25.0f));
+    float ramp_hi_ms = fg_hr
+                     ? (is_hot ? 28.0f : (is_warm ? 27.5f : 26.0f))
+                     : (is_hot ? 29.0f : (is_warm ? 28.5f : 27.5f));
 
     int want_us = cruise_us;
     if (cur_ms >= spike_ms || st->ema_ms >= ramp_hi_ms) {

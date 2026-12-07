@@ -942,16 +942,16 @@ static int test_v99_adpf_fm1_auto(void) {
     t = adpf_fm1_auto_target_us(&sc, 28.0f, true, 1, 350, 375);
     CHECK(t == 23000);
 
-    // (g) Native 30 (!fg_hr): cool cruise 25,500 us, warm cruise 27,500 us, hot cruise 28,500 us, cool spike 23,000 us
+    // (g) Native 30 (!fg_hr, v103 cooler targets): cool cruise 27,000 us (bt<380), warm cruise 28,500 us (bt>=380), hot 29,500 us
     AdpfFm1AutoState sn = {0};
     for (int f = 0; f < 20; f++) t = adpf_fm1_auto_target_us(&sn, 18.0f, false, 0, 350, 375);
-    CHECK(t == 25500);
-    t = adpf_fm1_auto_target_us(&sn, 28.0f, false, 1, 450, 385);
-    CHECK(t == 23000);
-    for (int f = 0; f < 200; f++) t = adpf_fm1_auto_target_us(&sn, 18.0f, false, 2, 500, 398);
-    CHECK(t == 27500);
-    for (int f = 0; f < 200; f++) t = adpf_fm1_auto_target_us(&sn, 18.0f, false, 3, 820, 408);
+    CHECK(t == 27000);
+    t = adpf_fm1_auto_target_us(&sn, 29.5f, false, 1, 450, 375);
+    CHECK(t == 24500);
+    for (int f = 0; f < 200; f++) t = adpf_fm1_auto_target_us(&sn, 18.0f, false, 1, 450, 385);
     CHECK(t == 28500);
+    for (int f = 0; f < 200; f++) t = adpf_fm1_auto_target_us(&sn, 18.0f, false, 3, 820, 405);
+    CHECK(t == 29500);
     return 0;
 }
 
