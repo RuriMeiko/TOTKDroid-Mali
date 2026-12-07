@@ -80,6 +80,20 @@ static bool engine_mv_enabled(void) {
     if (v < 0) v = env_int("LARECOMP_FG_ENGINE_MV", 1) != 0 ? 1 : 0;
     return v != 0;
 }
+static bool depth_hr_enabled(void) {
+    static int v = -1;
+    if (v < 0) v = env_int("LARECOMP_FG_DEPTH_HR", 1) != 0 ? 1 : 0;
+    return v != 0;
+}
+static int depth_hr_div(void) {
+    static int v = -1;
+    if (v < 0) {
+        v = env_int("LARECOMP_FG_DEPTH_HR_DIV", 1);
+        if (v < 1) v = 1;
+        if (v > 2) v = 2;
+    }
+    return v;
+}
 static int fg_cam_lag(void) {
     static int v = -999;
     if (v == -999) {
@@ -180,10 +194,11 @@ static struct {
     VkFormat synth_sc_fmt;
     struct {
         bool ready;
-        VkImageView v_prev, v_curr, v_fin, v_clean_out, v_n0, v_n1, v_mv;
+        VkImageView v_prev, v_curr, v_fin, v_clean_out, v_n0, v_n1, v_mv, v_d0, v_d1;
         float ts, sr_str;
         int hud_mode;
         bool has_npu;
+        bool use_eng_depth;
     } direct_gen;
 
     // v96b/v96e fallback 2-level anti-aliased 20:9 pyramid (320x144 -> 80x36) + 3-stage PatchMatch ME (120x54)
@@ -206,10 +221,13 @@ static struct {
     FgImg mv_bwd[4];      // 120x54 RGBA16F fallback Stage A2
     FgImg mv_img[4];      // 120x54 RGBA16F fallback Stage B
 
-    // v101 True Engine Camera MV + Metric Depth Disocclusion (240x108 RG32F depth -> 160x72 hybrid ME + resolve)
+    // v101/v104 True Engine Camera MV + Full-Res Metric Depth Disocclusion
     VkDescriptorSetLayout depth_snap_dsl;
     VkPipelineLayout depth_snap_pl;
     VkPipeline depth_snap_pipe;
+    VkDescriptorSetLayout depth_hr_dsl;
+    VkPipelineLayout depth_hr_pl;
+    VkPipeline depth_hr_pipe;
     VkDescriptorSetLayout me_eng_bidir_dsl;
     VkPipelineLayout me_eng_bidir_pl;
     VkPipeline me_eng_bidir_pipe;
@@ -217,7 +235,9 @@ static struct {
     VkPipelineLayout me_eng_res_pl;
     VkPipeline me_eng_res_pipe;
     FgImg depth_grid[4];     // 240x108 RG32F (.r = exact center hw depth, .g = closest 5-tap hw depth)
+    FgImg depth_hr[4];       // v104 Full/half-res R16F metric log2(Z_m) for 1-pixel silhouette & disocclusion synth!
     uint64_t depth_frame[4];
+    uint64_t depth_hr_frame[4];
     bool depth_revz[4];
     FgImg mv_eng_fwd[4];     // 160x72 RGBA16F (v01.xy, sad01, log2_z_m)
     FgImg mv_eng_bwd[4];     // 160x72 RGBA16F (v10.xy, sad10, log2_z_m)
@@ -458,6 +478,21 @@ static const char k_depth_snap_frag_src[] =
     "  float d_near = (pc.a.z > 0.5) ? max(d0, max(max(d1, d2), max(d3, d4)))\n"
     "                                : min(d0, min(min(d1, d2), min(d3, d4)));\n"
     "  o = vec2(d0, d_near);\n"
+    "}\n";
+
+// v104 High-Res Metric log2(Z_m) Depth Snapshot (R16_SFLOAT, 1-tap point texelFetch -> 0 edge dilation/smear).
+// Precomputes metric log2(Z_m) once per game frame so k_npu_synth_frag_src resolves silhouettes & disocclusions at 1 game pixel!
+static const char k_depth_hr_snap_frag_src[] =
+    "#version 450\n"
+    "layout(set = 0, binding = 0) uniform sampler2D t_depth;\n"
+    "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
+    "layout(location = 0) out mediump float o;\n"
+    "void main() {\n"
+    "  ivec2 ip = min(ivec2(gl_FragCoord.xy) * int(pc.b.y + 0.5), ivec2(pc.b.zw));\n"
+    "  float d_hw = texelFetch(t_depth, ip, 0).r;\n"
+    "  float d_rev = clamp(pc.b.x > 0.5 ? d_hw : (1.0 - d_hw), 0.0, 1.0);\n"
+    "  float z = pc.a.z / max(d_rev * pc.a.w + pc.a.x, 1e-6);\n"
+    "  o = clamp(log2(max(z, 0.0625)), -4.0, 16.0);\n"
     "}\n";
 
 // v95b One-time 480x270 MRT unpack from foreign AHB SSBO -> 4-way AFBC RGBA16F hardware textures.
@@ -1188,28 +1223,30 @@ static const char k_me_engine_resolve_frag_src[] =
     "  return s * (1.0 / 6.0) + gs * 0.0875 * lsc;\n"
     "}\n"
     "mediump float cand_score(vec2 uv, vec2 v, float t, float z_bg, mediump float bound,\n"
-    "                         out mediump float raw_s, out mediump float fb_out, out mediump float dz_out) {\n"
+    "                         out mediump float raw_s, out mediump float fb_out, out mediump float dz_out, out float z_out) {\n"
     "  raw_s = mid_sad_l0(uv, v, t, bound + 0.025);\n"
-    "  if (raw_s >= bound + 0.025) { fb_out = 1.0; dz_out = 4.0; return 1e4; }\n"
+    "  if (raw_s >= bound + 0.025) { fb_out = 1.0; dz_out = 4.0; z_out = z_bg; return 1e4; }\n"
     "  vec4 tf = textureLod(t_fwd, clamp(uv - t * v, 0.0, 1.0), 0.0);\n"
     "  vec4 tb = textureLod(t_bwd, clamp(uv + (1.0 - t) * v, 0.0, 1.0), 0.0);\n"
     "  fb_out = length(tf.xy - tb.xy) + 0.5 * (length(tf.xy - v) + length(tb.xy - v));\n"
     "  dz_out = abs(tf.w - tb.w);\n"
     "  float z_min = min(tf.w, tb.w);\n"
+    "  z_out = (dz_out < 0.35) ? (0.5 * (tf.w + tb.w)) : z_min;\n"
     "  // Z-buffer priority: consistent closer foreground wins cleanly over background behind it!\n"
     "  mediump float fg_bonus = (z_min < z_bg - 0.25 && dz_out < 0.20 && fb_out < 0.012) ? 0.022 : 0.0;\n"
     "  return raw_s + 0.28 * min(fb_out, 0.20) + 0.12 * min(dz_out, 1.5) - fg_bonus;\n"
     "}\n"
     "void main() {\n"
+    "  bool emit_z = pc.a.w > 0.5;\n"
     "  if (U.meta.w > 0.5) {\n"
-    "    o = vec4(0.0, 0.0, 1.0, 0.0);\n"
+    "    o = emit_z ? vec4(0.0, 0.0, 0.0, -1.0) : vec4(0.0, 0.0, 1.0, 0.0);\n"
     "    return;\n"
     "  }\n"
     "  vec2 uv = gl_FragCoord.xy / kOutDim;\n"
     "  float t = pc.a.x;\n"
     "  vec4 c_f = textureLod(t_fwd, uv, 0.0);\n"
     "  vec4 c_b = textureLod(t_bwd, uv, 0.0);\n"
-    "  // Local 3x3 neighborhood analysis: true local background MV + coherent foreground neighbor + Mosaic-Proof stats\n"
+    "  // Local 3x3 neighborhood analysis: true local background MV + coherent foreground neighbor + same-depth Mosaic-Proof stats\n"
     "  vec2 v_bg = (c_f.w >= c_b.w) ? c_f.xy : c_b.xy;\n"
     "  float z_bg = max(c_f.w, c_b.w);\n"
     "  bool have_clean_bg = (c_f.z < 0.06 || c_b.z < 0.06);\n"
@@ -1217,26 +1254,27 @@ static const char k_me_engine_resolve_frag_src[] =
     "  float best_coh_fb = 1e4;\n"
     "  mediump float flow_spread = 0.0;\n"
     "  mediump float nb_bad = 0.0;\n"
+    "  mediump float nb_cnt = 0.0;\n"
     "  vec2 fl1 = c_b.xy, fr1 = c_b.xy, fu1 = c_b.xy, fd1 = c_b.xy;\n"
     "  for (int dy = -1; dy <= 1; dy++) {\n"
     "    for (int dx = -1; dx <= 1; dx++) {\n"
     "      vec2 suv = clamp(uv + vec2(float(dx), float(dy)) * kMvInv, 0.0, 1.0);\n"
     "      vec4 tf = textureLod(t_fwd, suv, 0.0);\n"
     "      vec4 tb = textureLod(t_bwd, suv, 0.0);\n"
-    "      if (dx == -1 && dy == 0) fl1 = tb.xy;\n"
-    "      else if (dx == 1 && dy == 0) fr1 = tb.xy;\n"
-    "      else if (dx == 0 && dy == -1) fu1 = tb.xy;\n"
-    "      else if (dx == 0 && dy == 1) fd1 = tb.xy;\n"
-    "      // Only measure flow spread & FB error within same depth layer so depth edges stay razor-sharp!\n"
+    "      // v104: Measure flow spread, divergence & FB error STRICTLY within same depth layer so silhouettes stay trust=1.0!\n"
     "      if (abs(tb.w - c_b.w) < 0.35) {\n"
+    "        if (dx == -1 && dy == 0) fl1 = tb.xy;\n"
+    "        else if (dx == 1 && dy == 0) fr1 = tb.xy;\n"
+    "        else if (dx == 0 && dy == -1) fu1 = tb.xy;\n"
+    "        else if (dx == 0 && dy == 1) fd1 = tb.xy;\n"
     "        flow_spread = max(flow_spread, length(tb.xy - c_b.xy));\n"
-    "      }\n"
-    "      vec2 opp = textureLod(t_fwd, clamp(suv - tb.xy, 0.0, 1.0), 0.0).xy;\n"
-    "      float fb_n = length(tb.xy - opp);\n"
-    "      if (fb_n > 0.015) nb_bad += 1.0;\n"
-    "      // Coherent same-depth neighbor candidate (replaces full-screen PatchMatch propagation on dynamic limbs!)\n"
-    "      if (abs(tb.w - c_b.w) < 0.30 && fb_n < best_coh_fb && tb.z < 0.08) {\n"
-    "        best_coh_fb = fb_n; v_coh = tb.xy;\n"
+    "        vec2 opp = textureLod(t_fwd, clamp(suv - tb.xy, 0.0, 1.0), 0.0).xy;\n"
+    "        float fb_n = length(tb.xy - opp);\n"
+    "        nb_cnt += 1.0;\n"
+    "        if (fb_n > 0.015) nb_bad += 1.0;\n"
+    "        if (abs(tb.w - c_b.w) < 0.30 && fb_n < best_coh_fb && tb.z < 0.08) {\n"
+    "          best_coh_fb = fb_n; v_coh = tb.xy;\n"
+    "        }\n"
     "      }\n"
     "      // Strict local background (clean photometric match only!)\n"
     "      if (tf.w > z_bg && tf.z < 0.06) { z_bg = tf.w; v_bg = tf.xy; have_clean_bg = true; }\n"
@@ -1253,22 +1291,23 @@ static const char k_me_engine_resolve_frag_src[] =
     "  }\n"
     "  mediump float div_signed = abs((fr1.x - fl1.x) + (fd1.y - fu1.y));\n"
     "  mediump float best_raw = 1e4, best_fb = 1.0, best_dz = 4.0;\n"
+    "  float best_z = c_b.w;\n"
     "  vec2 best_v = c_b.xy;\n"
-    "  mediump float best_sc = cand_score(uv, best_v, t, z_bg, 1e4, best_raw, best_fb, best_dz);\n"
+    "  mediump float best_sc = cand_score(uv, best_v, t, z_bg, 1e4, best_raw, best_fb, best_dz, best_z);\n"
     "  if (length(c_f.xy - best_v) > 0.001) {\n"
-    "    mediump float r1, fb1, dz1;\n"
-    "    mediump float s1 = cand_score(uv, c_f.xy, t, z_bg, best_sc, r1, fb1, dz1);\n"
-    "    if (s1 < best_sc) { best_sc = s1; best_v = c_f.xy; best_raw = r1; best_fb = fb1; best_dz = dz1; }\n"
+    "    mediump float r1, fb1, dz1; float z1;\n"
+    "    mediump float s1 = cand_score(uv, c_f.xy, t, z_bg, best_sc, r1, fb1, dz1, z1);\n"
+    "    if (s1 < best_sc) { best_sc = s1; best_v = c_f.xy; best_raw = r1; best_fb = fb1; best_dz = dz1; best_z = z1; }\n"
     "  }\n"
     "  if (best_coh_fb < 0.015 && length(v_coh - best_v) > 0.001) {\n"
-    "    mediump float rc, fbc, dzc;\n"
-    "    mediump float sc = cand_score(uv, v_coh, t, z_bg, best_sc, rc, fbc, dzc);\n"
-    "    if (sc < best_sc) { best_sc = sc; best_v = v_coh; best_raw = rc; best_fb = fbc; best_dz = dzc; }\n"
+    "    mediump float rc, fbc, dzc; float zc;\n"
+    "    mediump float sc = cand_score(uv, v_coh, t, z_bg, best_sc, rc, fbc, dzc, zc);\n"
+    "    if (sc < best_sc) { best_sc = sc; best_v = v_coh; best_raw = rc; best_fb = fbc; best_dz = dzc; best_z = zc; }\n"
     "  }\n"
     "  if (have_clean_bg && length(v_bg - best_v) > 0.002) {\n"
-    "    mediump float rbg, fbbg, dzbg;\n"
-    "    mediump float sbg = cand_score(uv, v_bg, t, z_bg, best_sc, rbg, fbbg, dzbg);\n"
-    "    if (sbg < best_sc) { best_sc = sbg; best_v = v_bg; best_raw = rbg; best_fb = fbbg; best_dz = dzbg; }\n"
+    "    mediump float rbg, fbbg, dzbg; float zbg;\n"
+    "    mediump float sbg = cand_score(uv, v_bg, t, z_bg, best_sc, rbg, fbbg, dzbg, zbg);\n"
+    "    if (sbg < best_sc) { best_sc = sbg; best_v = v_bg; best_raw = rbg; best_fb = fbbg; best_dz = dzbg; best_z = zbg; }\n"
     "  }\n"
     "  // Fast path: crisp agreement at midpoint -> skip probe search!\n"
     "  if (best_raw > 0.036 || best_fb > 0.010 || best_dz > 0.22) {\n"
@@ -1277,20 +1316,21 @@ static const char k_me_engine_resolve_frag_src[] =
     "      vec4 fs = textureLod(t_fwd, clamp(uv + off, 0.0, 1.0), 0.0);\n"
     "      vec4 pf = textureLod(t_fwd, clamp(uv - t * fs.xy, 0.0, 1.0), 0.0);\n"
     "      if (length(pf.xy - best_v) > 0.003) {\n"
-    "        mediump float r1, fb1, dz1;\n"
-    "        mediump float s1 = cand_score(uv, pf.xy, t, z_bg, best_sc - 0.001, r1, fb1, dz1);\n"
-    "        if (s1 + 0.001 < best_sc) { best_sc = s1; best_v = pf.xy; best_raw = r1; best_fb = fb1; best_dz = dz1; }\n"
+    "        mediump float r1, fb1, dz1; float z1;\n"
+    "        mediump float s1 = cand_score(uv, pf.xy, t, z_bg, best_sc - 0.001, r1, fb1, dz1, z1);\n"
+    "        if (s1 + 0.001 < best_sc) { best_sc = s1; best_v = pf.xy; best_raw = r1; best_fb = fb1; best_dz = dz1; best_z = z1; }\n"
     "      }\n"
     "      vec4 bs = textureLod(t_bwd, clamp(uv - off, 0.0, 1.0), 0.0);\n"
     "      vec4 pb = textureLod(t_bwd, clamp(uv + (1.0 - t) * bs.xy, 0.0, 1.0), 0.0);\n"
     "      if (length(pb.xy - best_v) > 0.003) {\n"
-    "        mediump float r2, fb2, dz2;\n"
-    "        mediump float s2 = cand_score(uv, pb.xy, t, z_bg, best_sc - 0.001, r2, fb2, dz2);\n"
-    "        if (s2 + 0.001 < best_sc) { best_sc = s2; best_v = pb.xy; best_raw = r2; best_fb = fb2; best_dz = dz2; }\n"
+    "        mediump float r2, fb2, dz2; float z2;\n"
+    "        mediump float s2 = cand_score(uv, pb.xy, t, z_bg, best_sc - 0.001, r2, fb2, dz2, z2);\n"
+    "        if (s2 + 0.001 < best_sc) { best_sc = s2; best_v = pb.xy; best_raw = r2; best_fb = fb2; best_dz = dz2; best_z = z2; }\n"
     "      }\n"
     "    }\n"
     "  }\n"
     "  vec2 out_v = best_v;\n"
+    "  float out_z = best_z;\n"
     "  mediump float occ_w = t;\n"
     "  mediump float min_end = best_raw;\n"
     "  bool clean_disocc = false;\n"
@@ -1306,7 +1346,7 @@ static const char k_me_engine_resolve_frag_src[] =
     "  } else if (oob1 && !oob0) {\n"
     "    occ_w = 0.0; clean_disocc = true; min_end = 0.02;\n"
     "  } else if (have_clean_bg && !fg_body_here && eff_err > 0.055) {\n"
-    "    // Strict metric depth disocclusion: ONLY fire when visible endpoint actually matches local z_bg & v_bg!\n"
+    "    // Strict metric depth disocclusion: snap cleanly to v_bg & z_bg (NEVER mix foreground & background MVs!)\n"
     "    vec2 u0_bg = clamp(uv - t * v_bg, 0.0, 1.0);\n"
     "    vec2 u1_bg = clamp(uv + (1.0 - t) * v_bg, 0.0, 1.0);\n"
     "    vec4 f0_bg = textureLod(t_fwd, u0_bg, 0.0);\n"
@@ -1315,25 +1355,24 @@ static const char k_me_engine_resolve_frag_src[] =
     "    bool vis1 = (f0_bg.w < b1_bg.w - 0.32) && (b1_bg.w >= z_bg - 0.35) && (b1_bg.z < 0.08) && (length(b1_bg.xy - v_bg) < 0.012);\n"
     "    bool vis0 = (b1_bg.w < f0_bg.w - 0.32) && (f0_bg.w >= z_bg - 0.35) && (f0_bg.z < 0.08) && (length(f0_bg.xy - v_bg) < 0.012);\n"
     "    if (vis1 && !vis0) {\n"
-    "      out_v = mix(best_v, v_bg, float(om)); occ_w = mix(occ_w, 1.0, om); min_end = b1_bg.z; clean_disocc = true;\n"
+    "      out_v = v_bg; out_z = b1_bg.w; occ_w = mix(occ_w, 1.0, om); min_end = b1_bg.z; clean_disocc = true;\n"
     "    } else if (vis0 && !vis1) {\n"
-    "      out_v = mix(best_v, v_bg, float(om)); occ_w = mix(occ_w, 0.0, om); min_end = f0_bg.z; clean_disocc = true;\n"
+    "      out_v = v_bg; out_z = f0_bg.w; occ_w = mix(occ_w, 0.0, om); min_end = f0_bg.z; clean_disocc = true;\n"
     "    }\n"
     "  }\n"
     "  mediump float trust;\n"
     "  if (clean_disocc) {\n"
     "    trust = 1.0 - smoothstep(0.08, 0.22, min_end);\n"
     "  } else {\n"
-    "    // Mosaic-Proof Trust (restores v96h/v100e chaotic-limb protection on Link/NPCs/Sages!)\n"
-    "    mediump float bad_frac = nb_bad * (1.0 / 9.0);\n"
+    "    // Same-depth Mosaic-Proof Trust (protects chaotic limbs without destroying trust on crisp depth silhouettes!)\n"
+    "    mediump float bad_frac = nb_bad / max(nb_cnt, 1.0);\n"
     "    mediump float kin_err = max(best_raw, best_fb * 2.4) +\n"
     "                            ((best_fb > 0.008 || best_raw > 0.040) ? flow_spread * 1.60 : 0.0) +\n"
-    "                            max(0.0, bad_frac - 0.22) * 0.45 +\n"
+    "                            max(0.0, bad_frac - 0.25) * 0.45 +\n"
     "                            max(0.0, div_signed - 0.020) * 2.2 +\n"
     "                            max(0.0, best_dz - 0.22) * 0.25;\n"
     "    trust = 1.0 - smoothstep(0.055, 0.125, kin_err);\n"
-    "    // v101 NpuJointNet v2 neural assist on same-depth dynamic occlusion & hard cut/flash (clamped inside [0.28,0.72] so fr_ok stays active!)\n"
-    "    if (pc.a.y > 0.5 && best_raw > 0.048) {\n"
+    "    if (!emit_z && pc.a.y > 0.5 && best_raw > 0.048) {\n"
     "      vec2 u_npu = pc.a.z > 0.5 ? clamp(uv + (1.0 - t) * v_bg, 0.0, 1.0) : uv;\n"
     "      mediump vec4 fn = textureLod(t_npu0, u_npu, 0.0);\n"
     "      mediump float aocc = abs(fn.z);\n"
@@ -1347,7 +1386,7 @@ static const char k_me_engine_resolve_frag_src[] =
     "      }\n"
     "    }\n"
     "  }\n"
-    "  o = vec4(out_v.x, out_v.y, occ_w, trust);\n"
+    "  o = vec4(out_v.x, out_v.y, emit_z ? out_z : occ_w, trust);\n"
     "}\n";
 
 static const char k_npu_pack_comp_src[] =
@@ -1417,6 +1456,8 @@ static const char k_npu_synth_frag_src[] =
     "layout(set = 0, binding = 4) uniform mediump sampler2D t_npu0;\n"
     "layout(set = 0, binding = 5) uniform mediump sampler2D t_npu1;\n"
     "layout(set = 0, binding = 6) uniform sampler2D t_mv;\n"
+    "layout(set = 0, binding = 7) uniform mediump sampler2D t_d0;\n"
+    "layout(set = 0, binding = 8) uniform mediump sampler2D t_d1;\n"
     "layout(push_constant) uniform P { vec4 a; vec4 b; vec4 c; vec4 d; } pc;\n"
     "layout(location = 0) out mediump vec4 o;\n"
     "mediump vec3 apply_hud_sep_pre(mediump vec3 scene_rgb, vec2 uv, mediump vec4 cln4) {\n"
@@ -1458,6 +1499,7 @@ static const char k_npu_synth_frag_src[] =
     "  int mode_raw = int(pc.b.w + 0.5);\n"
     "  int mode = mode_raw & 3;\n"
     "  bool has_npu = (mode_raw & 4) != 0;\n"
+    "  bool use_eng_depth = (mode_raw & 16) != 0;\n"
     "  vec2 wn = (gl_FragCoord.xy - pc.c.xy) * pc.c.zw;\n"
     "  if ((mode_raw & 8) != 0) wn.y = 1.0 - wn.y;\n"
     "  vec2 uv = pc.d.xy + wn * pc.d.zw;\n"
@@ -1472,7 +1514,6 @@ static const char k_npu_synth_frag_src[] =
     "  mediump vec3 scene_rgb;\n"
     "  if (mode == 1) {\n"
     "    float t = pc.b.x;\n"
-    "    // v96h/v101: Direct-to-Swapchain Joint Edge-Aware 4-Corner MV Interpolation (supports 160x72 Engine MV & 120x54 fallback).\n"
     "    vec2 kMvDim = max(vec2(textureSize(t_mv, 0)), vec2(1.0));\n"
     "    vec2 kMvInv = 1.0 / kMvDim;\n"
     "    vec2 g = uv * kMvDim - 0.5;\n"
@@ -1488,57 +1529,315 @@ static const char k_npu_synth_frag_src[] =
     "    vec4 m11 = textureLod(t_mv, u11, 0.0);\n"
     "    vec4 m_min = min(min(m00, m10), min(m01, m11));\n"
     "    vec4 m_max = max(max(m00, m10), max(m01, m11));\n"
-    "    mediump float tr_bilin = mix(mix(m00.w, m10.w, ff.x), mix(m01.w, m11.w, ff.x), ff.y);\n"
-    "    vec2 mv_span = m_max.xy - m_min.xy;\n"
-    "    bool smooth_cell = (max(mv_span.x, mv_span.y) < 0.008) && ((m_max.z - m_min.z) < 0.20);\n"
-    "    vec4 best_mv;\n"
-    "    mediump vec3 bc0, bc1;\n"
-    "    mediump float best_e;\n"
-    "    if (smooth_cell) {\n"
-    "      best_mv = mix(mix(m00, m10, ff.x), mix(m01, m11, ff.x), ff.y);\n"
-    "      if (max(abs(best_mv.x), abs(best_mv.y)) < 1.5e-4) {\n"
+    "    if (use_eng_depth) {\n"
+    "      // v104 Full-Res Metric Depth-Guided Per-Pixel Z-Buffer & Disocclusion Synthesis\n"
+    "      // Eliminates 17px coarse-cell MV blurring, floating R1 silhouette ghosts, and chewed-off thin features!\n"
+    "      if (m_min.w < -0.5) {\n"
     "        cln4_shared = textureLod(t_curr, uv, 0.0);\n"
     "        have_cln4 = true;\n"
-    "        bc1 = cln4_shared.rgb;\n"
-    "        bc0 = textureLod(t_prev, uv, 0.0).rgb;\n"
+    "        scene_rgb = cln4_shared.rgb;\n"
     "      } else {\n"
-    "        bc0 = textureLod(t_prev, clamp(uv - t * best_mv.xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
-    "        bc1 = textureLod(t_curr, clamp(uv + (1.0 - t) * best_mv.xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
+    "        vec2 mv_span = m_max.xy - m_min.xy;\n"
+    "        float z_span = m_max.z - m_min.z;\n"
+    "        bool smooth_cell = (max(mv_span.x, mv_span.y) < 0.0014) && (z_span < 0.25) && (m_min.w > 0.78);\n"
+    "        bool done = false;\n"
+    "        if (smooth_cell) {\n"
+    "          vec4 bmv = mix(mix(m00, m10, ff.x), mix(m01, m11, ff.x), ff.y);\n"
+    "          if (max(abs(bmv.x), abs(bmv.y)) < 1.5e-4) {\n"
+    "            cln4_shared = textureLod(t_curr, uv, 0.0);\n"
+    "            have_cln4 = true;\n"
+    "            scene_rgb = mix(textureLod(t_prev, uv, 0.0).rgb, cln4_shared.rgb, t);\n"
+    "            done = true;\n"
+    "          } else {\n"
+    "            vec2 u0 = uv - t * bmv.xy;\n"
+    "            vec2 u1 = uv + (1.0 - t) * bmv.xy;\n"
+    "            bool oob0 = any(lessThan(u0, vec2(0.001))) || any(greaterThan(u0, vec2(0.999)));\n"
+    "            bool oob1 = any(lessThan(u1, vec2(0.001))) || any(greaterThan(u1, vec2(0.999)));\n"
+    "            if (!oob0 && !oob1) {\n"
+    "              mediump float lz0 = textureLod(t_d0, u0, 0.0).r;\n"
+    "              mediump float lz1 = textureLod(t_d1, u1, 0.0).r;\n"
+    "              if (abs(lz0 - bmv.z) < 0.45 && abs(lz1 - bmv.z) < 0.45 && abs(lz0 - lz1) < 0.30) {\n"
+    "                scene_rgb = mix(textureLod(t_prev, u0, 0.0).rgb, textureLod(t_curr, u1, 0.0).rgb, t);\n"
+    "                done = true;\n"
+    "              }\n"
+    "            } else if (oob0 && !oob1) {\n"
+    "              if (abs(textureLod(t_d1, u1, 0.0).r - bmv.z) < 0.50) {\n"
+    "                scene_rgb = textureLod(t_curr, u1, 0.0).rgb;\n"
+    "                done = true;\n"
+    "              }\n"
+    "            } else if (oob1 && !oob0) {\n"
+    "              if (abs(textureLod(t_d0, u0, 0.0).r - bmv.z) < 0.50) {\n"
+    "                scene_rgb = textureLod(t_prev, u0, 0.0).rgb;\n"
+    "                done = true;\n"
+    "              }\n"
+    "            }\n"
+    "          }\n"
+    "        }\n"
+    "        if (!done) {\n"
+    "          // Deduplicate 2x2 corners (typically yields 2 unique layers: FG + BG)\n"
+    "          vec4 raw_c[4] = vec4[4](m00, m10, m01, m11);\n"
+    "          mediump float raw_w[4] = float[4](\n"
+    "            (1.0 - ff.x) * (1.0 - ff.y), ff.x * (1.0 - ff.y),\n"
+    "            (1.0 - ff.x) * ff.y,         ff.x * ff.y\n"
+    "          );\n"
+    "          vec4 cands[4];\n"
+    "          mediump float cw[4];\n"
+    "          int nc = 0;\n"
+    "          for (int i = 0; i < 4; i++) {\n"
+    "            if (raw_c[i].w < -0.5) continue;\n"
+    "            bool dup = false;\n"
+    "            for (int j = 0; j < nc; j++) {\n"
+    "              if (length(raw_c[i].xy - cands[j].xy) < 0.0008 && abs(raw_c[i].z - cands[j].z) < 0.25) {\n"
+    "                if (raw_c[i].w > cands[j].w) cands[j] = raw_c[i];\n"
+    "                cw[j] = max(cw[j], raw_w[i]);\n"
+    "                dup = true;\n"
+    "                break;\n"
+    "              }\n"
+    "            }\n"
+    "            if (!dup) { cands[nc] = raw_c[i]; cw[nc] = raw_w[i]; nc++; }\n"
+    "          }\n"
+    "          int best_tier = 0;\n"
+    "          mediump float best_zeff = 99.0;\n"
+    "          mediump float best_score = 1e6;\n"
+    "          vec2 best_v = m00.xy;\n"
+    "          mediump vec3 best_rgb = vec3(0.0);\n"
+    "          for (int i = 0; i < nc; i++) {\n"
+    "            vec4 mc = cands[i];\n"
+    "            if (mc.w < 0.25) continue;\n"
+    "            vec2 u0 = uv - t * mc.xy;\n"
+    "            vec2 u1 = uv + (1.0 - t) * mc.xy;\n"
+    "            bool oob0 = any(lessThan(u0, vec2(0.001))) || any(greaterThan(u0, vec2(0.999)));\n"
+    "            bool oob1 = any(lessThan(u1, vec2(0.001))) || any(greaterThan(u1, vec2(0.999)));\n"
+    "            mediump float lz0 = oob0 ? 99.0 : textureLod(t_d0, u0, 0.0).r;\n"
+    "            mediump float lz1 = oob1 ? 99.0 : textureLod(t_d1, u1, 0.0).r;\n"
+    "            int tier = 0;\n"
+    "            mediump float zeff = 99.0;\n"
+    "            mediump float sc = 1e6;\n"
+    "            mediump vec3 crgb = vec3(0.0);\n"
+    "            if (!oob0 && !oob1 && abs(lz0 - mc.z) < 0.50 && abs(lz1 - mc.z) < 0.50 && abs(lz0 - lz1) < 0.30) {\n"
+    "              mediump vec3 c0 = textureLod(t_prev, u0, 0.0).rgb;\n"
+    "              mediump vec3 c1 = textureLod(t_curr, u1, 0.0).rgb;\n"
+    "              mediump float ce = length(c1 - c0);\n"
+    "              if (!(ce > 0.35 && mc.w < 0.55)) {\n"
+    "                tier = 2;\n"
+    "                zeff = 0.5 * (lz0 + lz1);\n"
+    "                sc = ce + 0.12 * (1.0 - mc.w) + 0.01 * (1.0 - cw[i]);\n"
+    "                crgb = mix(c0, c1, t);\n"
+    "              }\n"
+    "            } else if (!oob1 && abs(lz1 - mc.z) < 0.50 && (oob0 || lz0 < lz1 - 0.32)) {\n"
+    "              tier = 1;\n"
+    "              zeff = lz1;\n"
+    "              sc = 0.08 + 0.12 * (1.0 - mc.w) + 0.01 * (1.0 - cw[i]);\n"
+    "              crgb = textureLod(t_curr, u1, 0.0).rgb;\n"
+    "            } else if (!oob0 && abs(lz0 - mc.z) < 0.50 && (oob1 || lz1 < lz0 - 0.32)) {\n"
+    "              tier = 1;\n"
+    "              zeff = lz0;\n"
+    "              sc = 0.08 + 0.12 * (1.0 - mc.w) + 0.01 * (1.0 - cw[i]);\n"
+    "              crgb = textureLod(t_prev, u0, 0.0).rgb;\n"
+    "            }\n"
+    "            if (tier > 0) {\n"
+    "              bool better = false;\n"
+    "              if (best_tier <= 0) {\n"
+    "                better = true;\n"
+    "              } else if (tier == 2 && zeff < best_zeff - 0.32) {\n"
+    "                better = true;\n"
+    "              } else if (best_tier == 2 && best_zeff < zeff - 0.32) {\n"
+    "                better = false;\n"
+    "              } else if (tier == 1 && best_tier == 1 && abs(zeff - best_zeff) > 0.32) {\n"
+    "                better = (zeff < best_zeff);\n"
+    "              } else if (tier != best_tier) {\n"
+    "                better = (tier > best_tier);\n"
+    "              } else {\n"
+    "                better = (sc < best_score);\n"
+    "              }\n"
+    "              if (better) { best_tier = tier; best_zeff = zeff; best_score = sc; best_v = mc.xy; best_rgb = crgb; }\n"
+    "            }\n"
+    "          }\n"
+    "          // v104c: Whenever 2x2 corners failed to find a verified TIER_BOTH hit (~2-3% pixels: 3-layer junctions,\n"
+    "          // protruding ears/weapons, moving limb borders), expand to all 8 surrounding outer +-1 cells!\n"
+    "          if (best_tier < 2) {\n"
+    "            vec2 ouvs[8] = vec2[8](\n"
+    "              clamp(u00 - vec2(kMvInv.x, 0.0), 0.0, 1.0),\n"
+    "              clamp(u01 - vec2(kMvInv.x, 0.0), 0.0, 1.0),\n"
+    "              clamp(u10 + vec2(kMvInv.x, 0.0), 0.0, 1.0),\n"
+    "              clamp(u11 + vec2(kMvInv.x, 0.0), 0.0, 1.0),\n"
+    "              clamp(u00 - vec2(0.0, kMvInv.y), 0.0, 1.0),\n"
+    "              clamp(u10 - vec2(0.0, kMvInv.y), 0.0, 1.0),\n"
+    "              clamp(u01 + vec2(0.0, kMvInv.y), 0.0, 1.0),\n"
+    "              clamp(u11 + vec2(0.0, kMvInv.y), 0.0, 1.0)\n"
+    "            );\n"
+    "            for (int k = 0; k < 8; k++) {\n"
+    "              vec4 mc = textureLod(t_mv, ouvs[k], 0.0);\n"
+    "              if (mc.w < 0.25) continue;\n"
+    "              bool dup = false;\n"
+    "              for (int j = 0; j < nc; j++) {\n"
+    "                if (length(mc.xy - cands[j].xy) < 0.001 && abs(mc.z - cands[j].z) < 0.25) { dup = true; break; }\n"
+    "              }\n"
+    "              if (dup) continue;\n"
+    "              vec2 u0 = uv - t * mc.xy;\n"
+    "              vec2 u1 = uv + (1.0 - t) * mc.xy;\n"
+    "              bool oob0 = any(lessThan(u0, vec2(0.001))) || any(greaterThan(u0, vec2(0.999)));\n"
+    "              bool oob1 = any(lessThan(u1, vec2(0.001))) || any(greaterThan(u1, vec2(0.999)));\n"
+    "              mediump float lz0 = oob0 ? 99.0 : textureLod(t_d0, u0, 0.0).r;\n"
+    "              mediump float lz1 = oob1 ? 99.0 : textureLod(t_d1, u1, 0.0).r;\n"
+    "              int tier = 0;\n"
+    "              mediump float zeff = 99.0;\n"
+    "              mediump float sc = 1e6;\n"
+    "              mediump vec3 crgb = vec3(0.0);\n"
+    "              if (!oob0 && !oob1 && abs(lz0 - mc.z) < 0.50 && abs(lz1 - mc.z) < 0.50 && abs(lz0 - lz1) < 0.30) {\n"
+    "                mediump vec3 c0 = textureLod(t_prev, u0, 0.0).rgb;\n"
+    "                mediump vec3 c1 = textureLod(t_curr, u1, 0.0).rgb;\n"
+    "                mediump float ce = length(c1 - c0);\n"
+    "                if (!(ce > 0.35 && mc.w < 0.55)) {\n"
+    "                  tier = 2;\n"
+    "                  zeff = 0.5 * (lz0 + lz1);\n"
+    "                  sc = ce + 0.12 * (1.0 - mc.w) + 0.015;\n"
+    "                  crgb = mix(c0, c1, t);\n"
+    "                }\n"
+    "              } else if (!oob1 && abs(lz1 - mc.z) < 0.50 && (oob0 || lz0 < lz1 - 0.32)) {\n"
+    "                tier = 1;\n"
+    "                zeff = lz1;\n"
+    "                sc = 0.08 + 0.12 * (1.0 - mc.w) + 0.015;\n"
+    "                crgb = textureLod(t_curr, u1, 0.0).rgb;\n"
+    "              } else if (!oob0 && abs(lz0 - mc.z) < 0.50 && (oob1 || lz1 < lz0 - 0.32)) {\n"
+    "                tier = 1;\n"
+    "                zeff = lz0;\n"
+    "                sc = 0.08 + 0.12 * (1.0 - mc.w) + 0.015;\n"
+    "                crgb = textureLod(t_prev, u0, 0.0).rgb;\n"
+    "              }\n"
+    "              if (tier > 0) {\n"
+    "                bool better = false;\n"
+    "                if (best_tier <= 0) {\n"
+    "                  better = true;\n"
+    "                } else if (tier == 2 && zeff < best_zeff - 0.32) {\n"
+    "                  better = true;\n"
+    "                } else if (best_tier == 2 && best_zeff < zeff - 0.32) {\n"
+    "                  better = false;\n"
+    "                } else if (tier == 1 && best_tier == 1 && abs(zeff - best_zeff) > 0.32) {\n"
+    "                  better = (zeff < best_zeff);\n"
+    "                } else if (tier != best_tier) {\n"
+    "                  better = (tier > best_tier);\n"
+    "                } else {\n"
+    "                  better = (sc < best_score);\n"
+    "                }\n"
+    "                if (better) { best_tier = tier; best_zeff = zeff; best_score = sc; best_v = mc.xy; best_rgb = crgb; }\n"
+    "              }\n"
+    "            }\n"
+    "          }\n"
+    "          // v104b: Depth-gated joint bilateral MV blend within the SAME depth layer (kills 1px salt-and-pepper\n"
+    "          // noise on Link's moving shoulder/cloth while keeping cross-depth silhouettes 100% 1-pixel razor-sharp!)\n"
+    "          if (best_tier == 2) {\n"
+    "            vec2 v_sum = vec2(0.0);\n"
+    "            mediump float w_sum = 0.0;\n"
+    "            for (int i = 0; i < 4; i++) {\n"
+    "              if (raw_c[i].w > 0.35 && abs(raw_c[i].z - best_zeff) < 0.40 && length(raw_c[i].xy - best_v) < 0.015) {\n"
+    "                v_sum += raw_c[i].xy * float(raw_w[i]);\n"
+    "                w_sum += raw_w[i];\n"
+    "              }\n"
+    "            }\n"
+    "            if (w_sum > 0.05) {\n"
+    "              vec2 vb = v_sum / float(w_sum);\n"
+    "              if (length(vb - best_v) > 0.00025) {\n"
+    "                vec2 u0b = uv - t * vb;\n"
+    "                vec2 u1b = uv + (1.0 - t) * vb;\n"
+    "                if (all(greaterThanEqual(u0b, vec2(0.001))) && all(lessThanEqual(u0b, vec2(0.999))) &&\n"
+    "                    all(greaterThanEqual(u1b, vec2(0.001))) && all(lessThanEqual(u1b, vec2(0.999)))) {\n"
+    "                  mediump float lz0b = textureLod(t_d0, u0b, 0.0).r;\n"
+    "                  mediump float lz1b = textureLod(t_d1, u1b, 0.0).r;\n"
+    "                  if (abs(lz0b - best_zeff) < 0.45 && abs(lz1b - best_zeff) < 0.45 && abs(lz0b - lz1b) < 0.30) {\n"
+    "                    best_rgb = mix(textureLod(t_prev, u0b, 0.0).rgb, textureLod(t_curr, u1b, 0.0).rgb, t);\n"
+    "                  }\n"
+    "                }\n"
+    "              }\n"
+    "            }\n"
+    "          }\n"
+    "          if (best_tier > 0) {\n"
+    "            scene_rgb = best_rgb;\n"
+    "          } else {\n"
+    "            // Trust-gated safe fallback: warp along trustworthy local layer (>= 0.40), else clean Curr(uv) on extreme lens-clip!\n"
+    "            vec4 ms = m00;\n"
+    "            float ms_sc = m00.w + 0.06 * m00.z;\n"
+    "            for (int i = 1; i < nc; i++) {\n"
+    "              float s = cands[i].w + 0.06 * cands[i].z;\n"
+    "              if (s > ms_sc) { ms_sc = s; ms = cands[i]; }\n"
+    "            }\n"
+    "            if (ms.w < 0.40) {\n"
+    "              cln4_shared = textureLod(t_curr, uv, 0.0);\n"
+    "              have_cln4 = true;\n"
+    "              scene_rgb = cln4_shared.rgb;\n"
+    "            } else {\n"
+    "              vec2 u0 = uv - t * ms.xy;\n"
+    "              vec2 u1 = uv + (1.0 - t) * ms.xy;\n"
+    "              bool oob0 = any(lessThan(u0, vec2(0.001))) || any(greaterThan(u0, vec2(0.999)));\n"
+    "              bool oob1 = any(lessThan(u1, vec2(0.001))) || any(greaterThan(u1, vec2(0.999)));\n"
+    "              mediump float lz0 = oob0 ? -99.0 : textureLod(t_d0, clamp(u0, 0.0, 1.0), 0.0).r;\n"
+    "              mediump float lz1 = oob1 ? -99.0 : textureLod(t_d1, clamp(u1, 0.0, 1.0), 0.0).r;\n"
+    "              if ((oob0 && !oob1) || (!oob1 && lz0 < lz1 - 0.32)) {\n"
+    "                scene_rgb = textureLod(t_curr, clamp(u1, 0.0, 1.0), 0.0).rgb;\n"
+    "              } else if ((oob1 && !oob0) || (!oob0 && lz1 < lz0 - 0.32)) {\n"
+    "                scene_rgb = textureLod(t_prev, clamp(u0, 0.0, 1.0), 0.0).rgb;\n"
+    "              } else {\n"
+    "                scene_rgb = mix(textureLod(t_prev, clamp(u0, 0.0, 1.0), 0.0).rgb,\n"
+    "                                textureLod(t_curr, clamp(u1, 0.0, 1.0), 0.0).rgb, t);\n"
+    "              }\n"
+    "            }\n"
+    "          }\n"
+    "        }\n"
     "      }\n"
-    "      best_e = length(bc1 - bc0);\n"
     "    } else {\n"
-    "      mediump float w00 = (1.0 - ff.x) * (1.0 - ff.y);\n"
-    "      mediump float w10 = ff.x * (1.0 - ff.y);\n"
-    "      mediump float w01 = (1.0 - ff.x) * ff.y;\n"
-    "      mediump float w11 = ff.x * ff.y;\n"
-    "      best_mv = m00;\n"
-    "      bc0 = textureLod(t_prev, clamp(uv - t * m00.xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
-    "      bc1 = textureLod(t_curr, clamp(uv + (1.0 - t) * m00.xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
-    "      best_e = length(bc1 - bc0);\n"
-    "      bool d0 = abs(m00.z - t) > 0.25;\n"
-    "      mediump float best_sc = (d0 ? min(best_e, 0.055) : best_e) + 0.35 * (1.0 - m00.w) + 0.015 * (1.0 - w00);\n"
-    "      vec4 cands[3] = vec4[3](m10, m01, m11);\n"
-    "      mediump float ws[3] = float[3](w10, w01, w11);\n"
-    "      for (int i = 0; i < 3; i++) {\n"
-    "        mediump vec3 cc0 = textureLod(t_prev, clamp(uv - t * cands[i].xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
-    "        mediump vec3 cc1 = textureLod(t_curr, clamp(uv + (1.0 - t) * cands[i].xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
-    "        mediump float ce = length(cc1 - cc0);\n"
-    "        bool dc = abs(cands[i].z - t) > 0.25;\n"
-    "        mediump float csc = (dc ? min(ce, 0.055) : ce) + 0.35 * (1.0 - cands[i].w) + 0.015 * (1.0 - ws[i]);\n"
-    "        if (csc < best_sc) { best_sc = csc; best_e = ce; best_mv = cands[i]; bc0 = cc0; bc1 = cc1; }\n"
+    "      // Legacy PatchMatch / non-depth fallback path (LARECOMP_FG_ENGINE_MV=0 or LARECOMP_FG_DEPTH_HR=0)\n"
+    "      mediump float tr_bilin = mix(mix(m00.w, m10.w, ff.x), mix(m01.w, m11.w, ff.x), ff.y);\n"
+    "      vec2 mv_span = m_max.xy - m_min.xy;\n"
+    "      bool smooth_cell = (max(mv_span.x, mv_span.y) < 0.008) && ((m_max.z - m_min.z) < 0.20);\n"
+    "      vec4 best_mv;\n"
+    "      mediump vec3 bc0, bc1;\n"
+    "      mediump float best_e;\n"
+    "      if (smooth_cell) {\n"
+    "        best_mv = mix(mix(m00, m10, ff.x), mix(m01, m11, ff.x), ff.y);\n"
+    "        if (max(abs(best_mv.x), abs(best_mv.y)) < 1.5e-4) {\n"
+    "          cln4_shared = textureLod(t_curr, uv, 0.0);\n"
+    "          have_cln4 = true;\n"
+    "          bc1 = cln4_shared.rgb;\n"
+    "          bc0 = textureLod(t_prev, uv, 0.0).rgb;\n"
+    "        } else {\n"
+    "          bc0 = textureLod(t_prev, clamp(uv - t * best_mv.xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
+    "          bc1 = textureLod(t_curr, clamp(uv + (1.0 - t) * best_mv.xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
+    "        }\n"
+    "        best_e = length(bc1 - bc0);\n"
+    "      } else {\n"
+    "        mediump float w00 = (1.0 - ff.x) * (1.0 - ff.y);\n"
+    "        mediump float w10 = ff.x * (1.0 - ff.y);\n"
+    "        mediump float w01 = (1.0 - ff.x) * ff.y;\n"
+    "        mediump float w11 = ff.x * ff.y;\n"
+    "        best_mv = m00;\n"
+    "        bc0 = textureLod(t_prev, clamp(uv - t * m00.xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
+    "        bc1 = textureLod(t_curr, clamp(uv + (1.0 - t) * m00.xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
+    "        best_e = length(bc1 - bc0);\n"
+    "        bool d0 = abs(m00.z - t) > 0.25;\n"
+    "        mediump float best_sc = (d0 ? min(best_e, 0.055) : best_e) + 0.35 * (1.0 - m00.w) + 0.015 * (1.0 - w00);\n"
+    "        vec4 cands[3] = vec4[3](m10, m01, m11);\n"
+    "        mediump float ws[3] = float[3](w10, w01, w11);\n"
+    "        for (int i = 0; i < 3; i++) {\n"
+    "          mediump vec3 cc0 = textureLod(t_prev, clamp(uv - t * cands[i].xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
+    "          mediump vec3 cc1 = textureLod(t_curr, clamp(uv + (1.0 - t) * cands[i].xy, vec2(0.0), vec2(1.0)), 0.0).rgb;\n"
+    "          mediump float ce = length(cc1 - cc0);\n"
+    "          bool dc = abs(cands[i].z - t) > 0.25;\n"
+    "          mediump float csc = (dc ? min(ce, 0.055) : ce) + 0.35 * (1.0 - cands[i].w) + 0.015 * (1.0 - ws[i]);\n"
+    "          if (csc < best_sc) { best_sc = csc; best_e = ce; best_mv = cands[i]; bc0 = cc0; bc1 = cc1; }\n"
+    "        }\n"
     "      }\n"
-    "    }\n"
-    "    mediump float occ_t = clamp(mix(t, best_mv.z, 0.92), 0.0, 1.0);\n"
-    "    mediump vec3 w_rgb = mix(bc0, bc1, occ_t);\n"
-    "    bool is_disocc = (abs(best_mv.z - t) > 0.25) && (best_mv.w > 0.55);\n"
-    "    mediump float fr_ok = is_disocc ? 1.0 : (1.0 - smoothstep(0.10, 0.24, best_e));\n"
-    "    mediump float tr_cell = smooth_cell ? tr_bilin : (tr_bilin * min(1.0, best_mv.w * 1.35));\n"
-    "    mediump float eff_tr = tr_cell * fr_ok;\n"
-    "    if (eff_tr < 0.99) {\n"
-    "      if (!have_cln4) { cln4_shared = textureLod(t_curr, uv, 0.0); have_cln4 = true; }\n"
-    "      scene_rgb = mix(cln4_shared.rgb, w_rgb, eff_tr);\n"
-    "    } else {\n"
-    "      scene_rgb = w_rgb;\n"
+    "      mediump float occ_t = clamp(mix(t, best_mv.z, 0.92), 0.0, 1.0);\n"
+    "      mediump vec3 w_rgb = mix(bc0, bc1, occ_t);\n"
+    "      bool is_disocc = (abs(best_mv.z - t) > 0.25) && (best_mv.w > 0.55);\n"
+    "      mediump float fr_ok = is_disocc ? 1.0 : (1.0 - smoothstep(0.10, 0.24, best_e));\n"
+    "      mediump float tr_cell = smooth_cell ? tr_bilin : (tr_bilin * min(1.0, best_mv.w * 1.35));\n"
+    "      mediump float eff_tr = tr_cell * fr_ok;\n"
+    "      if (eff_tr < 0.99) {\n"
+    "        if (!have_cln4) { cln4_shared = textureLod(t_curr, uv, 0.0); have_cln4 = true; }\n"
+    "        scene_rgb = mix(cln4_shared.rgb, w_rgb, eff_tr);\n"
+    "      } else {\n"
+    "        scene_rgb = w_rgb;\n"
+    "      }\n"
     "    }\n"
     "  } else {\n"
     "    cln4_shared = textureLod(t_curr, uv, 0.0);\n"
@@ -1546,7 +1845,7 @@ static const char k_npu_synth_frag_src[] =
     "    scene_rgb = cln4_shared.rgb;\n"
     "  }\n"
     "  mediump float sr_amt = pc.b.y;\n"
-    "  if (has_npu && sr_amt > 0.001) {\n"
+    "  if (has_npu && sr_amt > 0.001 && mode == 0) {\n"
     "    mediump vec4 f1 = textureLod(t_npu1, uv, 0.0);\n"
     "    mediump float edge_w = clamp(f1.w, 0.0, 1.0);\n"
     "    vec2 tang = f1.xy;\n"
@@ -1827,7 +2126,7 @@ static bool ensure_fg_pipelines(void) {
 
     // 3. Synthesis + AI Edge-SR/AA + HUD Re-Composition pipeline (100% COMBINED_IMAGE_SAMPLER, 0 SSBO!)
     {
-        VkDescriptorSetLayoutBinding bs[7] = {
+        VkDescriptorSetLayoutBinding bs[9] = {
             {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
             {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
             {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
@@ -1835,8 +2134,10 @@ static bool ensure_fg_pipelines(void) {
             {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
             {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
             {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+            {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+            {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
         };
-        VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 7, .pBindings = bs};
+        VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 9, .pBindings = bs};
         VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &dci, NULL, &N.synth_dsl));
         VkPushConstantRange pcr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 64};
         VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
@@ -1903,7 +2204,7 @@ static bool ensure_fg_pipelines(void) {
         if (!N.me_res_pipe) return false;
     }
 
-    // 3d. v101 Depth Snapshot (240x108 RG32F) + Engine Camera MV Stage A & B (160x72 RGBA16F)
+    // 3d. v101/v104 Depth Snapshots (240x108 RG32F + Full/Half-Res R16F log2(Z)) + Engine Camera MV Stage A & B (160x72 RGBA16F)
     {
         VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
         VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b};
@@ -1914,6 +2215,17 @@ static bool ensure_fg_pipelines(void) {
         VK_CHECK(vkCreatePipelineLayout(g_vk.dev, &lci, NULL, &N.depth_snap_pl));
         N.depth_snap_pipe = make_fs_pipe_src("fg_depth_snap.frag", k_depth_snap_frag_src, N.depth_snap_pl, VK_FORMAT_R32G32_SFLOAT);
         if (!N.depth_snap_pipe) return false;
+    }
+    {
+        VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+        VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b};
+        VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &dci, NULL, &N.depth_hr_dsl));
+        VkPushConstantRange pcr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32};
+        VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
+                                          .pSetLayouts = &N.depth_hr_dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr};
+        VK_CHECK(vkCreatePipelineLayout(g_vk.dev, &lci, NULL, &N.depth_hr_pl));
+        N.depth_hr_pipe = make_fs_pipe_src("fg_depth_hr_snap.frag", k_depth_hr_snap_frag_src, N.depth_hr_pl, VK_FORMAT_R16_SFLOAT);
+        if (!N.depth_hr_pipe) return false;
     }
     {
         VkDescriptorSetLayoutBinding bs[6] = {
@@ -1990,6 +2302,7 @@ static bool ensure_fg_pipelines(void) {
         N.pyr_frame[i] = UINT64_MAX;
         N.pyr_coarse_frame[i] = UINT64_MAX;
         N.depth_frame[i] = UINT64_MAX;
+        N.depth_hr_frame[i] = UINT64_MAX;
         N.depth_revz[i] = false;
         N.slot_ring_warped[i] = false;
     }
@@ -2339,6 +2652,59 @@ static bool run_depth_snap_pass(VkCommandBuffer cb, TexBackend *depth_b, bool is
     vk_end_rendering(cb);
     N.depth_frame[db] = frame_id;
     N.depth_revz[db] = is_revz;
+
+    // v104: High-resolution R16_SFLOAT metric log2(Z_m) snapshot (1-tap point fetch, 0 extra barrier since dv is already readable!)
+    if (fg_on() && depth_hr_enabled() && N.depth_hr_pipe && depth_b->width >= 320u && depth_b->height >= 180u) {
+        extern bool rt_totk_fg_cam_get(uint64_t frame, FgCameraMat *out);
+        uint32_t div = (uint32_t)depth_hr_div();
+        uint32_t hr_w = (depth_b->width + div - 1u) / div;
+        uint32_t hr_h = (depth_b->height + div - 1u) / div;
+        if (fg_img_ensure(&N.depth_hr[db], hr_w, hr_h, VK_FORMAT_R16_SFLOAT, 0)) {
+            extern void vk_gpuprof_mark(VkCommandBuffer cb, const char *label);
+            vk_gpuprof_mark(cb, "fg: depth_hr_snap");
+            FgCameraMat cam;
+            uint64_t lag = (uint64_t)fg_cam_lag();
+            float near_v = 0.10f, far_v = 20000.0f;
+            if (frame_id >= lag && rt_totk_fg_cam_get(frame_id - lag, &cam) &&
+                cam.near_v > 1e-4f && cam.far_v > cam.near_v * 10.0f) {
+                near_v = cam.near_v;
+                far_v = cam.far_v;
+            }
+            VkRenderingAttachmentInfo hca = {
+                .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                .imageView = N.depth_hr[db].view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            };
+            VkRenderingInfo hri = {
+                .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                .renderArea = {{0, 0}, {hr_w, hr_h}},
+                .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &hca,
+            };
+            vk_begin_rendering(cb, &hri, &N.depth_hr[db].tex.format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT);
+            VkDescriptorSet hds = vk_alloc_set(N.depth_hr_dsl);
+            VkDescriptorImageInfo hii = {vk_default_sampler(false), dv, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet hw = {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = hds, .dstBinding = 0,
+                .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &hii,
+            };
+            vkUpdateDescriptorSets(g_vk.dev, 1, &hw, 0, NULL);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, N.depth_hr_pipe);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, N.depth_hr_pl, 0, 1, &hds, 0, NULL);
+            VkViewport hvp = {0, 0, (float)hr_w, (float)hr_h, 0, 1};
+            VkRect2D hsc = {{0, 0}, {hr_w, hr_h}};
+            vkCmdSetViewport(cb, 0, 1, &hvp);
+            vkCmdSetScissor(cb, 0, 1, &hsc);
+            float hpc[8] = {
+                near_v, far_v, near_v * far_v, far_v - near_v,
+                is_revz ? 1.0f : 0.0f, (float)div, (float)(depth_b->width - 1u), (float)(depth_b->height - 1u),
+            };
+            vkCmdPushConstants(cb, N.depth_hr_pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, hpc);
+            vk_ss_forget();
+            vkCmdDraw(cb, 3, 1, 0, 0);
+            vk_end_rendering(cb);
+            N.depth_hr_frame[db] = frame_id;
+        }
+    }
     return true;
 }
 
@@ -2410,7 +2776,7 @@ static bool run_me_eng_bidir_pass(VkCommandBuffer cb, int prev_b, int curr_b, in
 
 static bool run_me_eng_resolve_pass(VkCommandBuffer cb, int prev_b, int curr_b, int mv_b,
                                     const FgReprojUbo *ubo, float timestep,
-                                    VkImageView v_npu0, bool has_npu, bool npu_is_res) {
+                                    VkImageView v_npu0, bool has_npu, bool npu_is_res, bool emit_z) {
     if (!N.me_eng_res_pipe || !N.pyr_fine[prev_b].view || !N.pyr_fine[curr_b].view || !ubo)
         return false;
     if (!fg_img_ensure(&N.mv_eng_img[mv_b], 160u, 72u, VK_FORMAT_R16G16B16A16_SFLOAT, 0))
@@ -2466,7 +2832,7 @@ static bool run_me_eng_resolve_pass(VkCommandBuffer cb, int prev_b, int curr_b, 
     VkRect2D sc = {{0, 0}, {160u, 72u}};
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdSetScissor(cb, 0, 1, &sc);
-    float pc[4] = {timestep, (has_npu && v_npu0) ? 1.0f : 0.0f, npu_is_res ? 1.0f : 0.0f, 0.0f};
+    float pc[4] = {timestep, (has_npu && v_npu0) ? 1.0f : 0.0f, npu_is_res ? 1.0f : 0.0f, emit_z ? 1.0f : 0.0f};
     vkCmdPushConstants(cb, N.me_eng_res_pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, pc);
     vk_ss_forget();
     vkCmdDraw(cb, 3, 1, 0, 0);
@@ -2518,6 +2884,7 @@ static void run_npu_unpack_pass(VkCommandBuffer cb, VkBuffer npu_buf, VkDeviceSi
 static void run_synth_pass(VkCommandBuffer cb, VkImageView v_prev, VkImageView v_curr,
                            VkImageView v_final, VkImageView v_clean_out,
                            VkImageView v_npu0, VkImageView v_npu1, VkImageView v_mv,
+                           VkImageView v_d0, VkImageView v_d1, bool use_eng_depth,
                            FgImg *dst, float timestep, float sr_strength, int hud_sep_mode, int fg_mode, bool has_npu) {
     vk_full_barrier(cb);
     VkRenderingAttachmentInfo ca = {
@@ -2534,7 +2901,7 @@ static void run_synth_pass(VkCommandBuffer cb, VkImageView v_prev, VkImageView v
     VkDescriptorSet ds = vk_alloc_set(N.synth_dsl);
     VkSampler smp = vk_default_sampler(true);
     VkSampler smp_near = vk_default_sampler(false);
-    VkDescriptorImageInfo ii[7] = {
+    VkDescriptorImageInfo ii[9] = {
         {smp, v_prev, VK_IMAGE_LAYOUT_GENERAL},
         {smp, v_curr, VK_IMAGE_LAYOUT_GENERAL},
         {smp, v_final, VK_IMAGE_LAYOUT_GENERAL},
@@ -2542,25 +2909,28 @@ static void run_synth_pass(VkCommandBuffer cb, VkImageView v_prev, VkImageView v
         {smp, v_npu0 ? v_npu0 : v_curr, VK_IMAGE_LAYOUT_GENERAL},
         {smp, v_npu1 ? v_npu1 : v_curr, VK_IMAGE_LAYOUT_GENERAL},
         {smp_near, v_mv ? v_mv : v_curr, VK_IMAGE_LAYOUT_GENERAL},
+        {smp_near, v_d0 ? v_d0 : v_curr, VK_IMAGE_LAYOUT_GENERAL},
+        {smp_near, v_d1 ? v_d1 : v_curr, VK_IMAGE_LAYOUT_GENERAL},
     };
-    VkWriteDescriptorSet w[7];
-    for (int i = 0; i < 7; i++) {
+    VkWriteDescriptorSet w[9];
+    for (int i = 0; i < 9; i++) {
         w[i] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = (uint32_t)i,
             .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[i],
         };
     }
-    vkUpdateDescriptorSets(g_vk.dev, 7, w, 0, NULL);
+    vkUpdateDescriptorSets(g_vk.dev, 9, w, 0, NULL);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, N.synth_pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, N.synth_pl, 0, 1, &ds, 0, NULL);
     VkViewport vp = {0, 0, (float)dst->tex.width, (float)dst->tex.height, 0, 1};
     VkRect2D sc = {{0, 0}, {dst->tex.width, dst->tex.height}};
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdSetScissor(cb, 0, 1, &sc);
+    int mode_bits = (fg_mode & 3) | (has_npu ? 4 : 0) | ((use_eng_depth && v_d0 && v_d1) ? 16 : 0);
     float pc[16] = {
         1.0f / (float)dst->tex.width, 1.0f / (float)dst->tex.height,
         (float)N.grid_w, (float)N.grid_h,
-        timestep, sr_strength, (float)hud_sep_mode, (float)((fg_mode & 3) | (has_npu ? 4 : 0)),
+        timestep, sr_strength, (float)hud_sep_mode, (float)mode_bits,
         0.0f, 0.0f, 1.0f / (float)dst->tex.width, 1.0f / (float)dst->tex.height,
         0.0f, 0.0f, 1.0f, 1.0f,
     };
@@ -2592,7 +2962,7 @@ bool vk_fg_draw_direct_gen(VkCommandBuffer cb, float vx, float vy, float vw, flo
     VkSampler smp = vk_default_sampler(true);
     VkSampler smp_near = vk_default_sampler(false);
     VkImageView v_curr = N.direct_gen.v_curr;
-    VkDescriptorImageInfo ii[7] = {
+    VkDescriptorImageInfo ii[9] = {
         {smp, N.direct_gen.v_prev, VK_IMAGE_LAYOUT_GENERAL},
         {smp, v_curr, VK_IMAGE_LAYOUT_GENERAL},
         {smp, N.direct_gen.v_fin, VK_IMAGE_LAYOUT_GENERAL},
@@ -2600,15 +2970,17 @@ bool vk_fg_draw_direct_gen(VkCommandBuffer cb, float vx, float vy, float vw, flo
         {smp, N.direct_gen.v_n0 ? N.direct_gen.v_n0 : v_curr, VK_IMAGE_LAYOUT_GENERAL},
         {smp, N.direct_gen.v_n1 ? N.direct_gen.v_n1 : v_curr, VK_IMAGE_LAYOUT_GENERAL},
         {smp_near, N.direct_gen.v_mv ? N.direct_gen.v_mv : v_curr, VK_IMAGE_LAYOUT_GENERAL},
+        {smp_near, N.direct_gen.v_d0 ? N.direct_gen.v_d0 : v_curr, VK_IMAGE_LAYOUT_GENERAL},
+        {smp_near, N.direct_gen.v_d1 ? N.direct_gen.v_d1 : v_curr, VK_IMAGE_LAYOUT_GENERAL},
     };
-    VkWriteDescriptorSet w[7];
-    for (int i = 0; i < 7; i++) {
+    VkWriteDescriptorSet w[9];
+    for (int i = 0; i < 9; i++) {
         w[i] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = (uint32_t)i,
             .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[i],
         };
     }
-    vkUpdateDescriptorSets(g_vk.dev, 7, w, 0, NULL);
+    vkUpdateDescriptorSets(g_vk.dev, 9, w, 0, NULL);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, N.synth_pipe_sc);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, N.synth_pl, 0, 1, &ds, 0, NULL);
     VkViewport vp = {vx, vy, vw, vh, 0, 1};
@@ -2621,7 +2993,8 @@ bool vk_fg_draw_direct_gen(VkCommandBuffer cb, float vx, float vy, float vw, flo
     VkRect2D sc = {{sx, sy}, {sw, sh}};
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdSetScissor(cb, 0, 1, &sc);
-    int flags = 1 | (N.direct_gen.has_npu ? 4 : 0) | (pv[0] > 0.5f ? 8 : 0);
+    int flags = 1 | (N.direct_gen.has_npu ? 4 : 0) | (pv[0] > 0.5f ? 8 : 0) |
+                ((N.direct_gen.use_eng_depth && N.direct_gen.v_d0 && N.direct_gen.v_d1) ? 16 : 0);
     float pc[16] = {
         1.0f / vw, 1.0f / vh,
         (float)N.grid_w, (float)N.grid_h,
@@ -3477,6 +3850,7 @@ TexBackend *vk_fg_npu_sr_apply(TexBackend *b) {
     VkImageView v_fin = vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
     run_synth_pass(cb, N.clean[cur].view, N.clean[cur].view, v_fin, N.clean[cur].view,
                    N.npu_f0[N.npu_bank].view, N.npu_f1[N.npu_bank].view, VK_NULL_HANDLE,
+                   VK_NULL_HANDLE, VK_NULL_HANDLE, false,
                    &N.sr_out[out_bank], 0.0f, 0.35f, N.clean_exact_hud ? 2 : 1, 0, true);
     N.clean_valid_this_frame = false;
     return &N.sr_out[out_bank].tex;
@@ -3802,12 +4176,17 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
         static const VkComponentMapping id = {0};
         VkImageView v_fin = vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
         VkImageView mv_view = use_eng_mv ? N.mv_eng_img[mv_b].view : N.mv_img[mv_b].view;
+        bool use_eng_depth = use_eng_mv && depth_hr_enabled() &&
+                             N.depth_hr_frame[p_prev] == f1 && N.depth_hr_frame[p_curr] == cur_frame &&
+                             N.depth_hr[p_prev].view && N.depth_hr[p_curr].view;
+        VkImageView v_d0 = use_eng_depth ? N.depth_hr[p_prev].view : VK_NULL_HANDLE;
+        VkImageView v_d1 = use_eng_depth ? N.depth_hr[p_curr].view : VK_NULL_HANDLE;
         for (size_t g = 0; g < ng; g++) {
             float ts = (float)(g + 1) / (float)(ng + 1);
             if (use_eng_mv) {
                 vk_gpuprof_mark(cb, "fg: me_eng_resolve");
                 if (!run_me_eng_resolve_pass(cb, p_prev, p_curr, mv_b, &eng_ubo, ts, v_n0, has_npu,
-                                             N.npu_unpacked_was_warped)) {
+                                             N.npu_unpacked_was_warped, use_eng_depth)) {
                     status("on, warming motion resolver");
                     return 0;
                 }
@@ -3828,6 +4207,9 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
                 N.direct_gen.v_n0 = v_n0;
                 N.direct_gen.v_n1 = v_n1;
                 N.direct_gen.v_mv = mv_view;
+                N.direct_gen.v_d0 = v_d0;
+                N.direct_gen.v_d1 = v_d1;
+                N.direct_gen.use_eng_depth = use_eng_depth;
                 N.direct_gen.ts = ts;
                 N.direct_gen.sr_str = sr_str;
                 N.direct_gen.hud_mode = hud_mode;
@@ -3847,7 +4229,7 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
             } else {
                 vk_gpuprof_mark(cb, "fg: synth_pass");
                 run_synth_pass(cb, N.clean[i1].view, N.clean[cur_idx].view, v_fin, N.clean[cur_idx].view,
-                               v_n0, v_n1, mv_view,
+                               v_n0, v_n1, mv_view, v_d0, v_d1, use_eng_depth,
                                &N.gen_out[out_bank][g], ts, sr_str, hud_mode, 1, has_npu);
                 gen[g] = &N.gen_out[out_bank][g].tex;
             }
@@ -3856,7 +4238,8 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
         if (real_override) {
             if (do_sr_real) {
                 run_synth_pass(cb, N.clean[cur_idx].view, N.clean[cur_idx].view, v_fin, N.clean[cur_idx].view,
-                               v_n0, v_n1, mv_view, &N.sr_out[out_bank], 0.0f, sr_str, hud_mode, 0, true);
+                               v_n0, v_n1, mv_view, VK_NULL_HANDLE, VK_NULL_HANDLE, false,
+                               &N.sr_out[out_bank], 0.0f, sr_str, hud_mode, 0, true);
                 *real_override = &N.sr_out[out_bank].tex;
             } else {
                 *real_override = NULL;  // present live Final_N (`b`) directly with 0-frame holdback!
@@ -3867,9 +4250,9 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
         NpuFgStats st;
         npu_fg_get_stats(&st);
         char s[160];
-        snprintf(s, sizeof s, "generating: %zux NPU-LSFG v101 (%s %ux%u+%s, HUD-sep%s)",
+        snprintf(s, sizeof s, "generating: %zux NPU-LSFG v104 (%s %ux%u+%s, HUD-sep%s)",
                  ng + 1, st.device_name, st.grid_w, st.grid_h,
-                 use_eng_mv ? "EngMV-160x72" : "PM-ME-120x54",
+                 use_eng_depth ? "EngMV+HRDepth" : (use_eng_mv ? "EngMV-160x72" : "PM-ME-120x54"),
                  g_settings.upscaler == UPSCALE_NPU_SR ? "+NPU-SR-HDR" : sr_str > 0 ? "+SR" : "");
         status(s);
         return (int)ng;
@@ -3939,7 +4322,8 @@ int vk_fg_frame(TexBackend *b, uint64_t cur_frame, double *hold, TexBackend *gen
         for (size_t g = 0; g < ng; g++) {
             if (fg_img_ensure(&N.gen_out[out_bank][g], b->width, b->height, VK_FORMAT_R8G8B8A8_UNORM, 0)) {
                 run_synth_pass(cb, F.out_view[g], F.out_view[g], v_fin, N.clean[cur].view,
-                               VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, &N.gen_out[out_bank][g], 0.5f, 0.0f,
+                               VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                               VK_NULL_HANDLE, VK_NULL_HANDLE, false, &N.gen_out[out_bank][g], 0.5f, 0.0f,
                                N.clean_exact_hud ? 2 : 1, 2, false);
                 gen[g] = &N.gen_out[out_bank][g].tex;
             } else {

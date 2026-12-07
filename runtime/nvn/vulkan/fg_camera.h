@@ -234,3 +234,64 @@ static inline bool fg_reproject_pixel(const float mat[16], const float unproj[4]
     *out_z_dst = cw;
     return true;
 }
+
+// v104 Pure-C reference mirror of full-res depth-guided per-pixel Z-buffer & disocclusion candidate selection
+// (matches k_npu_synth_frag_src use_eng_depth path so host ASan/UBSan tests lock down silhouette & disocclusion math).
+typedef struct {
+    float vx, vy;   // motion vector (Prev -> Curr, UV)
+    float lz;       // candidate layer log2(Z_m)
+    float trust;    // [0, 1] (< -0.5 indicates camera cut)
+    float w_spat;   // bilinear spatial corner weight [0, 1]
+} FgSynthCand;
+
+typedef struct {
+    int tier;       // 0=none, 1=disocc, 2=both
+    int vis_mode;   // 0=blend(prev,curr), 1=curr_only (occ=1), 2=prev_only (occ=0)
+    float z_eff;    // effective layer log2(Z_m)
+    float score;    // lower is better within same depth layer
+} FgSynthEval;
+
+static inline FgSynthEval fg_synth_eval_cand(const FgSynthCand *c, bool oob0, bool oob1,
+                                             float lz0, float lz1, float color_err) {
+    FgSynthEval e = {0, 0, 99.0f, 1e6f};
+    if (c->trust < 0.25f) return e;  // reject camera cuts (-1) AND low-trust chaotic/lens-clip vectors!
+    if (!oob0 && !oob1 &&
+        fabsf(lz0 - c->lz) < 0.50f && fabsf(lz1 - c->lz) < 0.50f && fabsf(lz0 - lz1) < 0.30f) {
+        if (color_err > 0.35f && c->trust < 0.55f) return e;  // reject chaotic dynamic mismatch
+        e.tier = 2;
+        e.vis_mode = 0;
+        e.z_eff = 0.5f * (lz0 + lz1);
+        e.score = color_err + 0.12f * (1.0f - c->trust) + 0.01f * (1.0f - c->w_spat);
+        return e;
+    }
+    if (!oob1 && fabsf(lz1 - c->lz) < 0.50f && (oob0 || lz0 < lz1 - 0.32f)) {
+        e.tier = 1;
+        e.vis_mode = 1;  // Prev occluded by closer foreground -> pure Curr(u1)
+        e.z_eff = lz1;
+        e.score = 0.08f + 0.12f * (1.0f - c->trust) + 0.01f * (1.0f - c->w_spat);
+        return e;
+    }
+    if (!oob0 && fabsf(lz0 - c->lz) < 0.50f && (oob1 || lz1 < lz0 - 0.32f)) {
+        e.tier = 1;
+        e.vis_mode = 2;  // Curr occluded by closer foreground -> pure Prev(u0)
+        e.z_eff = lz0;
+        e.score = 0.08f + 0.12f * (1.0f - c->trust) + 0.01f * (1.0f - c->w_spat);
+        return e;
+    }
+    return e;
+}
+
+static inline bool fg_synth_cand_better(const FgSynthEval *cand, const FgSynthEval *best) {
+    if (cand->tier <= 0) return false;
+    if (best->tier <= 0) return true;
+    // Closer verified foreground (TIER_BOTH) strictly occludes anything farther behind it (Z-buffer!)
+    if (cand->tier == 2 && cand->z_eff < best->z_eff - 0.32f) return true;
+    if (best->tier == 2 && best->z_eff < cand->z_eff - 0.32f) return false;
+    // Two disoccluded layers at different depths: closer layer occludes farther background/sky
+    if (cand->tier == 1 && best->tier == 1 && fabsf(cand->z_eff - best->z_eff) > 0.32f) {
+        return cand->z_eff < best->z_eff;
+    }
+    // Same depth layer: prefer TIER_BOTH over TIER_DISOCC, else lower score
+    if (cand->tier != best->tier) return cand->tier > best->tier;
+    return cand->score < best->score;
+}

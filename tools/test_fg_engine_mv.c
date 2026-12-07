@@ -294,13 +294,68 @@ static int test_scene_depth_and_aspect_guards(void) {
     return 0;
 }
 
+static int test_v104_depth_exact_synth(void) {
+    // 1) Foreground pillar / Link ear tip (Z=3m, lz=1.585) moving over cave wall (Z=15m, lz=3.907):
+    FgSynthCand c_fg = {-0.015f, 0.0f, log2f(3.0f), 0.95f, 0.4f};
+    FgSynthCand c_bg = {-0.003f, 0.0f, log2f(15.0f), 0.98f, 0.6f};
+
+    // Case A: Pixel INSIDE Link's ear tip at t=0.5 (both endpoints hit Z=3m for c_fg; c_bg sees wall+ear or wall+wall)
+    FgSynthEval ef_in = fg_synth_eval_cand(&c_fg, false, false, log2f(3.0f), log2f(3.0f), 0.04f);
+    FgSynthEval eb_in = fg_synth_eval_cand(&c_bg, false, false, log2f(15.0f), log2f(3.0f), 0.35f);
+    CHECK(ef_in.tier == 2 && ef_in.vis_mode == 0, "FG interior should be TIER_BOTH blend");
+    CHECK(eb_in.tier == 1 && eb_in.vis_mode == 2, "BG occluded by FG in Curr should be TIER_DISOCC prev_only");
+    CHECK(fg_synth_cand_better(&ef_in, &eb_in) && !fg_synth_cand_better(&eb_in, &ef_in),
+          "Closer FG TIER_BOTH MUST win Z-buffer over BG TIER_DISOCC!");
+
+    // Case B: Pixel 2 px OUTSIDE Link's ear tip (at R1's ear position, which is cave wall at t=0.5!):
+    //   c_fg lands on wall (15m) at u0 and wall (15m) at u1 -> MUST be rejected (TIER_NONE)!
+    //   c_bg lands on wall (15m) at u0 and ear (3m) at u1 -> MUST be TIER_DISOCC prev_only (zero floating R1 ear!)
+    FgSynthEval ef_out = fg_synth_eval_cand(&c_fg, false, false, log2f(15.0f), log2f(15.0f), 0.02f);
+    FgSynthEval eb_out = fg_synth_eval_cand(&c_bg, false, false, log2f(15.0f), log2f(3.0f), 0.40f);
+    CHECK(ef_out.tier == 0, "FG cand landing on BG depth MUST be rejected!");
+    CHECK(eb_out.tier == 1 && eb_out.vis_mode == 2, "Disoccluded wall ahead of ear MUST take Prev(u0)!");
+    CHECK(fg_synth_cand_better(&eb_out, &ef_out), "Clean BG disocclusion MUST beat rejected FG!");
+
+    // Case C: Asymmetry check — FG cand landing on wall (15m) at u0 and FG (3m) at u1 MUST NOT leak FG!
+    FgSynthEval ef_leak = fg_synth_eval_cand(&c_fg, false, false, log2f(15.0f), log2f(3.0f), 0.05f);
+    CHECK(ef_leak.tier == 0, "FG cand with farther other endpoint (15m > 3m) MUST NOT leak!");
+
+    // Case D: Trailing edge disocclusion (wall newly revealed in Curr behind moving pillar):
+    FgSynthEval eb_trail = fg_synth_eval_cand(&c_bg, false, false, log2f(3.0f), log2f(15.0f), 0.40f);
+    CHECK(eb_trail.tier == 1 && eb_trail.vis_mode == 1, "Trailing disocclusion MUST take Curr(u1)!");
+
+    // Case E: High-contrast crisp stair rim (ce=0.22, trustworthy static depth match) stays TIER_BOTH!
+    FgSynthEval e_stair = fg_synth_eval_cand(&c_fg, false, false, log2f(3.1f), log2f(3.0f), 0.22f);
+    CHECK(e_stair.tier == 2 && e_stair.vis_mode == 0, "High-contrast depth-verified stair rim MUST stay TIER_BOTH!");
+
+    // Case F: Chaotic dynamic limb (high ce=0.55 & low trust=0.20) MUST be rejected!
+    FgSynthCand c_chaos = {0.03f, -0.02f, log2f(3.0f), 0.20f, 0.5f};
+    FgSynthEval e_chaos = fg_synth_eval_cand(&c_chaos, false, false, log2f(3.0f), log2f(3.0f), 0.55f);
+    CHECK(e_chaos.tier == 0, "Chaotic low-trust high-color-error dynamic cand MUST be rejected!");
+
+    // Case G: Steep sloping floor (Z=2.0..2.8m across cell -> midpoint Z=2.4m vs corner Z=2.0m/2.8m) MUST pass!
+    FgSynthCand c_floor = {0.0f, 0.01f, log2f(2.0f), 0.95f, 0.5f};
+    FgSynthEval e_floor = fg_synth_eval_cand(&c_floor, false, false, log2f(2.4f), log2f(2.45f), 0.03f);
+    CHECK(e_floor.tier == 2, "Steep sloping floor within 0.50 log2 tolerance MUST pass TIER_BOTH!");
+
+    // Case H: Camera cut (trust = -1.0) & low-trust lens-clip garbage (trust = 0.05) MUST be rejected even on disocclusion!
+    FgSynthCand c_cut = {0.0f, 0.0f, log2f(5.0f), -1.0f, 1.0f};
+    FgSynthEval e_cut = fg_synth_eval_cand(&c_cut, false, false, log2f(5.0f), log2f(5.0f), 0.0f);
+    CHECK(e_cut.tier == 0, "Camera cut sentinel MUST be rejected!");
+    FgSynthCand c_clip = {0.04f, -0.02f, log2f(15.0f), 0.05f, 0.5f};
+    FgSynthEval e_clip = fg_synth_eval_cand(&c_clip, false, false, log2f(0.4f), log2f(15.0f), 0.0f);
+    CHECK(e_clip.tier == 0, "Low-trust (0.05) lens-clip vector MUST NOT pass TIER_DISOCC!");
+    return 0;
+}
+
 int main(void) {
     if (test_cam_validation_and_large_world()) return 1;
     if (test_fwd_bwd_symmetry_and_revz()) return 1;
     if (test_cut_detection()) return 1;
     if (test_depth_disocclusion_logic()) return 1;
     if (test_scene_depth_and_aspect_guards()) return 1;
+    if (test_v104_depth_exact_synth()) return 1;
     if (test_npu_v2_weights_and_forward()) return 1;
-    printf("[test_fg_engine_mv] ALL PASS (FP64 M_rel, RevZ/StdZ symmetry, cuts, disocclusion, depth/aspect guards, NpuJointNet v2)\n");
+    printf("[test_fg_engine_mv] ALL PASS (FP64 M_rel, RevZ/StdZ symmetry, cuts, disocclusion, depth/aspect guards, v104 depth-exact synth, NpuJointNet v2)\n");
     return 0;
 }
