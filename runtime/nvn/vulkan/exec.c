@@ -36,6 +36,7 @@
 #include "shader_meta_cache.h"
 #include "render_policy.h"
 #include "ui_font_snap_policy.h"
+#include "ui_shadow_align.h"
 #include "upsample_policy.h"
 #include "fg_camera.h"
 #include "vk.h"
@@ -10273,6 +10274,8 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     size >= 0x60 ? f[22] : 0, size >= 0x60 ? f[23] : 0, size >= 0x230 ? f[132] : 0, size >= 0x230 ? f[133] : 0,
                     size >= 0x230 ? f[134] : 0, size >= 0x230 ? f[135] : 0);
         }
+        static uint64_t map_frame, map_clear_frame = ~0ull;
+        static UiTextShadowRing g_ui_text_shadows;
         // TOTK: its layouts are 1920x1080 units through an orthographic 16:9 camera (cb3[0..3] = 1/960 across, the last
         // row 0 0 0 1), not widened by the camera hooks. On the wide image each draws in the middle 16:9 part, in its
         // own proportions (the projection's x row / g; text: its one matrix's x row), and a pane as wide as the layout,
@@ -10325,7 +10328,6 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 // one before, the layout spreads out with the terrain: each pane goes g times farther from the middle
                 // keeping its shape (past the 16:9 side, 960: moved by the margin it gained), a piece reaching past
                 // the sides (the frame's bands, -1125..1125) stretches whole, and text keeps its origin.
-                static uint64_t map_frame, map_clear_frame = ~0ull;
                 uint64_t pf = renderer_present_count();
                 bool is_map_terrain = size >= 0x230 && fabsf(f[132] - 2250.0f) < 0.5f && fabsf(f[133] - 1080.0f) < 0.5f &&
                                       fabsf(f[134] + 1125.0f) < 0.5f && fabsf(f[19]) < 1.0f;
@@ -10500,29 +10502,38 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 } else {
                     m[3] += dx_hud / (960.0f * g);
                     m[7] += dy / 540.0f;
+                    ui_text_shadow_reconcile(&g_ui_text_shadows, pf, vk_pending_seq(), stat_draws,
+                                             f[3], f[7], m[3], m[7], g);
                 }
                 if (!c.ptr) c = vk_transient_copy(stack_buf, size, 256);
                 return ubo_span(c, size);
+            } else if (size < 0x230) {
+                ui_text_shadow_reconcile(&g_ui_text_shadows, renderer_present_count(), vk_pending_seq(), stat_draws,
+                                         f[3], f[7], f[3], f[7], 1.0f);
             }
         }
-        // TOTK 1.4.3 blurred text drop-shadow quad (fs 7234786660b77508, size 0x100): its 4x4 NDC transform sits
-        // at f[8..23] instead of f[0..15] (row 0 = f[8..11] X, row 1 = f[12..15] Y, row 3 = 0 0 0 1). Narrow its X
-        // row by g so blurred drop shadows align 1:1 directly behind their 16:9-narrowed text on 20:9 displays.
-        if (g_game_version == 143 && pass_is_out && g_cur_fs_hash == 0x7234786660b77508ull && size == 0x100 &&
-            f[8] > 0 && f[9] == 0 && f[10] == 0 && f[12] == 0 && f[13] > 0 && f[14] == 0 &&
-            f[20] == 0 && f[21] == 0 && f[22] == 0 && f[23] == 1.0f) {
+        // TOTK 1.4.3 blurred text drop-shadow quad (fs 7234786660b77508, NDC transform at f[8..23]):
+        // Narrow X by g, apply map/load/HUD shift up front, and record the host-mapped transient UBO
+        // pointer so the paired crisp nn::font text draw immediately following reconciles m[11]/m[15]
+        // to the exact same shift (zero drift across Loading tips, HUD clock/temp, and notifications).
+        if (g_game_version == 143 && pass_is_out && g_cur_fs_hash == 0x7234786660b77508ull &&
+            ui_text_shadow_match_cbuf(size, f)) {
             extern bool widescreen_allowed(void);
             extern float widescreen_hud_top(float x, float y);
             extern float widescreen_hud_top_x(float x, float y);
+            uint64_t pf = renderer_present_count();
             float x = f[11] * 960.0f, y = f[15] * 540.0f;
             float g = widescreen_allowed() ? widescreen_factor() : 1.0f;
             float dy = widescreen_hud_top(x, y);
-            if (g > 1.001f || dy != 0) {
-                float m[64];
-                memcpy(m, f, sizeof m);
-                if (g > 1.001f) {
+            bool wide = g > 1.001f;
+            if (wide || dy != 0 || (x >= 300.0f && y <= -120.0f)) {
+                float m[128];
+                memcpy(m, f, (size_t)size);
+                if (wide) {
+                    bool map = map_frame && pf - map_frame <= 1 && wide_map_on();
                     for (int i = 8; i < 12; i++) m[i] /= g;
-                    if (g_totk_load_frame == renderer_present_count() && f[11] > 0.25f) m[11] += (g - 1.0f) / g;
+                    if (map) m[11] = f[11];
+                    else if (g_totk_load_frame == pf && f[11] > 0.25f) m[11] += (g - 1.0f) / g;
                     else {
                         float dx = widescreen_hud_top_x(x, y);
                         if (dx == 0) dx = hud_text_dx_143(x, y);
@@ -10530,7 +10541,10 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     }
                 }
                 m[15] += dy / 540.0f;
-                return ubo_span(vk_transient_copy(m, sizeof m, 256), size);
+                VkSpan sc = vk_transient_copy(m, size, 256);
+                ui_text_shadow_record(&g_ui_text_shadows, pf, vk_pending_seq(), stat_draws,
+                                      (float *)sc.ptr, f, m[11], m[15], wide ? g : 1.0f);
+                return ubo_span(sc, size);
             }
         }
         if (widescreen_ui_centred() && f[12] == 0 && f[13] == 0 && f[14] == -1.0f &&

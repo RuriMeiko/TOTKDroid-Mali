@@ -1957,17 +1957,20 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         const char *fa = getenv("LARECOMP_ADPF_FG30_AUTO");
         fg30_auto = fg30_base_us > 0 ? 0 : (!fa || atoi(fa) != 0);
     }
-    int eff_fm1_us = fg30_base_us > 0 ? fg30_base_us : (fg_hr ? 23000 : 26500);
-    if (fm == 1 && !rt_in_cutscene() && fg30_auto && slot == 0) {
+    int eff_fm1_us = fg30_base_us > 0 ? fg30_base_us : (fg_hr ? 23000 : 26000);
+    // v105: In fm==1 (already 30.43 fps), keep adpf_fm1_auto_target_us active even when rt_in_cutscene() triggers
+    // (cutscenes already clear fg_hr -> cooler !fg_hr curve; bypassing with a fixed 29.5 ms lock starved heavy
+    // 4,400-draw scenes/dialogues straight down to 16-18 fps with 0.6 ms GPU wait in the v104 live log!).
+    if (fm == 1 && fg30_auto && slot == 0) {
         uint64_t crit_ns = work_ns > gpu_ns ? work_ns : gpu_ns;
         eff_fm1_us = adpf_fm1_auto_target_us(&fm1_auto_st, (float)crit_ns / 1e6f, fg_hr, cur_tl, cur_hm, cur_bt);
-    } else if (fm == 1 && !rt_in_cutscene() && fg30_auto && fm1_auto_st.tgt_us > 0) {
+    } else if (fm == 1 && fg30_auto && fm1_auto_st.tgt_us > 0) {
         eff_fm1_us = fm1_auto_st.tgt_us;
     }
     if (!target_override_us) {
         extern int vk_between_fps(void);
         uint64_t mode_ns = 0;
-        if (fm == 1) mode_ns = rt_in_cutscene() ? 29500000ull : (uint64_t)eff_fm1_us * 1000ull;
+        if (fm == 1) mode_ns = (uint64_t)eff_fm1_us * 1000ull;
         else if (fm == 3) mode_ns = 50000000ull;
         else if (game_30 && !fg_hr && (fm == 0 || fm == 2 || fm == 4 || fm == 5)) {
             mode_ns = 31000000ull;  // game itself is locked to 30 fps (cutscene / map / inventory / dialogue / Game Over)
@@ -1984,7 +1987,7 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             movie_showing_opening() && !getenv("LARECOMP_MOVIE_FPS"))
             mode_ns = 30000000ull;
 #endif
-        if (fm == 1 && !rt_in_cutscene() && fg30_auto) target_ns = mode_ns;
+        if (fm == 1 && fg30_auto) target_ns = mode_ns;
         else if (target_ns < mode_ns) target_ns = mode_ns;
     }
     int eff_margin = margin_pct;
@@ -1994,9 +1997,9 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         int bt = cur_bt;
         // Gate headroom inflation on cur_tl >= 1 so noisy headroom=0.85-0.91 at status 0 (cold room, 35.9C batt)
         // never downclocks 40.58 fps into 30/35 fps plateaus.
-        // v99: When fg30_auto manages fm==1, honor its closed-loop thermal-safe target directly instead of slamming
-        // a hard 29.5 ms floor; otherwise keep v98e's graded floor_30.
-        uint64_t floor_30 = (fm == 1 && !rt_in_cutscene() && fg30_auto) ? (uint64_t)eff_fm1_us * 1000ull
+        // v99/v105: When fg30_auto manages fm==1, honor its closed-loop thermal-safe target directly instead of
+        // slamming a hard 29.5 ms floor; otherwise keep v98e's graded floor_30.
+        uint64_t floor_30 = (fm == 1 && fg30_auto) ? (uint64_t)eff_fm1_us * 1000ull
                           : (fg_hr && tl <= 2 && hm < 800 && (bt <= 0 || bt < 410)) ? (uint64_t)eff_fm1_us * 1000ull
                           : (fg_hr && hm < 880) ? 26500000ull
                           : (fm == 1 && hm < 920) ? 29500000ull
@@ -2022,14 +2025,23 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         int tl_cap = (cur_hm >= 920) ? 1
                    : (cur_tl >= 3 || (cur_tl >= 2 && (!fg_hr || cur_hm >= 800)) || (game_30 && !fg_hr) || (fm == 1 && !fg_hr && cur_tl >= 1)) ? 2
                    : (cur_tl >= 1 ? (fg_hr ? 3 : 2) : 4);
-        // v98: In 30 fps mode, guest game loop averages ~2-5 ms (Lookout Landing = 2.29 ms); avoid boosting 3-4 idle
-        // guest worker threads in ADPF unless s_game_ms actually climbs (saves -0.8 to -1.5 W on Cortex-X4 cluster!).
+        // v98/v105: In 30 fps mode, avoid boosting idle guest worker threads on light scenes (saves -0.8 to -1.5 W),
+        // BUT promote 1-2 busy guest workers on demand when critical-path CPU time (s_crit_ms = period - vsync - gpu_wt)
+        // exceeds 25.5 / 28.5 ms (prevents 40-96 ms [kernel] core 0 worker starvation stalls in heavy open-world areas!).
         if (fm == 1) {
             static int fm1_extra_cap = 0;
-            if (s_game_ms > 15.0f) fm1_extra_cap = 2;
-            else if (s_game_ms > 11.0f) { if (fm1_extra_cap < 1) fm1_extra_cap = 1; }
-            else if (s_game_ms < 8.0f) fm1_extra_cap = 0;
-            else if (s_game_ms < 12.5f && fm1_extra_cap > 1) fm1_extra_cap = 1;
+            static float s_crit_ms = 0.0f;
+            if (slot == 0 && work_ns > 0) {
+                float cw = (float)work_ns / 1e6f;
+                if (cw > 65.0f) cw = 65.0f;
+                s_crit_ms = s_crit_ms > 0.0f ? (cw > s_crit_ms ? s_crit_ms * 0.75f + cw * 0.25f : s_crit_ms * 0.92f + cw * 0.08f) : cw;
+            }
+            bool allow_boost = cur_tl < 3 && cur_hm < 750 && (cur_bt <= 0 || cur_bt < 410);
+            if (s_game_ms > 15.0f || (allow_boost && s_crit_ms > 28.5f)) fm1_extra_cap = 2;
+            else if (s_game_ms > 11.0f || (allow_boost && s_crit_ms > 25.5f)) { if (fm1_extra_cap < 1) fm1_extra_cap = 1; }
+            else if (s_game_ms < 8.0f && s_crit_ms < 22.0f) fm1_extra_cap = 0;
+            else if (s_game_ms < 12.5f && s_crit_ms < 26.0f && fm1_extra_cap > 1) fm1_extra_cap = 1;
+            if (!allow_boost && fm1_extra_cap > 1) fm1_extra_cap = 1;
             if (tl_cap > fm1_extra_cap) tl_cap = fm1_extra_cap;
         }
         if (eff_max_extra > tl_cap) eff_max_extra = tl_cap;
@@ -2159,11 +2171,13 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
                 if (s_render_tid > 0) apply_uclamp_max(s_render_tid, want_umax, "render", &ur_log);
             }
         }
-        // v100c: Anti-Stage-10 cap_pct: never blast 165% ADPF overrun at hot tl==2 (cur_bt>=400 / hm>=650), which
-        // spiked SKIN to 45.35 C and tripped ColorOS horae Stage 10's 2.6 W / 15 FPS wall in v100b!
+        // v100c/v105: Anti-Stage-10 cap_pct: never blast 165% ADPF overrun at hot tl==2 (spiked SKIN to 45.35 C
+        // -> horae Stage 10 15 FPS wall in v100b). In fm==1, trigger gentle rescue at >33.5 ms (just over 32.87 ms
+        // deadline) and allow a Stage-10-safe 122% rescue at tl==2 while hm<700 && bt<41.0 C so 30.43 fps holds flat.
+        uint64_t rescue_ns = (fm == 1) ? 33500000ull : 36000000ull;
         uint64_t cap_pct = cur_tl >= 3 ? 105ull : (cur_tl == 2 ? 110ull : (cur_tl == 1 ? 116ull : 122ull));
-        if (cur_tl <= 1 && work_ns > 36000000ull && cap_pct < 145ull) cap_pct = 145ull;
-        else if (cur_tl == 2 && cur_hm < 650 && (cur_bt <= 0 || cur_bt < 400) && work_ns > 36000000ull && cap_pct < 125ull) cap_pct = 125ull;
+        if (cur_tl <= 1 && work_ns > rescue_ns && cap_pct < 145ull) cap_pct = 145ull;
+        else if (cur_tl == 2 && cur_hm < 700 && (cur_bt <= 0 || cur_bt < 410) && work_ns > rescue_ns && cap_pct < 122ull) cap_pct = 122ull;
         else if (cur_tl >= 3 && work_ns > 42000000ull && cap_pct < 112ull) cap_pct = 112ull;
         if (gpu_ns && wd) {
             int64_t now = (int64_t)plat_now_ns(), cpu = (int64_t)(work_ns ? work_ns : 1), gpu = (int64_t)gpu_ns;

@@ -1218,36 +1218,9 @@ static int fix_atmo_throttle(Cpu *c) {
     }
     return 3;
 }
-// Native FrameBufferMultiFilter CapturePane 20:9 UV fix (main+0x028fbc04: fdiv s0, s0, s9).
-// Partial CapturePanes (e.g., Quick Weapon Switch 72x200 fade masks at x=+-816) are drawn inside the
-// centered 16:9 UI box (scaled by 1/g), while the source framebuffer is 20:9. Scaling layout width s9
-// by g (only when pane_w < layout_w - 0.5) aligns UV center (0x028fbc04), UV scale (0x028fbc28), and
-// filter tap step (0x028fbc38) simultaneously with the 20:9 framebuffer pixels directly behind the pane.
-// Fullscreen CapturePanes (pane_w >= layout_w) are stretched to 20:9 by full_width handling and stay untouched.
-static int fix_capture_pane_wide(Cpu *c) {
-    extern bool widescreen_allowed(void);
-    extern float widescreen_factor(void);
-    static int off = -1;
-    if (off < 0) off = getenv("LARECOMP_NO_NATIVE_CAPTURE_WIDE") != NULL;
-    if (off || !widescreen_allowed()) return 0;
-    float g = widescreen_factor();
-    if (!(g > 1.001f)) return 0;
-    uint64_t p_addr = c->x[28] + 0x28;
-    if (!c->x[28] || !rt_in_guest(p_addr, 4)) return 0;
-    float pane_w = 0.0f;
-    memcpy(&pane_w, (const void *)(uintptr_t)p_addr, 4);
-    float layout_w = vget(c, 9);
-    if (layout_w > 100.0f && pane_w > 0.0f && pane_w < layout_w - 0.5f) {
-        vset(c, 9, layout_w * g);
-        static bool logged;
-        if (!logged) {
-            logged = true;
-            LOG("[totk] native CapturePane 20:9 UV fix active (layout_w %.0f -> %.1f for pane_w %.0f, g=%.4f)\n",
-                layout_w, layout_w * g, pane_w, g);
-        }
-    }
-    return 0;  // execute original fdiv s0, s0, s9 with updated s9
-}
+// v105: Removed fix_capture_pane_wide (main+0x028fbc04, FrameBufferMultiFilter): ARM64 disassembly proved s9 is
+// pane_w (1934) and [x28,#0x28] is layout_w (1920) -- reading them backwards stretched fullscreen blur UVs by g!
+// Partial Quick-Switch CapturePanes run through nn::ui2d::CapturePane (main+0x001c030c) below.
 // Native nn::ui2d::CapturePane 20:9 UV fix (main+0x001c030c: fdiv s6, s10, s6).
 // s10 = pane_w (e.g. 72.0 for Quick Weapon Switch edge fade masks), s6 = layout_w (1920.0).
 // Capture shader evaluates u = 0.5 + (v_pos_x * pane_w + pane_center_x) / layout_w via
@@ -1630,7 +1603,6 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {143, 0x7000683700, 0, 0xbc2778c7, fix_shadow_cull_far, "far-cascade shadow caster cull threshold"},
     {143, 0x70000bf360, 0, 0x3954c108, fix_cubemap_throttle, "cubemap/IBL scheduler throttle"},
     {143, 0x7000760cc0, 0, 0xb94a9008, fix_atmo_throttle, "atmosphere/sky LUT throttle"},
-    {143, 0x70028fbc04, 0, 0x1e291800, fix_capture_pane_wide, "CapturePane 20:9 UV"},
     {143, 0x70001c030c, 0, 0x1e261946, fix_capture_pane_uv_wide, "CapturePane 20:9 UV (nn::ui2d)"},
     {143, 0x70000b3794, 0x70000b37d0, 0xbd42ca60, fix_shadow_stagger_calc, "shadow cascade stagger (calc)"},
     {143, 0x70000c6608, 0x70000c6618, 0xaa1403e0, fix_shadow_stagger_cull, "shadow cascade stagger (cull)"},
@@ -1650,8 +1622,6 @@ static const Guard guards[] = {
     {0x7000b866c4, 0x94000c6d}, {0x7000b87574, 0x91013260},
     {0x70000bf354, 0xf940f800}, {0x70000bf358, 0xb40003e0}, {0x70000bf35c, 0xf9400668},
     {0x70000bf364, 0x34000388}, {0x70000bf36c, 0x94000451},
-    {0x70028fbc00, 0x1e214021}, {0x70028fbc08, 0x79409348}, {0x70028fbc0c, 0x2d450f82},
-    {0x70028fbc28, 0x1e221922}, {0x70028fbc38, 0x1e201929},
     {0x70001c02ec, 0x2d454106}, {0x70001c0300, 0x1e2418c4}, {0x70001c0318, 0x1e301922},
     {0x70001c0324, 0x2d070be6}, {0x70001c0328, 0x1e2a1821},
     {0x70006287bc, 0x2d074a91}, {0x70006287c8, 0x2d084a91}, {0x70006287d4, 0x2d094a91},
