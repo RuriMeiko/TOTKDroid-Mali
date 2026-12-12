@@ -158,6 +158,9 @@ typedef struct TexBackend {
     uint32_t cw_lv, cw_l0, cw_l1, cw_x0, cw_y0, cw_x1, cw_y1;
     uint16_t view_slots[4];  // the view_tab slots this texture's views went into (textures.c views_forget)
     uint8_t view_count;      // 0..4 of them; 5: more than that - views_forget scans the table
+    uint64_t *strip_hashes;     // per-GOB-row-strip hashes for incremental large BC uploads (textures.c)
+    uint32_t strip_hashes_cap;  // allocated capacity of strip_hashes
+    bool strip_hashes_valid;    // true when strip_hashes matches current b->image contents
 } TexBackend;
 
 VkFormat vk_view_format(NvnTexture *t, VkFormat vf);  // the format a view asking for vf gets (textures.c)

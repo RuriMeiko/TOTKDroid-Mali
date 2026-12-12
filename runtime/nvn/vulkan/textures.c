@@ -766,9 +766,11 @@ static uint32_t level_h(const TexBackend *b, uint32_t lv) { uint32_t v = b->heig
 static void bc_shadow_destroy(TexBackend *b);
 
 // wb x hb blocks of a BC texture the GPU lacks (bsize bytes each, rows of blocks) decoded into level lv of its image,
-// at layer (3D: slice z); the decoded size. *decode_ns (when given): the decode's time.
-static uint64_t bc_upload_blocks(VkCommandBuffer cb, TexBackend *b, const uint8_t *blocks, uint32_t wb, uint32_t hb,
-                                 uint32_t bsize, uint32_t lv, uint32_t layer, uint32_t z, uint64_t *decode_ns) {
+// starting at texel row y_tex (multiple of 4), at layer (3D: slice z); the decoded size. *decode_ns (when given): decode time.
+static uint64_t bc_upload_blocks_y(VkCommandBuffer cb, TexBackend *b, const uint8_t *blocks, uint32_t wb, uint32_t hb,
+                                   uint32_t y_tex, uint32_t bsize, uint32_t lv, uint32_t layer, uint32_t z, uint64_t *decode_ns) {
+    uint32_t iw = level_w(b, lv), ih = level_h(b, lv);
+    if (y_tex >= ih || !wb || !hb) return 0;
     uint32_t bpp;
     bc_target(b->bc_vf, &bpp);
     uint64_t out_size = bpp ? (uint64_t)wb * 4 * hb * 4 * bpp : (uint64_t)wb * hb * 16;
@@ -776,13 +778,20 @@ static uint64_t bc_upload_blocks(VkCommandBuffer cb, TexBackend *b, const uint8_
     uint64_t decode_start = decode_ns ? SDL_GetTicksNS() : 0;
     bc_decode_par(b->bc_vf, blocks, wb, hb, bsize, s.ptr, bpp);  // (bpp 0: BC1 -> ASTC 4x4)
     if (decode_ns) *decode_ns = SDL_GetTicksNS() - decode_start;
-    uint32_t iw = level_w(b, lv), ih = level_h(b, lv);
+    uint32_t copy_h = hb * 4;
+    if (y_tex + copy_h > ih) copy_h = ih - y_tex;
     VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = wb * 4, .bufferImageHeight = hb * 4,
-                            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv, layer, 1}, .imageOffset = {0, 0, (int32_t)z},
-                            .imageExtent = {iw < wb * 4 ? iw : wb * 4, ih < hb * 4 ? ih : hb * 4, 1}};
+                            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv, layer, 1},
+                            .imageOffset = {0, (int32_t)y_tex, (int32_t)z},
+                            .imageExtent = {iw < wb * 4 ? iw : wb * 4, copy_h, 1}};
     vk_dl_note_upload((void *)b->image, rg.imageExtent.width, rg.imageExtent.height, lv);
     vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
     return out_size;
+}
+
+static uint64_t bc_upload_blocks(VkCommandBuffer cb, TexBackend *b, const uint8_t *blocks, uint32_t wb, uint32_t hb,
+                                 uint32_t bsize, uint32_t lv, uint32_t layer, uint32_t z, uint64_t *decode_ns) {
+    return bc_upload_blocks_y(cb, b, blocks, wb, hb, 0, bsize, lv, layer, z, decode_ns);
 }
 #endif
 
@@ -790,6 +799,7 @@ static void destroy_image(TexBackend *b) {
 #ifdef __ANDROID__
     bc_shadow_destroy(b);
 #endif
+    b->strip_hashes_valid = false;
     views_forget(b);
     if (b->image || b->mem) defer((Dead){.img = b->image, .mem = b->mem});  // (never the same allocation twice)
     b->image = VK_NULL_HANDLE;
@@ -1173,6 +1183,10 @@ void backend_texture_destroyed(NvnTexture *t) {
     texture_snapshot_forget(b);
     tex_check_forget(b);
     free(b->pending_rgba);
+    free(b->strip_hashes);
+    b->strip_hashes = NULL;
+    b->strip_hashes_cap = 0;
+    b->strip_hashes_valid = false;
     free(b);
     t->backend = NULL;
 }
@@ -1529,6 +1543,201 @@ static void tex_check_forget(TexBackend *b) {  // (before b is freed)
     while (tcheck_cur == b) pthread_cond_wait(&tcheck_idle, &tcheck_lock);
     pthread_mutex_unlock(&tcheck_lock);
 }
+#ifdef __ANDROID__
+// Bit-exact incremental 1D horizontal Tegra GOB-row-strip upload for large dynamic BC textures
+// (e.g. TOTK's 5120x5120 BC4 streaming megatexture). Each horizontal GOB block-row is a contiguous
+// strip in Tegra block-linear memory and deswizzles bit-identically via tegra_deswizzle() with height shb.
+// LARECOMP_TEX_STRIP_DIFF=0 disables (falls back to full-texture upload).
+static bool bc_strip_diff_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_TEX_STRIP_DIFF");
+        on = !e || atoi(e) != 0;
+    }
+    return on != 0;
+}
+
+static bool bc_strip_diff_eligible(const NvnTexture *t, const TexBackend *b, uint64_t total, bool linear) {
+    (void)t;
+    if (!bc_strip_diff_on()) return false;
+    if (!b->bc_vf || b->bc_shadow || linear || b->gpu_owned || b->scalable || b->discarded) return false;
+    if (b->depth != 1 || b->samples != 1 || b->tp > 0 || total < (512u << 10)) return false;
+    return true;
+}
+
+static bool bc_strip_count(const NvnTexture *t, uint32_t layers, uint32_t skip, uint32_t levels, uint64_t layer_size,
+                           uint32_t bsize, uint32_t *out_total) {
+    uint32_t per_layer = 0;
+    for (uint32_t lv = skip; lv < levels; lv++) {
+        LevelLayout l = tegra_level(&t->layout, lv);
+        if (l.block_depth_log2 != 0 || l.d != 1 || !l.wb || !l.hb) return false;
+        uint32_t gob_rows = 8u << l.block_height_log2;
+        uint32_t nstrips = (l.hb + gob_rows - 1) / gob_rows;
+        uint64_t gob_cols = ((uint64_t)l.wb * bsize + 63u) / 64u;
+        uint64_t strip_sz = gob_cols * (512ull << l.block_height_log2);
+        uint64_t end_off = (lv + 1 < levels) ? tegra_level(&t->layout, lv + 1).offset : layer_size;
+        if (l.offset > end_off || (uint64_t)nstrips * strip_sz > end_off - l.offset) return false;
+        if (nstrips > 65536u - per_layer) return false;
+        per_layer += nstrips;
+    }
+    if (!per_layer || !layers || per_layer > 65536u / layers) return false;
+    *out_total = per_layer * layers;
+    return true;
+}
+
+static void bc_populate_strip_hashes(const NvnTexture *t, TexBackend *b, uint32_t layers, uint32_t levels,
+                                     uint64_t layer_size, uint32_t bsize) {
+    uint32_t total_strips = 0;
+    if (!bc_strip_count(t, layers, b->skip, levels, layer_size, bsize, &total_strips)) {
+        b->strip_hashes_valid = false;
+        return;
+    }
+    if (b->strip_hashes_cap < total_strips) {
+        uint64_t *nh = realloc(b->strip_hashes, (size_t)total_strips * sizeof *nh);
+        if (!nh) { b->strip_hashes_valid = false; return; }
+        b->strip_hashes = nh;
+        b->strip_hashes_cap = total_strips;
+    }
+    uint32_t idx = 0;
+    for (uint32_t layer = 0; layer < layers; layer++) {
+        for (uint32_t lv = b->skip; lv < levels; lv++) {
+            LevelLayout l = tegra_level(&t->layout, lv);
+            uint32_t gob_rows = 8u << l.block_height_log2;
+            uint32_t nstrips = (l.hb + gob_rows - 1) / gob_rows;
+            uint64_t gob_cols = ((uint64_t)l.wb * bsize + 63u) / 64u;
+            uint64_t strip_sz = gob_cols * (512ull << l.block_height_log2);
+            const uint8_t *src = (const uint8_t *)(uintptr_t)t->addr + layer * layer_size + l.offset;
+            for (uint32_t by = 0; by < nstrips; by++)
+                b->strip_hashes[idx++] = tex_hash_full(src + (uint64_t)by * strip_sz, strip_sz);
+        }
+    }
+    b->strip_hashes_valid = true;
+}
+
+static bool bc_try_incremental_strip_upload(NvnTexture *t, TexBackend *b, uint32_t layers, uint32_t levels,
+                                            uint64_t layer_size, uint32_t bsize, uint64_t total) {
+    if (!b->image || !b->strip_hashes_valid || !b->strip_hashes) return false;
+    uint32_t total_strips = 0;
+    if (!bc_strip_count(t, layers, b->skip, levels, layer_size, bsize, &total_strips) || total_strips > b->strip_hashes_cap)
+        return false;
+    static uint64_t *tmp_hashes;
+    static uint8_t *tmp_dirty;
+    static uint32_t tmp_cap;
+    if (tmp_cap < total_strips) {
+        uint64_t *nh = realloc(tmp_hashes, (size_t)total_strips * sizeof *nh);
+        if (!nh) return false;
+        tmp_hashes = nh;
+        uint8_t *nd = realloc(tmp_dirty, (size_t)total_strips * sizeof *nd);
+        if (!nd) return false;
+        tmp_dirty = nd;
+        tmp_cap = total_strips;
+    }
+    uint32_t idx = 0, dirty_strips = 0;
+    uint64_t dirty_bytes = 0, total_bytes = 0, max_dirty_strip_sz = 0;
+    for (uint32_t layer = 0; layer < layers; layer++) {
+        for (uint32_t lv = b->skip; lv < levels; lv++) {
+            LevelLayout l = tegra_level(&t->layout, lv);
+            uint32_t gob_rows = 8u << l.block_height_log2;
+            uint32_t nstrips = (l.hb + gob_rows - 1) / gob_rows;
+            uint64_t gob_cols = ((uint64_t)l.wb * bsize + 63u) / 64u;
+            uint64_t strip_sz = gob_cols * (512ull << l.block_height_log2);
+            const uint8_t *src = (const uint8_t *)(uintptr_t)t->addr + layer * layer_size + l.offset;
+            for (uint32_t by = 0; by < nstrips; by++) {
+                uint64_t sh = tex_hash_full(src + (uint64_t)by * strip_sz, strip_sz);
+                tmp_hashes[idx] = sh;
+                bool dirty = (sh != b->strip_hashes[idx]);
+                tmp_dirty[idx] = dirty ? 1 : 0;
+                if (dirty) {
+                    dirty_strips++;
+                    dirty_bytes += strip_sz;
+                    if (strip_sz > max_dirty_strip_sz) max_dirty_strip_sz = strip_sz;
+                }
+                total_bytes += strip_sz;
+                idx++;
+            }
+        }
+    }
+    if (dirty_strips == 0) {
+        // upload_texture_ex only invokes this path when h != old_data_hash; 0 dirty strips means
+        // strip_hashes drifted out of sync with b->image (interleaved CPU write) -> force clean full upload.
+        b->strip_hashes_valid = false;
+        return false;
+    }
+    if (dirty_bytes * 4 >= total_bytes * 3) return false;  // >=75% changed: full upload is cheaper
+    static uint8_t *strip_raw;
+    static size_t strip_raw_cap;
+    if (strip_raw_cap < (size_t)max_dirty_strip_sz) {
+        uint8_t *nr = realloc(strip_raw, (size_t)max_dirty_strip_sz);
+        if (!nr) return false;
+        strip_raw = nr;
+        strip_raw_cap = (size_t)max_dirty_strip_sz;
+    }
+
+    VkCommandBuffer cb = vk_upload_cmd();
+    if (g_vk.sync2) {
+        VkMemoryBarrier2 mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        };
+        VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+        vkCmdPipelineBarrier2(cb, &di);
+    } else {
+        VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                              .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                              .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    }
+
+    idx = 0;
+    for (uint32_t layer = 0; layer < layers; layer++) {
+        for (uint32_t lv = b->skip; lv < levels; lv++) {
+            LevelLayout l = tegra_level(&t->layout, lv);
+            uint32_t il = lv - b->skip;
+            uint32_t gob_rows = 8u << l.block_height_log2;
+            uint32_t nstrips = (l.hb + gob_rows - 1) / gob_rows;
+            uint64_t gob_cols = ((uint64_t)l.wb * bsize + 63u) / 64u;
+            uint64_t strip_sz = gob_cols * (512ull << l.block_height_log2);
+            const uint8_t *src = (const uint8_t *)(uintptr_t)t->addr + layer * layer_size + l.offset;
+            for (uint32_t by = 0; by < nstrips; by++, idx++) {
+                if (!tmp_dirty[idx]) continue;
+                uint32_t yb0 = by * gob_rows;
+                uint32_t shb = l.hb - yb0 < gob_rows ? l.hb - yb0 : gob_rows;
+                uint8_t *blocks = texture_scratch((uint64_t)l.wb * shb * bsize);
+                // Snapshot strip once so tmp_hashes[idx] matches the exact bytes uploaded to b->image
+                // even if a guest streaming thread concurrently mutates guest RAM.
+                memcpy(strip_raw, src + (uint64_t)by * strip_sz, (size_t)strip_sz);
+                tmp_hashes[idx] = tex_hash_full(strip_raw, strip_sz);
+                tegra_deswizzle(strip_raw, blocks, l.wb, shb, 1, bsize, l.block_height_log2, 0);
+                uint64_t decode_ns = 0;
+                uint64_t out_size = bc_upload_blocks_y(cb, b, blocks, l.wb, shb, yb0 * 4, bsize, il, layer, 0,
+                                                       texture_trace_on() ? &decode_ns : NULL);
+                texture_trace_record(TEX_TRACE_BC, (uint64_t)l.wb * shb * bsize, out_size, decode_ns);
+            }
+        }
+    }
+    memcpy(b->strip_hashes, tmp_hashes, (size_t)total_strips * sizeof(uint64_t));
+    b->strip_hashes_valid = true;
+    const uint8_t *mem = (const uint8_t *)(uintptr_t)t->addr;
+    uint64_t post_h = tex_fast_hash() ? tex_hash_big(mem, total) : hash_full(mem, total);
+    if (post_h != b->data_hash) {
+        // Guest streaming thread wrote during strip upload: force immediate re-check on next frame while
+        // keeping strip_hashes accurate for the exact snapshots uploaded above.
+        b->data_hash = post_h ^ 1ull;
+        __atomic_store_n(&b->check_suspect, 1, __ATOMIC_RELEASE);
+    }
+    static int diff_logs;
+    if (diff_logs++ < 12) {
+        LOG("[tex-diff] %ux%u fmt %#x (%llu KB): %u/%u strips dirty (%.2f/%.2f MB)\n",
+            t->width, t->height, t->format, (unsigned long long)(total >> 10),
+            dirty_strips, total_strips, dirty_bytes / 1048576.0, total_bytes / 1048576.0);
+    }
+    return true;
+}
+#endif
+
 static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, uint64_t pre_h, uint64_t pre_sh, int pre_tp) {
     if (!t->addr || t->target == 10) return;
     uint64_t frame = vk_frame_counter();
@@ -1774,6 +1983,7 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
                 (unsigned long long)e->addr, (unsigned long long)(ee - e->addr));
         }
     }
+    bool was_uploaded = b->uploaded;
     b->data_hash = h;
     b->uploaded = true;
 #ifdef __ANDROID__
@@ -1781,7 +1991,6 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
 #else
     if (b->format != mf.vf && !b->astc_bw) return;  // unsupported format: nothing sensible to copy
 #endif
-    VkCommandBuffer cb = vk_upload_cmd();
     uint32_t layers = t->layout.layers ? t->layout.layers : 1;
     if (layers > b->layers && b->depth == 1) layers = b->layers;
     uint64_t layer_size = tegra_layer_size(&t->layout);
@@ -1789,6 +1998,12 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
     // Their builder stride is not authoritative. TotK's 260-wide R16 height maps have 520 useful bytes per row
     // but a 640-byte pitch; treating them as packed rows feeds unrelated heights to the displacement shader.
     uint32_t levels = t->layout.levels < b->levels + b->skip ? t->layout.levels : b->levels + b->skip;  // (guest levels; b->skip: the image starts at that one)
+#ifdef __ANDROID__
+    if (was_uploaded && bc_strip_diff_eligible(t, b, total, linear) &&
+        bc_try_incremental_strip_upload(t, b, layers, levels, layer_size, fi->bpb, total))
+        return;
+#endif
+    VkCommandBuffer cb = vk_upload_cmd();
     for (uint32_t layer = 0; layer < layers; layer++) {
         for (uint32_t lv = b->skip; lv < levels; lv++) {
             LevelLayout l = tegra_level(&t->layout, lv);
@@ -1905,6 +2120,12 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
             texture_trace_record(TEX_TRACE_NATIVE, sz, (uint64_t)out_row * l.hb * l.d, 0);
         }
     }
+#ifdef __ANDROID__
+    if (bc_strip_diff_eligible(t, b, total, linear))
+        bc_populate_strip_hashes(t, b, layers, levels, layer_size, fi->bpb);
+    else
+        b->strip_hashes_valid = false;
+#endif
 #ifdef __ANDROID__
     // (low RAM: tex_discard) its guest bytes back to the OS: the whole pages inside it, once its
     // contents are in the image (the copies above took them). Not dynamic, linear, drawn-into or restyled ones.
