@@ -23,6 +23,7 @@
 #include "../../kernel.h"
 #include "shaders.h"
 #include "shader_meta_cache.h"
+#include "ui_shadow_align.h"
 #include "vk.h"
 #if defined(__has_include)
 #if __has_include("mw_translator_id.h")
@@ -3631,6 +3632,7 @@ static void pass_size(int *w, int *h) {
 #define TOTK_HEART_FS 0x943c952a24af2f9dull  // (shared by many panes: told by its place and size)
 #define TOTK_TALK_FS 0x0ull
 #define TOTK_TEXT_SHADOW_FS 0x7234786660b77508ull  // a text's blurred shadow: its rectangle's matrix in cb3[2..5]
+static UiTextShadowRing g_ui_text_shadows;
 bool vk_minimap_known(void) { return TOTK_MINIMAP_FS != 0; }
 
 static bool g_wide_backdrop;  // (this draw is a layout pane showing a target widened to the window: cbuf_info, scissor_rect)
@@ -6403,18 +6405,27 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     else m[3] += hud_dx_143(f[3] * 960.0f) / (960.0f * g);  // (text: its origin, in NDC)
                 }
                 if (size >= 0x230) m[23] += dy;
-                else m[7] += dy / 540.0f;
+                else {
+                    m[7] += dy / 540.0f;
+                    ui_text_shadow_reconcile(&g_ui_text_shadows, renderer_present_count(), vk_pending_seq(), stat_draws,
+                                             f[3], f[7], m[3], m[7], g);
+                }
                 if (!c.ptr) c = vk_transient_copy(stack_buf, size, 256);
                 return ubo_span(c, size);
+            } else if (size < 0x230) {
+                ui_text_shadow_reconcile(&g_ui_text_shadows, renderer_present_count(), vk_pending_seq(), stat_draws,
+                                         f[3], f[7], f[3], f[7], 1.0f);
             }
         }
         // A text's blurred shadow goes with its text (above): the clock's stayed at the bottom when the clock went up with
-        // the minimap (#138), and on the wide image each was beside its text
-        if (g_game_version == 143 && size == 0x100 && g_cur_fs_hash == TOTK_TEXT_SHADOW_FS && t0 &&
-            vk_texture_scale_group(t0) == RS_OUT && f[8] > 0 && f[9] == 0 && f[10] == 0 && f[12] == 0 && f[13] > 0 &&
-            f[14] == 0 && f[20] == 0 && f[21] == 0 && f[22] == 0 && f[23] == 1.0f) {
+        // the minimap (#138), and on the wide image each was beside its text. On wide screens, record the transient UBO
+        // pointer so the paired crisp nn::font text draw immediately following reconciles m[11]/m[15] 1:1 (eliminating
+        // threshold-straddling drift on Loading tips, HUD clock/temp, and top-left notifications).
+        if (g_game_version == 143 && g_cur_fs_hash == TOTK_TEXT_SHADOW_FS && t0 &&
+            vk_texture_scale_group(t0) == RS_OUT && ui_text_shadow_match_cbuf(size, f)) {
             extern bool widescreen_allowed(void);
             extern float widescreen_hud_top(float x, float y);
+            uint64_t pf = renderer_present_count();
             float dy = widescreen_hud_top(f[11] * 960.0f, f[15] * 540.0f), g = widescreen_factor();
             bool wide = widescreen_allowed() && g > 1.001f;
             // (a screen taller than 16:9: as its text in tall_layout - in the band, its y row / v, and to the top or bottom
@@ -6423,23 +6434,28 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
             extern float widescreen_hud_shift_v_143(float y);
             bool tall = widescreen_allowed() && g < 0.999f && widescreen_tall_shape(g);
             if (wide || tall || dy != 0) {
-                float m[64];
-                memcpy(m, f, sizeof m);
+                float m[128];
+                memcpy(m, f, (size_t)size);
                 if (wide) {
-                    bool map = wide_map_frame && renderer_present_count() - wide_map_frame <= 1 && wide_map_on();
+                    bool map = wide_map_frame && pf - wide_map_frame <= 1 && wide_map_on();
                     for (int i = 8; i < 12; i++) m[i] /= g;
                     if (map) m[11] = f[11];
                     else m[11] += hud_dx_143(f[11] * 960.0f) / (960.0f * g);
                 }
                 if (tall) {
                     float v = 1.0f / g;
-                    bool map = tall_map_frame && renderer_present_count() - tall_map_frame <= 1;
+                    bool map = tall_map_frame && pf - tall_map_frame <= 1;
                     for (int i = 12; i < 16; i++) m[i] /= v;
                     if (map) m[15] = f[15];
                     else m[15] += (widescreen_hud_shift_v_143(f[15] * 540.0f + dy) + dy) / (540.0f * v);
                 } else
                     m[15] += dy / 540.0f;
-                return ubo_span(vk_transient_copy(m, size, 256), size);
+                VkSpan sc = vk_transient_copy(m, size, 256);
+                if (!tall) {
+                    ui_text_shadow_record(&g_ui_text_shadows, pf, vk_pending_seq(), stat_draws,
+                                          (float *)sc.ptr, f, m[11], m[15], wide ? g : 1.0f);
+                }
+                return ubo_span(sc, size);
             }
         }
         if (widescreen_ui_centred() && t0 && vk_texture_scale_group(t0) == RS_OUT && f[12] == 0 && f[13] == 0 && f[14] == -1.0f &&
