@@ -42,6 +42,7 @@ Settings g_settings = {
     .overlay_pos = {-1, -1},
     .overlay_scale = 75,
     .overlay_opacity = 100,
+    .overlay_bg = 100,
     .overlay_items = OVERLAY_ALL,
     .touch_pos = {{-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1},
                   {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}},
@@ -249,6 +250,8 @@ void settings_reset_defaults(void) {
     g_settings.overlay_style = d->overlay_style;
     g_settings.overlay_scale = d->overlay_scale;
     g_settings.overlay_opacity = d->overlay_opacity;
+    g_settings.overlay_bg = d->overlay_bg;
+    g_settings.overlay_fps_color = d->overlay_fps_color;
     g_settings.overlay_items = d->overlay_items;
     g_settings.fps_mode = d->fps_mode;
     g_settings.fps60_hysteresis = d->fps60_hysteresis;
@@ -341,7 +344,9 @@ void settings_load(void) {
         else if (!strcmp(key, "motion_source")) g_settings.motion_source = atoi(val) >= 0 && atoi(val) <= 2 ? atoi(val) : 0;
         else if (!strcmp(key, "motion_flat")) g_settings.motion_flat = atoi(val) != 0;
 #ifdef __ANDROID__
-        else if (!strcmp(key, "overlay")) g_settings.overlay_style = !strcmp(val, "compact");
+        else if (!strcmp(key, "overlay")) g_settings.overlay_style = !strcmp(val, "compact") ? 1 : !strcmp(val, "fps") ? 2 : 0;
+        else if (!strcmp(key, "overlay_bg")) g_settings.overlay_bg = atoi(val);
+        else if (!strcmp(key, "overlay_fps_color")) g_settings.overlay_fps_color = atoi(val) != 0;
         else if (!strcmp(key, "overlay_scale")) g_settings.overlay_scale = atoi(val);
         else if (!strcmp(key, "overlay_opacity")) g_settings.overlay_opacity = atoi(val);
         else if (!strcmp(key, "overlay_items")) g_settings.overlay_items = atoi(val);
@@ -570,8 +575,9 @@ void settings_save(void) {
             g_settings.motion_flat);
 #ifdef __ANDROID__
     fprintf(f, "overlay = %s\noverlay_scale = %d\noverlay_opacity = %d\noverlay_items = %d\n",
-            g_settings.overlay_style == 1 ? "compact" : "full", g_settings.overlay_scale, g_settings.overlay_opacity,
-            g_settings.overlay_items);
+            g_settings.overlay_style == 1 ? "compact" : g_settings.overlay_style == 2 ? "fps" : "full", g_settings.overlay_scale,
+            g_settings.overlay_opacity, g_settings.overlay_items);
+    fprintf(f, "overlay_bg = %d\noverlay_fps_color = %d\n", g_settings.overlay_bg, g_settings.overlay_fps_color ? 1 : 0);
     fprintf(f, "overlay_pos = %.4f,%.4f\n", g_settings.overlay_pos[0], g_settings.overlay_pos[1]);
 #endif
 #ifdef __ANDROID__

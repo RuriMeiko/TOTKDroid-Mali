@@ -9601,6 +9601,76 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written, NvnTexEntry *const
         }
 }
 
+// Wider-than-16:9 menu capture band (from upstream 48e781f): outside the world and map, nn::ui2d captures
+// (fs 541c3f6c, e.g. the save list's header) copy from the final image's middle 16:9 band so the header
+// loses the dark band under it and its line stays full width at 20:9.
+static NvnTexture *band_tex;
+static VkImageView band_view;
+static TexBackend band_img;
+static uint64_t wide_map_frame;
+static bool wide_map_on(void);
+static void resolve_band(Prog *pr, NvnTexEntry *const *frag_e, int nfrag_e) {
+    band_tex = NULL;
+    if (g_game_version != 143 || !pr->fi || !pr->fi->ntex || !st.rt.ncolor || !st.rt.color[0]) return;
+    extern float widescreen_factor(void);
+    extern bool widescreen_allowed(void);
+    extern bool widescreen_world_play(void);
+    float g = widescreen_factor();
+    if (!(g > 1.001f) || !widescreen_allowed()) return;
+    if (widescreen_world_play() ||
+        (wide_map_frame && renderer_present_count() - wide_map_frame <= 1 && wide_map_on()))
+        return;
+    float rsx, rsy;
+    renderer_texture_scale(st.rt.color[0], &rsx, &rsy);
+    if (vk_texture_scale_group(st.rt.color[0]) == RS_OUT || fabsf(rsx - rsy) > 0.01f * rsy) return;
+    for (int i = 0; i < nfrag_e; i++) {
+        NvnTexture *t = frag_e[i] ? frag_e[i]->tex : NULL;
+        if (!t || !t->backend || vk_texture_scale_group(t) != RS_OUT || t->levels > 1) continue;
+        float sx, sy;
+        renderer_texture_scale(t, &sx, &sy);
+        if (fabsf(sx - sy) <= 0.01f * sy) continue;
+        vk_end_pass();
+        TexBackend *s = vk_tex(t, true);
+        if (naliases || nstale) { alias_catch_up(t); s = alias_read(t)->backend; }
+        if (!s || !s->image || s->samples > 1 || (s->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) return;
+        TexBackend *d = &band_img;
+        if (d->image && (d->width != s->width || d->height != s->height || d->format != s->format)) {
+            vk_views_forget(d);
+            vk_defer_image(d->image, d->mem);
+            d->image = VK_NULL_HANDLE;
+            d->mem = VK_NULL_HANDLE;
+        }
+        if (!d->image) {
+            VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = s->format,
+                                    .extent = {s->width, s->height, 1}, .mipLevels = 1, .arrayLayers = 1,
+                                    .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                    .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+            VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+            if (vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL) != VK_SUCCESS) { d->image = VK_NULL_HANDLE; return; }
+            d->format = s->format; d->width = s->width; d->height = s->height; d->depth = 1; d->layers = 1; d->levels = 1;
+            d->samples = 1; d->aspect = s->aspect; d->base_type = VK_IMAGE_VIEW_TYPE_2D;
+            vk_image_init_layout(vk_cmd(), d->image, d->aspect);
+        }
+        float u = fminf(sx, sy);
+        int bw = (int)lroundf(t->width * u), bh = (int)lroundf(t->height * u);
+        if (bw > (int)s->width) bw = (int)s->width;
+        if (bh > (int)s->height) bh = (int)s->height;
+        int ox = ((int)s->width - bw) / 2, oy = ((int)s->height - bh) / 2;
+        VkCommandBuffer cb = vk_cmd();
+        vk_full_barrier(cb);
+        gp_mark(cb, "wide capture band %dx%d of %ux%u", bw, bh, s->width, s->height);
+        VkImageBlit bl = {.srcSubresource = {s->aspect, 0, 0, 1}, .srcOffsets = {{ox, oy, 0}, {ox + bw, oy + bh, 1}},
+                          .dstSubresource = {d->aspect, 0, 0, 1}, .dstOffsets = {{0, 0, 0}, {(int32_t)d->width, (int32_t)d->height, 1}}};
+        vkCmdBlitImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
+                       rt_kind(t->format) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+        static const VkComponentMapping id = {0};
+        band_view = vk_image_view(d, VK_IMAGE_VIEW_TYPE_2D, d->format, 0, 1, 0, 1, id, d->aspect);
+        band_tex = t;
+        st.rt_dirty = true;
+        return;
+    }
+}
+
 // ================================================================== resource binding
 static VkDescriptorBufferInfo ubo_span(VkSpan s, uint64_t size) {
     uint64_t max = g_vk.props.limits.maxUniformBufferRange;
@@ -10274,7 +10344,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     size >= 0x60 ? f[22] : 0, size >= 0x60 ? f[23] : 0, size >= 0x230 ? f[132] : 0, size >= 0x230 ? f[133] : 0,
                     size >= 0x230 ? f[134] : 0, size >= 0x230 ? f[135] : 0);
         }
-        static uint64_t map_frame, map_clear_frame = ~0ull;
+        static uint64_t map_clear_frame = ~0ull;
         static UiTextShadowRing g_ui_text_shadows;
         // TOTK: its layouts are 1920x1080 units through an orthographic 16:9 camera (cb3[0..3] = 1/960 across, the last
         // row 0 0 0 1), not widened by the camera hooks. On the wide image each draws in the middle 16:9 part, in its
@@ -10332,7 +10402,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 bool is_map_terrain = size >= 0x230 && fabsf(f[132] - 2250.0f) < 0.5f && fabsf(f[133] - 1080.0f) < 0.5f &&
                                       fabsf(f[134] + 1125.0f) < 0.5f && fabsf(f[19]) < 1.0f;
                 if (is_map_terrain) {
-                    map_frame = pf;
+                    wide_map_frame = pf;
                     if (!wide_map_on() && g > (2250.0f / 1920.0f) + 0.001f && map_clear_frame != pf &&
                         in_pass && pass_is_out && pass_ncolor > 0 && pass_w > 4 && pass_h > 0 &&
                         pass_color[0] != VK_FORMAT_UNDEFINED) {
@@ -10356,7 +10426,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     fabsf(f[133] - 1080.0f) < 1.0f && fabsf(f[134] + 710.0f) < 1.0f)
                     g_totk_load_frame = pf;
                 bool load_ui = g > 1.001f && g_totk_load_frame == pf;
-                bool map = g > 1.001f && map_frame && pf - map_frame <= 1 && wide_map_on();
+                bool map = g > 1.001f && wide_map_frame && pf - wide_map_frame <= 1 && wide_map_on();
                 bool full = size >= 0x230 && f[132] >= 1919.5f && fabsf(f[134] + f[132] * 0.5f) < 0.5f &&
                             (fabsf(f[19]) < 1.0f || f[132] * 0.5f - fabsf(f[19]) >= 959.5f) &&
                             (!is_map_terrain || wide_map_on());
@@ -10381,7 +10451,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     else m[19] = fabsf(f[19]) <= 960.0f ? f[19] * g : f[19] + copysignf(960.0f * (g - 1), f[19]);
                 } else if (map) {
                     m[3] = f[3];  // (text: its origin where the spread layout puts it)
-                } else if (map_frame == pf && map_frame && size >= 0x230 && g > 1.001f) {
+                } else if (wide_map_frame == pf && wide_map_frame && size >= 0x230 && g > 1.001f) {
                     // Purah Pad uses the same full-height rails as Album. Move their anchors and
                     // widen the four vignette pieces, leaving terrain, cursor and POIs in map units.
                     bool rail = fabsf(fabsf(f[19]) - 960.0f) < 1.0f && fabsf(f[133] - 1080.0f) < 1.0f &&
@@ -10530,7 +10600,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 float m[128];
                 memcpy(m, f, (size_t)size);
                 if (wide) {
-                    bool map = map_frame && pf - map_frame <= 1 && wide_map_on();
+                    bool map = wide_map_frame && pf - wide_map_frame <= 1 && wide_map_on();
                     for (int i = 8; i < 12; i++) m[i] /= g;
                     if (map) m[11] = f[11];
                     else if (g_totk_load_frame == pf && f[11] > 0.25f) m[11] += (g - 1.0f) / g;
@@ -15473,6 +15543,13 @@ void vk_exec_reset(void) {
     memset(snap_tex, 0, sizeof snap_tex);
     memset(snap_used_draw, 0, sizeof snap_used_draw);
     for (int i = 0; i < FEEDBACK_MAX; i++) feedback_slot_reset(&snap_slot[i]);
+    if (band_img.image) {
+        vk_views_forget(&band_img);
+        vk_defer_image(band_img.image, band_img.mem);
+        memset(&band_img, 0, sizeof band_img);
+    }
+    band_tex = NULL;
+    band_view = VK_NULL_HANDLE;
     for (int i = 0; i < FEEDBACK_MAX; i++) {
         if (snaps[i].copy.image) {
             vk_views_forget(&snaps[i].copy);
@@ -15599,6 +15676,7 @@ static void texture_info_resolved(int stage, ShaderInfo *si, int i, uint64_t h, 
                     if (sn) view = vk_sampled_view_on(e->tex, sn, &e->view, e->has_view, st_->type);
                     else if (feedback_view[k]) view = feedback_view[k];
                 }
+            if (band_tex && e->tex == band_tex && stage == 1 && st_->type == TEXTYPE_2D) view = band_view;
         }
     }
     if (!have_fmt_info && bound && bound->backend) tfmt = ((TexBackend *)bound->backend)->format;
@@ -17841,6 +17919,7 @@ static void draw_(CmdRec *r, bool indexed) {
         }
     }
     resolve_feedback(pr, draw_w, frag_e, fntex);
+    resolve_band(pr, frag_e, fntex);
     scene_upscale(pr, r);
     if (snap_any) {
         snap_reason = "draw-dswrite";

@@ -1,15 +1,19 @@
 // Performance overlay on Android (the in-game menu's Show FPS, ui/menu.mm; on by default there): Swap2-Native's
-// (android/.../PerformanceOverlay.java), drawn the same, on the same canvas units. A double tap on it switches the two
-// modes (ui/touch_controls.mm), a finger drags it anywhere on the screen (g_settings.overlay_pos):
+// (android/.../PerformanceOverlay.java), drawn the same, on the same canvas units. A double tap on it switches its
+// styles, detailed > compact > frame rate only (ui/touch_controls.mm), a finger drags it anywhere on the screen
+// (g_settings.overlay_pos):
 // - Compact, one line (520 x 34; 600 with the TURNIP badge): the frame rate (with frame generation, the game's > the
 //   shown), the frame time, the app's RAM, the SoC's and the battery's temperature.
-// - Detailed (270 x 286): the GPU's maker (or TURNIP) and name, the frame rate and time, charts of the frame rate, frame
-//   time and RAM (96 samples of 500 ms: 48 s), the GPU's time a frame, the CPU clusters' clock caps, the temperatures
-//   and battery level, the phone's free memory and Android's thermal state.
-// Settings (Video): size 40-150 % (75 % Swap2's), opacity 20-100 %, and a switch per item (g_settings.overlay_*): an
-// item switched off reads "--", as there. The readings: runtime/platform/android.c plat_device_stats (the battery and
-// thermal state from the activity, reportDeviceStats), the CPU caps from cpufreq (each cluster's scaling_max_freq),
-// frame generation from vulkan/framegen.c. (TOTKDroid: BOTWRecompAndroid's d304e64; a generated frame redraws the last
+// - Detailed (270 x 286): the GPU's maker (or TURNIP) and name, the frame rate and time, charts of the frame rate,
+//   frame time and RAM (96 samples of 500 ms: 48 s), the GPU's time a frame, the CPU clusters' clock caps, the
+//   temperatures and battery level, the phone's free memory and Android's thermal state.
+// - Frame rate only: the number alone (a Discord ask: "way too many numbers").
+// Settings (Video): size 40-150 % (75 % Swap2's), opacity 20-100 %, the background 0-100 % (0: the text alone,
+// outlined), the frame rate colored against the rate aimed at (Video > Frame rate), and a switch per item
+// (g_settings.overlay_*): in the detailed view an item switched off reads "--", as there; on the compact line it's left
+// out and the line is shorter. The readings: runtime/platform/android.c plat_device_stats (the battery and thermal
+// state from the activity, reportDeviceStats), the CPU caps from cpufreq (each cluster's scaling_max_freq), frame
+// generation from vulkan/framegen.c. (TOTKDroid: BOTWRecompAndroid's d304e64; a generated frame redraws the last
 // overlay - ui/menu.mm menu_render_again - so this counts the game's frames, and the shown ones are the window images
 // presented: vulkan/device.c vk_presented_images.)
 #ifdef __ANDROID__
@@ -32,6 +36,9 @@ const char *vk_gpu_desc(void);  // vulkan/device.c: "<device> - <driver>"
 double vk_frame_gpu_ms(void);   // vulkan/exec.c
 uint64_t vk_presented_images(void);    // vulkan/device.c: the window images shown, the game's and the generated ones
 int vk_fg_state(void);                  // vulkan/framegen.c: 1 generating, 2 on and waiting, 0 off, -1 unavailable
+int vk_between_fps(void);               // vulkan/device.c: Frame rate 40/45's rate on this display
+bool rt_totk_auto(void);                // nvn/objects.c: Frame rate Auto picks 60 or 30 itself
+bool rt_totk_auto60(void);              // nvn/objects.c: ... and it holds 60 now
 }
 
 extern ImFont *g_overlay_font;  // ui/menu.mm: Android's Roboto (Swap2-Native's draws with Android's sans-serif)
@@ -105,14 +112,45 @@ static ImDrawList *dl;
 static ImFont *font;
 static ImVec2 o;
 static float u;
+static float bg = 1;    // the background's opacity (g_settings.overlay_bg): the panels' rects (bg_rect)
+static bool outline;    // a thin background: the text outlined in black, to read over the game
 static ImU32 argb(uint32_t c) { return IM_COL32((c >> 16) & 255, (c >> 8) & 255, c & 255, c >> 24); }
 static void rect(float x0, float y0, float x1, float y1, float r, uint32_t c) {
     dl->AddRectFilled(ImVec2(o.x + x0 * u, o.y + y0 * u), ImVec2(o.x + x1 * u, o.y + y1 * u), argb(c), r * u);
 }
+static void bg_rect(float x0, float y0, float x1, float y1, float r, uint32_t c) {  // (none at 0 %)
+    uint32_t a = (uint32_t)lroundf((c >> 24) * bg);
+    if (a) rect(x0, y0, x1, y1, r, (a << 24) | (c & 0xFFFFFF));
+}
 static float text_w(const char *s, float size) { return font->CalcTextSizeA(size * u, FLT_MAX, 0, s).x / u; }
 static void text(const char *s, float x, float y, float size, uint32_t c) {
     float px = size * u;
-    dl->AddText(font, px, ImVec2(o.x + x * u, o.y + y * u - font->Ascent * px / font->FontSize), argb(c), s);
+    ImVec2 at(o.x + x * u, o.y + y * u - font->Ascent * px / font->FontSize);
+    if (outline) {
+        float d = fmaxf(1.0f, px * 0.07f);
+        static const float k[8][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}, {-0.7f, -0.7f}, {0.7f, -0.7f}, {-0.7f, 0.7f}, {0.7f, 0.7f}};
+        for (const auto &e : k) dl->AddText(font, px, ImVec2(at.x + e[0] * d, at.y + e[1] * d), IM_COL32(0, 0, 0, 200), s);
+    }
+    dl->AddText(font, px, at, argb(c), s);
+}
+// Color the frame rate: green holding the rate aimed at, yellow a little under, red well under
+// The frame rate aimed at now (Video > Frame rate; 0: no limit): 30, 60, 20, 40/45 by the display, Unlocked none;
+// Auto, the rate it holds now (60, or 30 while the phone can't).
+static int fps_target(void) {
+    switch (g_settings.fps_mode) {
+    case 1: return 30;
+    case 2: return 60;
+    case 3: return 20;
+    case 4: return vk_between_fps();
+    case 5: return 0;
+    default: return rt_totk_auto() && rt_totk_auto60() ? 60 : 30;
+    }
+}
+static uint32_t fps_color(float fps, uint32_t plain) {
+    if (!g_settings.overlay_fps_color || !isfinite(fps)) return plain;
+    int t = fps_target();
+    if (t <= 0) return plain;  // (no limit: nothing to hold)
+    return fps >= t * 0.95f ? 0xFF5BE37D : fps >= t * 0.8f ? 0xFFFFD25A : 0xFFFF6B6B;
 }
 static void badge(const char *label, float x, float y, float w, uint32_t fill, uint32_t c) {
     rect(x, y, x + w, y + 20, 5, fill);
@@ -128,7 +166,7 @@ static const char *number(char *b, float n) {  // one decimal, "--" when unknown
 static float hist[3][HN];
 static int hcount, hnext;
 static void chart(int metric, float y, uint32_t color, const char *label) {
-    rect(12, y, 258, y + 34, 4, 0xFF1B293D);
+    bg_rect(12, y, 258, y + 34, 4, 0xFF1B293D);
     float mx = 1;
     for (int i = 0; i < hcount; i++)
         if (isfinite(hist[metric][i])) mx = fmaxf(mx, hist[metric][i]);
@@ -233,7 +271,7 @@ void perf_overlay_draw(ImVec2 display, float scale) {
     int level = -1, thermal = -1;
     long rss = -1, total = 0, avail = 0;
     char cpu[64] = "--";
-    if (items & OVERLAY_FPS) {
+    if (items & OVERLAY_FPS || g_settings.overlay_style == 2) {  // (the frame rate alone: whatever the switches say)
         fps = gen ? game_fps : shown, presented = shown;
         ms = fps > 0 ? 1000.0f / fps : NAN;
     }
@@ -274,7 +312,9 @@ void perf_overlay_draw(ImVec2 display, float scale) {
         }
     }
 
-    bool detail = g_settings.overlay_style == 0;
+    bool detail = g_settings.overlay_style == 0, only_fps = g_settings.overlay_style == 2;
+    bg = (g_settings.overlay_bg >= 0 && g_settings.overlay_bg <= 100 ? g_settings.overlay_bg : 100) / 100.0f;
+    outline = bg < 0.35f;
     float size = (g_settings.overlay_scale >= 40 && g_settings.overlay_scale <= 150 ? g_settings.overlay_scale : 75) / 100.0f;
     float alpha = (g_settings.overlay_opacity >= 20 && g_settings.overlay_opacity <= 100 ? g_settings.overlay_opacity : 100) / 100.0f;
     char a[16], b[16], s[160], f[48];
@@ -285,11 +325,14 @@ void perf_overlay_draw(ImVec2 display, float scale) {
     else snprintf(ram, sizeof ram, "%ld MB", rss);
 
     font = g_overlay_font ? g_overlay_font : ImGui::GetFont();
-    // compact: Swap2's items, each as wide as its widest reading (so the panel keeps its size) and a gap apart
+    uint32_t fcol = fps_color(fps, 0xFF6DE6EF);
+    // compact: Swap2's items, each as wide as its widest reading (so the panel keeps its size) and a gap apart; the
+    // ones switched off left out
     static const float CGAP = 14;
     char cs[5][48];
     float cw[5], csz[5] = {15, 13, 13, 13, 13};
-    static const uint32_t ccol[5] = {0xFF6DE6EF, 0xFFFFFFFF, 0xFFE3EAF5, 0xFFFFD477, 0xFFFFD477};
+    const uint32_t ccol[5] = {fcol, 0xFFFFFFFF, 0xFFE3EAF5, 0xFFFFD477, 0xFFFFD477};
+    const int cbit[5] = {OVERLAY_FPS, OVERLAY_FPS, OVERLAY_MEMORY, OVERLAY_BATTERY, OVERLAY_BATTERY};
     const char *widest[5] = {gen ? "88.8 > 88.8 FPS" : "88.8 FPS", "888.8 ms", "RAM 8888 MB", "SoC 88.8\xc2\xb0", "BAT 88.8\xc2\xb0"};
     snprintf(cs[0], sizeof cs[0], "%s", f);
     snprintf(cs[1], sizeof cs[1], "%s ms", number(a, ms));
@@ -297,11 +340,24 @@ void perf_overlay_draw(ImVec2 display, float scale) {
     snprintf(cs[3], sizeof cs[3], "SoC %s\xc2\xb0", number(a, soc));
     snprintf(cs[4], sizeof cs[4], "BAT %s\xc2\xb0", number(a, bat));
     float cx = 12;
+    int shown_items = 0;
     for (int i = 0; i < 5; i++) {
+        cw[i] = 0;
+        if (!(items & cbit[i])) continue;
         cw[i] = fmaxf(text_w(cs[i], csz[i]), text_w(widest[i], csz[i]));
         cx += cw[i] + CGAP;
+        shown_items++;
     }
-    float W = detail ? 270 : cx - CGAP + 12 + (turnip ? 66 + CGAP - 4 : 0), H = detail ? 286 : 34;
+    // (the frame rate alone: no TURNIP badge)
+    bool badge_on = turnip && !only_fps;
+    if (!detail && !only_fps && !shown_items && !badge_on) {  // (the compact line with nothing on it)
+        g_perf_rect[2] = g_perf_rect[3] = 0;
+        return;
+    }
+    // the frame rate alone: as wide as its widest reading, the panel's left bar off
+    static const float FSZ = 17;
+    float fw = fmaxf(text_w(f, FSZ), text_w(widest[0], FSZ));
+    float W = detail ? 270 : only_fps ? fw + 20 : cx - CGAP + 12 + (badge_on ? 66 + CGAP - 4 : 0), H = detail ? 286 : only_fps ? 30 : 34;
     // a unit is a dp, as Swap2's (this draws at the swapchain's size, the screen's scaled by display.y / its height)
     u = (g_screen_dp > 0 ? g_screen_dp : 2.75f) * size * (g_screen_h_px > 0 ? display.y / g_screen_h_px : scale);
     u = fminf(u, fminf(display.x / W, display.y / H));
@@ -315,11 +371,14 @@ void perf_overlay_draw(ImVec2 display, float scale) {
     o = ImGui::GetWindowPos();
     g_perf_rect[0] = o.x, g_perf_rect[1] = o.y, g_perf_rect[2] = W * u, g_perf_rect[3] = H * u;
 
-    rect(0, 0, W, H, 10, 0xE6101829);
-    rect(0, 8, 3, H - 8, 2, 0xFF50DBEB);
-    if (!detail) {
+    bg_rect(0, 0, W, H, only_fps ? 8 : 10, 0xE6101829);
+    if (!only_fps) bg_rect(0, 8, 3, H - 8, 2, 0xFF50DBEB);
+    if (only_fps) {
+        text(f, 10, 21, FSZ, fcol);
+    } else if (!detail) {
         float x = 12;
         for (int i = 0; i < 5; i++) {
+            if (!(items & cbit[i])) continue;
             text(cs[i], x, 23, csz[i], ccol[i]);
             x += cw[i] + CGAP;
         }
@@ -328,7 +387,7 @@ void perf_overlay_draw(ImVec2 display, float scale) {
         // (the maker's name in a badge, not a recreation of its logo)
         if (turnip) badge("TURNIP", 178, 9, 82, 0xFF4A2A12, 0xFFFF9F43);
         else {
-            rect(178, 9, 260, 29, 5, 0xFF203A50);
+            bg_rect(178, 9, 260, 29, 5, 0xFF203A50);
             text(brand, 184, 23, 10, 0xFF6DE6EF);
         }
         text("TOTK / MONITOR", 12, 23, 10, 0xFF92A5BC);
@@ -336,7 +395,7 @@ void perf_overlay_draw(ImVec2 display, float scale) {
         snprintf(title, sizeof title, "%s", gpu[0] ? gpu : "GPU");
         for (int n = (int)strlen(title); n > 1 && text_w(title, 12) > 245;) title[--n] = 0;
         text(title, 12, 47, 12, 0xFFFFFFFF);
-        text(f, 12, 72, 19, 0xFF6DE6EF);
+        text(f, 12, 72, 19, fcol);
         snprintf(s, sizeof s, "%s ms", number(a, ms));
         text(s, 175, 72, 15, 0xFFFFFFFF);
         chart(0, 82, 0xFF50DBEB, "FPS");

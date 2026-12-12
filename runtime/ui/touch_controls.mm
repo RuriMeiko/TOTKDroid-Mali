@@ -596,7 +596,8 @@ static SDL_FingerID overlay_finger;
 static bool overlay_dragging;
 static float overlay_dx, overlay_dy;
 
-// A tap that doesn't move it (Swap2-Native's): two within 350 ms switch the overlay full / compact
+// A tap that doesn't move it (Swap2-Native's): two within 350 ms switch the overlay detailed > compact >
+// the frame rate alone
 static float overlay_down_x, overlay_down_y;
 static bool overlay_moved;
 static uint64_t overlay_last_tap;
@@ -623,7 +624,7 @@ static bool overlay_drag(const SDL_Event *e, float x, float y) {  // true: the f
         if (e->type == SDL_EVENT_FINGER_UP && !overlay_moved) {
             uint64_t now = SDL_GetTicksNS();
             if (overlay_last_tap && now - overlay_last_tap < 350000000ull) {
-                g_settings.overlay_style = g_settings.overlay_style == 1 ? 0 : 1;
+                g_settings.overlay_style = (g_settings.overlay_style + 1) % 3;  // (detailed > compact > the frame rate alone)
                 overlay_last_tap = 0;
             } else {
                 overlay_last_tap = now;
