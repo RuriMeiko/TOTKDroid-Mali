@@ -118,6 +118,8 @@ static bool test_event(const SDL_Event *e) {
     case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: return e->key.which == TEST_DEVICE;
     case SDL_EVENT_TEXT_INPUT: return e->text.windowID == TEST_DEVICE;
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN: case SDL_EVENT_GAMEPAD_BUTTON_UP: return e->gbutton.which == TEST_DEVICE;
+    case SDL_EVENT_MOUSE_MOTION: return e->motion.windowID == TEST_DEVICE;  // (tap: - a finger's, by its window)
+    case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP: return e->button.windowID == TEST_DEVICE;
     default: return false;
     }
 }
@@ -272,6 +274,8 @@ static _Atomic int32_t script_lx, script_ly, script_rx, script_ry;
 // "frame:sdlpad:<button>:frames" / "frame:sdlkey:<key>:frames" hold a controller button / key as real events (down
 //   at frame, up `frames` later): they reach menus and the on-screen keyboard first, as a player's would.
 // "frame:shot:<name>" saves the window (game + menus) to build/<name>.png.
+// "frame:tap:<x>/<y>:frames" touches the menus at that share of the window (0..1) for `frames` (the mouse events a
+//   finger makes; not the touch controls).
 // LARECOMP_BIND_TEST="frame:pad|key:<input>:<host>,..." starts a rebind capture of <input> (bind_* name: a, zl,
 //   ls_up...) at that frame (the Controls tab shows it waiting) and presses <host> 90 frames later ("esc" cancels,
 //   "wait" lets it time out); "frame:reset:pad|key" resets to the defaults.
@@ -294,6 +298,27 @@ static void test_push(uint64_t frame, unsigned long start, unsigned long len, co
     }
     if (!strcmp(dev, "sdlkey")) {
         if (frame == start || frame == start + len) push_key(SDL_GetScancodeFromName(arg), SDL_KMOD_NONE, frame == start);
+        return;
+    }
+    if (!strcmp(dev, "tap")) {  // "frame:tap:<x>/<y>:frames": a finger on the menus at that share of the window (0..1)
+        if (frame != start && frame != start + len) return;
+        int nw = 0;
+        SDL_Window **ws = SDL_GetWindows(&nw);
+        int ww = 0, wh = 0;
+        if (ws && nw > 0) SDL_GetWindowSize(ws[0], &ww, &wh);
+        SDL_free(ws);
+        float x = (float)atof(arg) * (float)ww, y = strchr(arg, '/') ? (float)atof(strchr(arg, '/') + 1) * (float)wh : 0;
+        if (frame == start) {
+            e.type = SDL_EVENT_MOUSE_MOTION;
+            e.motion.which = SDL_TOUCH_MOUSEID, e.motion.windowID = TEST_DEVICE, e.motion.x = x, e.motion.y = y;
+            SDL_PushEvent(&e);
+            memset(&e, 0, sizeof e);
+        }
+        e.type = frame == start ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+        e.button.which = SDL_TOUCH_MOUSEID, e.button.windowID = TEST_DEVICE, e.button.button = SDL_BUTTON_LEFT, e.button.down = frame == start;
+        e.button.clicks = 1, e.button.x = x, e.button.y = y;
+        SDL_PushEvent(&e);
+        LOG("[input] test: tap %s at %.0f,%.0f (%s)\n", arg, x, y, frame == start ? "down" : "up");
         return;
     }
     if (!strcmp(dev, "sdlpad")) {
@@ -345,7 +370,7 @@ static void host_test_frame(uint64_t frame) {
             unsigned long start = 0, len = 10;
             char dev[8] = "", name[400] = "";
             if (sscanf(tok, "%lu:%7[a-z]:%399[^:]:%lu", &start, dev, name, &len) < 3) continue;
-            if (!strcmp(dev, "type") || !strcmp(dev, "sdlpad") || !strcmp(dev, "sdlkey") || !strcmp(dev, "shot")) {
+            if (!strcmp(dev, "type") || !strcmp(dev, "sdlpad") || !strcmp(dev, "sdlkey") || !strcmp(dev, "shot") || !strcmp(dev, "tap")) {
                 test_push(frame, start, len, dev, name);
                 continue;
             }
@@ -446,6 +471,10 @@ void input_frame(uint64_t frame) {
         }
         for (int i = 0; i < 16; i++) if (!strcmp(name, names[i])) b |= 1ull << i;
     }
+#ifdef __ANDROID__
+    extern void vk_nsr_dump_stick(int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry);
+    vk_nsr_dump_stick(&lx, &ly, &rx, &ry);  // (S2NSR's training pairs: what moves between them)
+#endif
     script_buttons = b;
     script_lx = lx;
     script_ly = ly;

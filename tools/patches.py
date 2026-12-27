@@ -148,10 +148,11 @@ def _fade_step(rd):
     return patch
 
 
-# Cutscenes: some of their timing counts frames - above 30 fps they played fast. Four functions that run once a frame
-# while one plays and never in the title or in play (counted over the new game's opening, LARECOMP_FNPROF, 2026-10-29;
-# from three different call chains, so one tied to that scene alone still leaves the others): each entry marks the
-# frame, and the presents wait for 30 fps while one has run in the last 200 ms (nvn/objects.c rt_cutscene_tick).
+# Cutscenes: some of their timing counts frames - above 30 fps they played fast. Three functions that run once a frame
+# while one plays (counted over the new game's opening, LARECOMP_FNPROF, 2026-10-29; from three different call chains,
+# so one tied to that scene alone still leaves the others): each entry marks the frame, and the presents wait for 30 fps
+# while one has run in the last 200 ms (nvn/objects.c rt_cutscene_tick). A fourth, 0x42c3bc (mark 2), is gone since
+# 2026-12-22: it runs for ordinary objects of the open world too. The others keep their numbers.
 def _cutscene_mark(word, which):
     def patch(gen, a):
         _expect(gen, a, word)
@@ -162,8 +163,7 @@ def _cutscene_mark(word, which):
     return patch
 
 
-for _i, (_a, _w) in enumerate(((0x700045c700, 0xd10103ff), (0x7002b23c7c, 0xd100c3ff),
-                               (0x700042c3bc, 0xd10283ff), (0x7000a5a188, 0xf9401008))):
+for _i, _a, _w in ((0, 0x700045c700, 0xd10103ff), (1, 0x7002b23c7c, 0xd100c3ff), (3, 0x7000a5a188, 0xf9401008)):
     PATCHES_143[_a] = _cutscene_mark(_w, _i)
 
 

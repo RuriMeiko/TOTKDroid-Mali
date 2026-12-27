@@ -14,6 +14,10 @@
 // matrix alone, trees came out dark with black specks). 1.8.2's one 16:9 constant (main 0x158afc8, read at
 // 0x7001381c34: rt_aspect_bits) is some other cameras', not the main one's.
 // The title and loading screens keep 16:9 with bars (widescreen_present_crop).
+// TOTK 1.4.3 also fills a screen taller than 16:9 (16:10 tablets, 4:3): the camera keeps the 16:9 view's width and
+// sees more above and below (Vert+: rt_widen_fov), the layouts stay in the middle 16:9 band (vulkan/exec.c cbuf_info)
+// and the HUD's top and bottom pieces move out to the screen's edges (widescreen_hud_shift_v_143).
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -47,6 +51,15 @@ bool widescreen_allowed(void) {
 }
 float widescreen_shape(void) { return widescreen_allowed() && g_shape > 1.001f ? g_shape : 1.0f; }  // (the cameras' aspect over 16:9)
 void widescreen_set_allowed(bool on) { g_allowed = on; }
+
+// A window of this shape (its aspect over 16:9) is a taller one the game fills (TOTK 1.4.3, Unlocked): from 0.5 (as
+// tall as wide, a bit past) to just under 16:9. Before (LARECOMP_TALL=0: still) such screens showed the 16:9 image
+// with bars above and below, as with Original 16:9 (#164: a 16:10 tablet). nvn/output_scale.c reshapes the image by it.
+bool widescreen_tall_shape(double shape) {
+    static int on = -1;
+    if (on < 0) on = !ENV("LARECOMP_TALL") || atoi(ENV("LARECOMP_TALL")) != 0;
+    return on && g_game_version == GAME_V_143 && shape < 0.995 && shape >= 0.5;
+}
 
 // In the world: the 3D scene was drawn a moment ago (vulkan/exec.c vk_scene_frame), or the game is paused over it
 // (pause menu, map). Not on the title screen - its artwork reaches past the 16:9 part while the darker layer over it
@@ -100,18 +113,51 @@ void rt_persp_update(uint64_t proj) {
 }
 
 // TOTK 1.4.3 (runtime/native.c: the four places it hands a camera its aspect): a ratio near 16:9 - the game's own, or
-// a viewport's 1600 / 896 - times the window's shape, so the view widens instead of stretching.
+// a viewport's 1600 / 896 - times the window's shape, so the view widens instead of stretching. On a taller window the
+// ratio narrows the same way, and rt_widen_fov opens the view upwards and downwards to match.
+static bool near_16_9(float a) { return a > 1.74f && a < 1.81f; }
 float rt_widen_aspect(float a) {
     g_hooked = true;
     static int nlog;
     if (ENV("LARECOMP_LOG_ASPECT") && nlog++ < 20)
         LOG("[widescreen] a camera's aspect %.4f (allowed %d, shape %.3f, setting %d)\n", a, widescreen_allowed(), g_shape,
             g_settings.aspect);
-    if (!widescreen_allowed() || g_shape <= 1.001f || !(a > 1.74f && a < 1.81f)) return a;
+    if (!widescreen_allowed() || !(g_shape > 1.001f || widescreen_tall_shape(g_shape)) || !near_16_9(a)) return a;
     g_widened = true;
     static int n;
     if (ENV("LARECOMP_LOG_ASPECT") && n++ < 40) LOG("[widescreen] camera aspect %.4f -> %.4f\n", a, a * g_shape);
     return a * g_shape;
+}
+
+// ... and on a taller window (Vert+) the projection's vertical field of view: the tangent of its half over the shape,
+// so the 16:9 view's width stays and it sees more above and below (the matrix and its frustum's culling are built from
+// these). At the camera's update and setup the game has just copied the camera's fovy there (+0xA0) with the sine,
+// cosine and tangent of its half (+0xA4..+0xAC); a viewport division sets only the aspect and finds what was there
+// before, which may be ours: the table keeps each projection's own tangent beside the one written, so the view never
+// opens twice. A projection whose fovy and tangent disagree isn't sead's (left alone).
+void rt_widen_fov(uint64_t proj, float game_aspect) {
+    if (!proj || !widescreen_allowed() || !widescreen_tall_shape(g_shape) || !near_16_9(game_aspect)) return;
+    float *p = (float *)(uintptr_t)(proj + 0xA0), t = p[3];
+    if (!(p[0] > 0.01f && p[0] < 3.0f && t > 0.0f) || fabsf(tanf(p[0] * 0.5f) - t) > 1e-3f * t ||
+        fabsf(sinf(p[0] * 0.5f) - p[1]) > 1e-3f)
+        return;
+    static struct { uint64_t proj; float own, ours; } tab[64];
+    static unsigned next;
+    static volatile char lock;
+    while (__atomic_test_and_set(&lock, __ATOMIC_ACQUIRE)) {}
+    int i = 0;
+    while (i < 64 && tab[i].proj != proj) i++;
+    if (i < 64 && t == tab[i].ours) t = tab[i].own;  // (still ours from before)
+    if (i == 64) i = (int)(next++ & 63);
+    float t2 = t / g_shape, h = atanf(t2);
+    tab[i].proj = proj, tab[i].own = t, tab[i].ours = t2;
+    __atomic_clear(&lock, __ATOMIC_RELEASE);
+    p[0] = 2.0f * h, p[1] = sinf(h), p[2] = cosf(h), p[3] = t2;
+    *(volatile uint8_t *)(uintptr_t)(proj + 8) = 1;  // (mDirty: the matrix again)
+    static int n;
+    if (ENV("LARECOMP_LOG_ASPECT") && n++ < 60)
+        LOG("[widescreen] projection %llx: fovy %.2f -> %.2f deg (shape %.3f)\n", (unsigned long long)proj,
+            2.0f * atanf(t) * 57.29578f, 2.0f * h * 57.29578f, g_shape);
 }
 
 // sead::PerspectiveProjection::getAspect (1.8.2: 0x7000da13d8, tools/patches.py): the widened aspect for a 16:9 one,
@@ -229,15 +275,30 @@ float widescreen_hud_shift(float x) {
 // nearer the sides than the middle (the hearts, the minimap, the stamina wheel's corner) move out by the middle part's
 // distance to the screen's edge, the middle ones (prompts, the location name) stay, a blend in between. Before, the
 // whole HUD stayed in the middle 16:9 part on a wide screen. LARECOMP_TOTK_HUD_EDGES=0: as before.
-float widescreen_hud_shift_143(float x) {
+static bool hud_edges_143(void) {
     static int on = -1;
     if (on < 0) on = !ENV("LARECOMP_TOTK_HUD_EDGES") || atoi(ENV("LARECOMP_TOTK_HUD_EDGES")) != 0;
-    if (!on || g_wide <= 1.001f || !widescreen_world_play()) return 0;
+    return on;
+}
+float widescreen_hud_shift_143(float x) {
+    if (!hud_edges_143() || g_wide <= 1.001f || !widescreen_world_play()) return 0;
     // (a step, not 1.8.2's blend: a lone piece in a blend - the yellow heart after two rows of red ones in the 100% save
     // - moved part of the way and stood apart from its row. The middle ones - prompts, the location name - stay)
     if ((x < 0 ? -x : x) < 200.0f) return 0;
     float d = 960.0f * (g_wide - 1.0f);
     return x < 0 ? -d : d;
+}
+
+// ... and on a taller screen (the layouts in its middle 16:9 band), up and down: from a pane's y in layout units
+// (-540..540 from the middle, either way up), the pieces nearer the top or the bottom than the middle (the hearts, the
+// weapon and ability icons, the minimap group: -219..-521) move out by the band's distance to the screen's edge, the
+// middle ones (prompts, the stamina wheel) stay. Also a step, as across. While playing in the world only, as across:
+// the menus, talks and loading screens stay together in the band.
+float widescreen_hud_shift_v_143(float y) {
+    if (!hud_edges_143() || g_wide >= 0.999f || !widescreen_tall_shape(g_wide) || !widescreen_world_play()) return 0;
+    if ((y < 0 ? -y : y) < 200.0f) return 0;
+    float d = 540.0f * (1.0f / g_wide - 1.0f);
+    return y < 0 ? -d : d;
 }
 
 void widescreen_frame_end(uint64_t frame) { (void)frame; }

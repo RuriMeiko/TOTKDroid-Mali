@@ -11,7 +11,6 @@ bin_dir = Path(sys.argv[1])
 features = [
     ('v12', 'timelineSemaphore'),
     ('v12', 'samplerMirrorClampToEdge'),
-    ('v12', 'scalarBlockLayout'),
     ('v13', 'maintenance4'),
 ]
 source = '''

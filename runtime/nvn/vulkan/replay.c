@@ -207,7 +207,8 @@ static inline void run(uint64_t *p, uint64_t h) {
     case RP_MEM_BARRIER: {
         VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = p[2], .srcAccessMask = p[3],
                                .dstStageMask = p[4], .dstAccessMask = p[5]};
-        VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+        VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .dependencyFlags = aux, .memoryBarrierCount = 1,
+                               .pMemoryBarriers = &mb};
         rp_real.vkCmdPipelineBarrier2(cb, &di);
         break;
     }

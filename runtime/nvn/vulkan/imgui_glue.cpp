@@ -2,6 +2,7 @@
 // dynamic rendering begun by vk_frame_begin).
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
+#include <vector>
 
 extern "C" {
 #include "vk.h"
@@ -22,7 +23,9 @@ extern "C" bool vk_imgui_backend_init(void) {
     ii.Device = g_vk.dev;
     ii.QueueFamily = g_vk.qfam;
     ii.Queue = g_vk.queue;
-    ii.DescriptorPoolSize = 64;
+    // (a set per texture: the font, the start screen's and the menu's pictures, the touch controls' art and up to
+    // ICON_MAX item icons, ui/touch_controls.mm - an allocation past the pool's end is not checked by ImGui)
+    ii.DescriptorPoolSize = 128;
     ii.MinImageCount = 2;
     ii.ImageCount = (g_vk.sc_count > 3 ? g_vk.sc_count : 3) + 1;  // vertex buffers rotate per image: cover frames in flight
     ii.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
@@ -44,8 +47,9 @@ extern "C" void vk_imgui_backend_shutdown(void) {
     ImGui_ImplVulkan_Shutdown();
 }
 
-// A static RGBA8 image for ImGui (start screen background). Returns the ImTextureID.
-extern "C" uint64_t vk_imgui_texture_rgba(const void *rgba, int w, int h) {
+// An RGBA8 image for ImGui: its image, memory and view (NULL: failed, nothing left behind - an image already in the
+// upload commands is destroyed once they have run)
+static VkDescriptorSet texture_rgba(const void *rgba, int w, int h, VkImage *img_out, VmaAllocation *mem_out, VkImageView *view_out) {
     VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.imageType = VK_IMAGE_TYPE_2D;
     ci.format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -59,7 +63,7 @@ extern "C" uint64_t vk_imgui_texture_rgba(const void *rgba, int w, int h) {
     ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     VkImage img;
     VmaAllocation mem;
-    if (vmaCreateImage(g_vk.vma, &ci, &ai, &img, &mem, NULL) != VK_SUCCESS) return 0;
+    if (vmaCreateImage(g_vk.vma, &ci, &ai, &img, &mem, NULL) != VK_SUCCESS) return VK_NULL_HANDLE;
     VkCommandBuffer cb = vk_upload_cmd();
     vk_image_init_layout(cb, img, VK_IMAGE_ASPECT_COLOR_BIT);
     VkSpan s = vk_transient_copy(rgba, (uint64_t)w * h * 4, 16);
@@ -74,6 +78,96 @@ extern "C" uint64_t vk_imgui_texture_rgba(const void *rgba, int w, int h) {
     vi.format = VK_FORMAT_R8G8B8A8_UNORM;
     vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     VkImageView view;
-    if (vkCreateImageView(g_vk.dev, &vi, NULL, &view) != VK_SUCCESS) return 0;
-    return (uint64_t)ImGui_ImplVulkan_AddTexture(vk_default_sampler(true), view, VK_IMAGE_LAYOUT_GENERAL);
+    if (vkCreateImageView(g_vk.dev, &vi, NULL, &view) != VK_SUCCESS) {
+        vk_defer_image(img, mem);  // (the copy above is recorded: gone once it has run)
+        return VK_NULL_HANDLE;
+    }
+    VkDescriptorSet ds = ImGui_ImplVulkan_AddTexture(vk_default_sampler(true), view, VK_IMAGE_LAYOUT_GENERAL);
+    if (!ds) {
+        vk_defer_view(view);
+        vk_defer_image(img, mem);
+        return VK_NULL_HANDLE;
+    }
+    if (img_out) *img_out = img, *mem_out = mem, *view_out = view;
+    return ds;
+}
+
+// A static RGBA8 image for ImGui (start screen background). Returns the ImTextureID.
+extern "C" uint64_t vk_imgui_texture_rgba(const void *rgba, int w, int h) {
+    return (uint64_t)texture_rgba(rgba, w, h, NULL, NULL, NULL);
+}
+
+// Images that come and go (the touch controls' item icons, ui/touch_controls.mm): each one's image, memory, view and
+// ImGui descriptor kept together, so one can be dropped on its own. A dropped one waits until every submission that
+// may have drawn it has completed (vk_pending_seq when dropped: the frames recorded so far, sent or not), then its
+// descriptor goes back to its ImGui context's pool and the image is destroyed - no device-wide wait. The caller drops
+// only images it did not draw in the frame being built. All on the thread that draws the overlay.
+namespace {
+struct DynTex {
+    VkDescriptorSet ds;
+    VkImage img;
+    VmaAllocation mem;
+    VkImageView view;
+    ImGuiContext *ctx;
+    VkDevice dev;
+    uint64_t bytes, seq;
+};
+std::vector<DynTex> dyn_live, dyn_dying;
+uint64_t dyn_live_bytes, dyn_dying_bytes;
+}  // namespace
+
+extern "C" uint64_t vk_imgui_texture_rgba_dyn(const void *rgba, int w, int h) {
+    // (ImGui's AddTexture does not report a full descriptor pool - it writes the null set it got - so the images that
+    // come and go stay well inside the pool's 128, next to the fixed ones; past this the caller keeps its fixed icon)
+    if (dyn_live.size() + dyn_dying.size() >= 96) return 0;
+    DynTex d = {};
+    d.ds = texture_rgba(rgba, w, h, &d.img, &d.mem, &d.view);
+    if (!d.ds) return 0;
+    d.ctx = ImGui::GetCurrentContext();
+    d.dev = g_vk.dev;
+    d.bytes = (uint64_t)w * h * 4;
+    dyn_live.push_back(d);
+    dyn_live_bytes += d.bytes;
+    return (uint64_t)d.ds;
+}
+
+extern "C" void vk_imgui_texture_drop(uint64_t id) {
+    for (size_t i = 0; i < dyn_live.size(); i++) {
+        if ((uint64_t)dyn_live[i].ds != id) continue;
+        DynTex d = dyn_live[i];
+        dyn_live[i] = dyn_live.back();
+        dyn_live.pop_back();
+        dyn_live_bytes -= d.bytes;
+        d.seq = vk_pending_seq();
+        dyn_dying.push_back(d);
+        dyn_dying_bytes += d.bytes;
+        return;
+    }
+}
+
+// The dropped images whose submissions have completed: destroyed (each frame, before the overlay is built)
+extern "C" void vk_imgui_textures_collect(void) {
+    if (dyn_dying.empty()) return;
+    uint64_t done = vk_completed_seq();
+    ImGuiContext *was = ImGui::GetCurrentContext();
+    for (size_t i = 0; i < dyn_dying.size();) {
+        DynTex &d = dyn_dying[i];
+        if (d.seq > done) { i++; continue; }
+        if (d.dev == g_vk.dev) {  // (another device: its objects went with it)
+            ImGui::SetCurrentContext(d.ctx);
+            if (ImGui::GetIO().BackendRendererUserData) ImGui_ImplVulkan_RemoveTexture(d.ds);
+            vkDestroyImageView(g_vk.dev, d.view, NULL);
+            vmaDestroyImage(g_vk.vma, d.img, d.mem);
+        }
+        dyn_dying_bytes -= d.bytes;
+        dyn_dying[i] = dyn_dying.back();
+        dyn_dying.pop_back();
+    }
+    ImGui::SetCurrentContext(was);
+}
+
+// (LARECOMP_ICON_STATS) images held and waiting to be destroyed
+extern "C" void vk_imgui_textures_stats(uint32_t *live, uint64_t *live_bytes, uint32_t *dying, uint64_t *dying_bytes) {
+    *live = (uint32_t)dyn_live.size(), *live_bytes = dyn_live_bytes;
+    *dying = (uint32_t)dyn_dying.size(), *dying_bytes = dyn_dying_bytes;
 }

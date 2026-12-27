@@ -4,6 +4,7 @@ Requires Python, Node.js and the Android NDK's clang/ld.lld. Pass its bin direct
 The allocator, submission counter and arena allocator are test doubles; no Vulkan calls are executed.
 """
 import pathlib
+import shutil
 import subprocess
 import sys
 
@@ -14,7 +15,8 @@ BIN = pathlib.Path(sys.argv[1])
 textures = (ROOT / 'runtime/nvn/vulkan/textures.c').read_text()
 execution = (ROOT / 'runtime/nvn/vulkan/exec.c').read_text()
 texture_helpers = textures[textures.index('static uint8_t *upload_scratch;'):textures.index('uint64_t prof_tex_checks,')]
-arena_helper = execution[execution.index('static uint64_t ga_load_copy('):execution.index('static bool gres_prepare(')]
+start = execution.index('static uint64_t ga_load_copy(')
+arena_helper = execution[start:execution.index('\n}', start) + 2]
 preamble = r"""
 typedef unsigned long long uint64_t;
 typedef unsigned int size_t;
@@ -24,6 +26,9 @@ typedef _Bool bool;
 #define true 1
 #define false 0
 #define NULL ((void *)0)
+#define LOG(...) ((void)0)
+static uint64_t SDL_GetTicksNS(void) { return 0; }
+static void ga_wrote(uint64_t off, uint64_t len) { (void)off; (void)len; }
 static unsigned char heap[2 << 20];
 static unsigned used;
 static int fail_alloc;
@@ -110,8 +115,8 @@ int test(void) {
 """
 source = OUT / 'upload_caches.c'
 source.write_text(preamble + texture_helpers + arena_helper + tests)
-subprocess.run([str(BIN / 'clang.exe'), '-target', 'wasm32', '-ffreestanding', '-fno-builtin', '-O2', '-c', str(source), '-o', str(OUT / 'upload_caches.o')], check=True)
-subprocess.run([str(BIN / 'ld.lld.exe'), '-flavor', 'wasm', '--no-entry', '--export=test', str(OUT / 'upload_caches.o'), '-o', str(OUT / 'upload_caches.wasm')], check=True)
+subprocess.run([shutil.which('clang', path=str(BIN)) or str(BIN / 'clang.exe'), '-target', 'wasm32', '-ffreestanding', '-fno-builtin', '-O2', '-c', str(source), '-o', str(OUT / 'upload_caches.o')], check=True)
+subprocess.run([shutil.which('ld.lld', path=str(BIN)) or str(BIN / 'ld.lld.exe'), '-flavor', 'wasm', '--no-entry', '--export=test', str(OUT / 'upload_caches.o'), '-o', str(OUT / 'upload_caches.wasm')], check=True)
 runner = OUT / 'upload_caches.cjs'
 runner.write_text("const fs = require('fs'); WebAssembly.instantiate(fs.readFileSync(process.argv[2]), {}).then(({instance}) => { const failure = instance.exports.test(); if (failure) throw new Error('Upload cache check ' + failure + ' failed'); console.log('Upload caches: 22 checks passed (actual C helpers, mocked allocation/submissions)'); }).catch(e => { console.error(e); process.exitCode = 1; });")
 subprocess.run(['node', str(runner), str(OUT / 'upload_caches.wasm')], check=True)

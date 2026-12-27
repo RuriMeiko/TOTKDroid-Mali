@@ -48,6 +48,7 @@ extern "C" {
 #include "gamebuild.h"
 #include "gamelib.h"
 #include "romfs_build.h"
+#include "romfs_sums.h"
 #include "settings.h"
 #include "input_bind.h"
 void controls_bindings_draw(float scale);  // ui/controls_ui.mm
@@ -375,10 +376,12 @@ static void find_game(const std::string &dir, int depth, std::string &exefs, std
 // progress (the overlay's bar): the romfs copy, then the image build - each about the size of romfs/ (Android: exefs/
 // copied, then the image read straight from the picked romfs/ - one pass)
 static std::atomic<unsigned long long> g_done, g_total;
-// The bar: copying and the data image are the first tenth, building the game code (runtime/gamebuild.c) the rest
+// The bar: with game code to build (runtime/gamebuild.c), copying and the data image are the first tenth and the build the
+// rest; without (native game code), they are all of it - the bar stopped at 10% and the setup was done (#236)
 static unsigned long long g_phase_base;
 static std::atomic<float> g_build_frac{-1};  // -1: not building
 static bool g_copy_skipped;                  // (only the game code to build: the bar is all of that)
+static std::atomic<int> g_listed;            // files found so far while the picked folder is listed (0: not listing)
 static void setup_progress(uint64_t done, uint64_t) { g_done = g_phase_base + done; }
 #ifdef __ANDROID__
 static void android_call(const char *method);
@@ -396,8 +399,114 @@ static void build_progress(double f, const char *step) {
 }
 static float extract_progress(void) {
     unsigned long long t = g_total, d = g_done;
-    float b = g_build_frac, f = b >= 0 ? (g_copy_skipped ? b : 0.1f + 0.9f * b) : t ? 0.1f * (float)((double)d / (double)t) : 0;
+    const float copy = native_wanted() ? 1.0f : 0.1f;
+    float b = g_build_frac, f = b >= 0 ? (g_copy_skipped ? b : copy + (1 - copy) * b) : t ? copy * (float)((double)d / (double)t) : 0;
     return f < 0 ? 0 : f > 0.99f ? 0.99f : f;
+}
+
+// ------------------------------------------------------------------ the game files against a whole dump's (runtime/romfs_sums.h)
+// A damaged copy sets up and starts like a good one, then loads forever or draws wrong hours later, and nothing says why
+// (#225: 298 files replaced fixed it; #230). Checked as the setup copies them, and from this page (check_thread).
+static std::atomic<bool> g_check_busy{false}, g_check_stop{false};
+static std::atomic<int> g_check_pct;
+static std::string g_check_msg;  // the last check's result, translated (g_lock)
+static bool g_check_bad;         // (it found damaged or missing files, or couldn't read them)
+
+struct CheckRun { RomfsCheck *c = nullptr; std::string first; int n = 0; };
+static void check_bad_file(void *ud, const char *path) {
+    CheckRun *r = (CheckRun *)ud;
+    if (++r->n <= 6) r->first += std::string("\n") + path;
+    if (r->n <= 1000) fprintf(stderr, "[launcher] game file differs from a whole copy's: %s\n", path);
+}
+static bool check_begin(CheckRun *r) {
+    char table[1100] = "";
+    const char *test = getenv("LARECOMP_ROMFS_SUMS");  // (test) another table
+    if (test) snprintf(table, sizeof table, "%s", test);
+    r->c = test || rt_resource("romfs-143.sums", "assets/romfs-143.sums", table, sizeof table)
+               ? romfs_check_new(table, GAME_V_MAIN, check_bad_file, r) : NULL;
+    if (!r->c) fprintf(stderr, "[launcher] game files not checked: no table of their sums\n");
+    return r->c != NULL;
+}
+static void check_say(const std::string &msg, bool bad) {
+    pthread_mutex_lock(&g_lock);
+    g_check_msg = msg, g_check_bad = bad;
+    pthread_mutex_unlock(&g_lock);
+}
+static void check_end(CheckRun *r, bool whole) {  // whole: every file was handed over (else no result)
+    if (!r->c) return;
+    RomfsCheckResult k;
+    romfs_check_end(r->c, &k);
+    r->c = NULL;
+    if (!whole) return;
+    fprintf(stderr, "[launcher] game files checked: %d of %d, %d differ, %d missing, %d not the game's\n", k.checked, k.whole,
+            k.differ, k.missing, k.extra);
+    char m[900];
+    if (!k.differ && !k.missing) snprintf(m, sizeof m, tr("All %d game files are whole."), k.whole);
+    else snprintf(m, sizeof m, tr("Game files that differ from a whole copy of the game: %d. Missing: %d. The game may load forever, freeze "
+                                  "or draw wrong. Copy them again from your dump and set the game files up again - unless a mod changed "
+                                  "them."), k.differ, k.missing);
+    check_say(m + r->first + (r->n > 6 ? "\n..." : ""), k.differ || k.missing);
+}
+
+static void check_one(void *ud, const char *path, uint64_t size, uint32_t sum, bool ok) {
+    romfs_check_file(((CheckRun *)ud)->c, path, size, ok ? sum : ~sum);  // (one that can't be read: differs)
+}
+static bool check_progress(void *, uint64_t done, uint64_t total) {
+    g_check_pct = total ? (int)(done * 100 / total) : 0;
+    return !g_check_stop;
+}
+static void *check_thread(void *) {
+    std::string link = romfs_link_target(g_root), at = link.empty() ? g_root + "/romfs.bin" : link;
+    CheckRun r;
+    char why[256] = "";
+    bool begun = check_begin(&r), ok = begun && romfs_sum_all(at.c_str(), check_one, &r, check_progress, why, sizeof why);
+    check_end(&r, ok);
+    if (!ok && !g_check_stop) check_say(std::string(tr("The game files couldn't be checked.")) + (why[0] ? std::string("\n(") + why + ")" : ""), true);
+    g_check_busy = false;
+    return NULL;
+}
+
+// The game files are about to go (deleted, or set up again): a check of them ends first - its open descriptor kept the
+// 17 GB of a deleted romfs.bin taken - and what it said is about files that aren't there any more
+static void check_drop(void) {
+    g_check_stop = true;
+    while (g_check_busy) SDL_Delay(5);
+    check_say("", false);
+}
+
+// Settings > Files and the setup page: the row, and the last result under the group
+static void check_row(void) {
+    static bool test = getenv("LARECOMP_LAUNCHER_CHECK") != NULL;  // (test: started as the row first shows)
+    bool on = g_check_busy;
+    char now[200] = "";
+    if (on) snprintf(now, sizeof now, tr("Checking the game files... %d%%"), (int)g_check_pct);
+    std::string d = std::string(tr("Reads every game file and compares it with a whole 1.4.3 copy, in about a minute. Use it when the "
+                                   "game loads forever, freezes or shows things missing. Nothing is changed.")) + (on ? "\n\n" : "") + now;
+    if (opt_button("Check for damaged files", d.c_str(), on ? "Stop" : "Check") || test) {
+        test = false;
+        if (on) g_check_stop = true;
+        else {
+            g_check_busy = true, g_check_stop = false, g_check_pct = 0;
+            check_say("", false);
+            pthread_t t;
+            if (pthread_create(&t, NULL, check_thread, NULL) == 0) pthread_detach(t);
+            else g_check_busy = false;
+        }
+    }
+}
+static void check_notice(void) {
+    pthread_mutex_lock(&g_lock);
+    std::string m = g_check_msg;
+    bool bad = g_check_bad;
+    pthread_mutex_unlock(&g_lock);
+    char now[200];
+    if (g_check_busy) {
+        snprintf(now, sizeof now, tr("Checking the game files... %d%%"), (int)g_check_pct);
+        m = now, bad = false;
+    }
+    if (m.empty()) return;
+    opt_group_end();
+    ui::notice(m.c_str(), bad);
 }
 
 // Builds the game code from the copied files in dir (a few minutes); false = failed (the job line says so)
@@ -485,7 +594,9 @@ static void *extract_thread(void *) {
             set_failure(FAIL_NOT_FOUND);
             goto done;
         }
+        check_drop();
         rt_remove_game_files_for_setup(dest.c_str());  // (an earlier or interrupted setup's; its compiled objects stay)
+        romfs_index_drop();  // (an in-place folder's index: the next start scans it again - PR #221 review)
         mkdir(dest.c_str(), 0755);
         unsigned long long rbytes = romfs_dir_bytes(romfs.c_str());
         g_total = 2 * rbytes;
@@ -747,7 +858,13 @@ extern "C" JNIEXPORT void JNICALL Java_com_totkrecompandroid_TOTKRecompAndroidAc
     pthread_mutex_lock(&g_lock);
     g_busy = true;
     pthread_mutex_unlock(&g_lock);
+    g_done = 0, g_total = 0, g_phase_base = 0, g_build_frac = -1, g_copy_skipped = false, g_listed = 0;
     set_job("Looking for the game files...");
+}
+
+// ...and how many of romfs/'s 304,000 files it has listed: minutes through the file provider, "0%" all the while (#236)
+extern "C" JNIEXPORT void JNICALL Java_com_totkrecompandroid_TOTKRecompAndroidActivity_nativeImportListed(JNIEnv *, jclass, jint n) {
+    g_listed = n;
 }
 
 // The import of that version's files begins: its own extracted/ (runtime/paths.h), emptied of an earlier setup - its
@@ -764,10 +881,12 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_totkrecompandroid_TOTKRecompAndroi
     g_dest = dest;
     pthread_mutex_unlock(&g_lock);
     if (n) env->ReleaseStringUTFChars(name, n);
+    check_drop();
     rt_remove_game_files_for_setup(dest.c_str());  // (an earlier or interrupted setup's; its compiled objects stay)
+    romfs_index_drop();  // (picking the in-place folder again drops the index: the next start scans it again)
     if (own) mkdir(vr, 0755);
     mkdir(dest.c_str(), 0755);
-    g_done = 0, g_total = 0, g_phase_base = 0, g_build_frac = -1, g_copy_skipped = false;
+    g_done = 0, g_total = 0, g_phase_base = 0, g_build_frac = -1, g_copy_skipped = false, g_listed = 0;
     set_job("Copying the game files...");
     return env->NewStringUTF(dest.c_str());
 }
@@ -886,8 +1005,14 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_totkrecompandroid_TOTKRecompAndroi
     char why[256] = "";
     std::string dest = setup_dest(), romfs = dest + "/romfs";
     mkdir(romfs.c_str(), 0755);
+    CheckRun chk;
+    check_say("", false);
+    check_begin(&chk);
+    romfs_build_check(chk.c);  // (each file's sum as it is copied: nothing read twice)
     bool ok = romfs_build_entries(entries.data(), n, romfs_jni_open, &j, (dest + "/romfs.bin").c_str(),
                                   romfs.c_str(), keep_loose, setup_progress, why, sizeof why);
+    romfs_build_check(NULL);
+    check_end(&chk, ok);
     if (ok) return NULL;
     fprintf(stderr, "[launcher] romfs image: %s\n", why);
     const char *what = why[0] ? why : "Could not build the game data image. Check free storage and try again.";
@@ -938,8 +1063,14 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_totkrecompandroid_TOTKRecompAndroi
     std::string dest = setup_dest(), romfs = dest + "/romfs";
     mkdir(romfs.c_str(), 0755);
     RomfsDir r = {&src, &paths};
+    CheckRun chk;
+    check_say("", false);
+    check_begin(&chk);
+    romfs_build_check(chk.c);  // (as nativeBuildRomfs)
     bool ok = romfs_build_entries(entries.data(), (int)entries.size(), romfs_dir_open, &r, (dest + "/romfs.bin").c_str(),
                                   romfs.c_str(), keep_loose, setup_progress, why, sizeof why);
+    romfs_build_check(NULL);
+    check_end(&chk, ok);
     if (ok) return NULL;
     fprintf(stderr, "[launcher] romfs image: %s\n", why);
     const char *what = why[0] ? why : "Could not build the game data image. Check free storage and try again.";
@@ -1898,6 +2029,7 @@ static void prelaunch_tab(float sc) {
     opt_section("Game files");
     opt_info("Game version", version_name(rt_game_version()), "Tears of the Kingdom 1.4.3 (the game with its last update).");
     if (opt_button("Versions and setup", NULL, "Manage")) g_open_files = true;
+    check_row();
     static double gb = -1;
     if (gb < 0) gb = rt_game_files_size(g_root.c_str()) / 1e9;
 #ifdef __ANDROID__
@@ -1928,11 +2060,13 @@ static void prelaunch_tab(float sc) {
             body += "\n\nDev checkout: this is " + where;
         }
         if (ui::confirm("##delfiles", "Delete the game files?", body.c_str(), "Delete", true) == 1) {
+            check_drop();
             bool ok = rt_remove_game_files(g_root.c_str());  // (runtime/paths.c: only what the extraction made)
             set_job(ok ? "Game files deleted." : "Could not delete the game files (not in TOTKDroid's data folder?).", !ok);
             g_files_deleted = true, gb = -1;
         }
     }
+    check_notice();
 #ifdef __ANDROID__
     opt_section("Saves");
     {
@@ -1990,6 +2124,7 @@ static bool g_home_bg;  // the app is in the background (the carousel's timer wa
 
 // A big action of the start screen: its Zonai icon (Image Gen, its own colours - never the arrow's dark tint), a name
 // over a line of description, an arrow. kind 0 PLAY, 1 SETTINGS, 2 SET UP GAME FILES.
+static int g_home_left_frame = -1;  // the frame one of the home's buttons (PLAY, Settings, Set up) had the cursor
 static bool home_button(const char *id, int kind, ui::ZonaiIcon ic, const char *name, const char *desc, bool enabled,
                         float w) {
     using namespace ui;
@@ -2014,6 +2149,7 @@ static bool home_button(const char *id, int kind, ui::ZonaiIcon ic, const char *
     bool hit = ImGui::InvisibleButton("##home", ImVec2(w, h), ImGuiButtonFlags_EnableNav);
     ImGui::PopStyleColor();
     bool foc = nav_focused(), held = ImGui::IsItemActive();
+    if (ImGui::IsItemFocused()) g_home_left_frame = ImGui::GetFrameCount();
     bool hov = ImGui::IsItemHovered() && ImGui::GetIO().MouseSource == ImGuiMouseSource_Mouse;
     ImGui::EndDisabled();
     ImGui::PopID();
@@ -2094,6 +2230,11 @@ static void home_carousel(ImVec2 p, float w, bool draw_only_measure, float *out_
     // the slide: one link over its whole area
     ImGui::SetCursorScreenPos(a);
     ImGui::PushID("carousel");
+    // Up and down between the buttons on the left stay there: to ImGui the tall card beside them is nearer than the
+    // button above (up on Settings went to the card, PLAY could not be reached; BOTWRecomp 106a91d1)
+    ImGuiContext &gc = *ImGui::GetCurrentContext();
+    ImGui::PushItemFlag(ImGuiItemFlags_NoNav, g_home_left_frame == ImGui::GetFrameCount() && gc.NavMoveScoringItems &&
+                                                  (gc.NavMoveDir == ImGuiDir_Up || gc.NavMoveDir == ImGuiDir_Down));
     ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
     bool open = ImGui::InvisibleButton("##slide", ImVec2(w, main_h), ImGuiButtonFlags_EnableNav);
     ImGui::PopStyleColor();
@@ -2192,6 +2333,7 @@ static void home_carousel(ImVec2 p, float w, bool draw_only_measure, float *out_
         icon(dl, I_ARROW_RIGHT, ImVec2(x + 24 * k, ny + 24 * k), 18);
     }
     dl->AddRect(a, b, UI_RGBA(0xC7, 0xC6, 0xA6, 0x38), 16 * k, 0, fmaxf(1, k));
+    ImGui::PopItemFlag();
     ImGui::PopID();
     // the timer: one, 5 s from the last change; it doesn't run while waiting (it starts over when it may again)
     bool waits = n < 2 || paused || touching || focus_in || g_home_bg || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
@@ -2259,12 +2401,20 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
         SizeOverride so(9);
         text(dl, F_BADGE, ImVec2(tx, ty + l1 + 5 * k), UI_RGBA(0xC3, 0xCB, 0xB4, 0xFF), "ANDROID", 0, 0, 4);
     }
+    // the ports' Discord server, at the right end (then BETA before it)
+    float right_x = B.x - hx;
+    {
+        float dh = 40 * k;
+        ImVec2 dsz = discord_size(dh);
+        if (discord_button(ImVec2(right_x - dsz.x, A.y + hy + (mark - dh) * 0.5f), dh)) SDL_OpenURL(DISCORD_INVITE);
+        right_x -= dsz.x + 14 * k;
+    }
     std::string ver = app_version();
     if (ver.find("beta") != std::string::npos) {
         SizeOverride so(11);
         const char *t = "BETA";
         ImVec2 ts = text_size(F_BADGE, t, 0, 0, 1.8f);
-        ImVec2 b1(B.x - hx, A.y + hy + mark * 0.5f + (ts.y + 14 * k) * 0.5f), b0(b1.x - ts.x - 24 * k, b1.y - ts.y - 14 * k);
+        ImVec2 b1(right_x, A.y + hy + mark * 0.5f + (ts.y + 14 * k) * 0.5f), b0(b1.x - ts.x - 24 * k, b1.y - ts.y - 14 * k);
         dl->AddRectFilled(b0, b1, UI_RGBA(0x12, 0x38, 0x2B, 0x66), 6 * k);
         dl->AddRect(b0, b1, UI_RGBA(0xE4, 0xCC, 0x89, 0x45), 6 * k, 0, fmaxf(1, k));
         text(dl, F_BADGE, ImVec2(b0.x + 12 * k, b0.y + 7 * k), UI_RGBA(0xEA, 0xD8, 0xA1, 0xFF), t, 0, 0, 1.8f);
@@ -2477,6 +2627,7 @@ extern "C" void launcher_run(const char *root) {
     ImGuiIO &io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
     io.IniFilename = NULL;
+    io.ConfigDebugHighlightIdConflicts = false;  // (a message for programmers: not over a player's menu)
     // fonts belong to this context: back here via "Title screen" (in-place reboot) the previous run's are gone with
     // its context, so load them again (a stale pointer here aborted in PushFont - user, 0.1 RC)
     g_font_small = g_font_menu = g_font_title = NULL;
@@ -2620,11 +2771,12 @@ extern "C" void launcher_run(const char *root) {
         bool busy = g_busy;
         pthread_mutex_unlock(&g_lock);
         static bool was_busy;
+        static int setup_show;  // (frames: the setup page scrolls to what went wrong, below its fold on a phone)
         if (was_busy && !busy) {
             pthread_mutex_lock(&g_lock);
             int set_up = g_set_up_version;
             g_set_up_version = 0;
-            bool failed = g_job_failed;
+            bool failed = g_job_failed || g_check_bad;  // (damaged files copied: set up, but the page says so - check_end)
             pthread_mutex_unlock(&g_lock);
             if (set_up && set_up != rt_game_version()) {  // (set up beside this one: played now)
                 carry_game_code(set_up);
@@ -2634,6 +2786,7 @@ extern "C" void launcher_run(const char *root) {
             // (a failure stays on the page with its cause: with this version's files ready, a setup of another folder
             // that failed went back to the start screen without a word)
             if (status.empty() && !g_switching_to && !failed) { load_background(dev); page = MAIN; }
+            if (failed) setup_show = 3;
         }
         was_busy = busy;
         if (autoplay_until && (page != MAIN || busy || !status.empty())) autoplay_until = 0;
@@ -2967,6 +3120,7 @@ extern "C" void launcher_run(const char *root) {
                     if (g_confirm_delete && !ImGui::IsPopupOpen("##setupdel")) ImGui::OpenPopup("##setupdel");
                     int answer = ui::confirm("##setupdel", "Delete the game files?", "Deletes the extracted game files now.", "Delete", true);
                     if (answer == 1) {
+                        check_drop();
                         bool ok = rt_remove_game_files(g_root.c_str());
                         status = check_game_files(g_root);
                         if (ok) set_job("Game files deleted.");
@@ -2985,6 +3139,8 @@ extern "C" void launcher_run(const char *root) {
                     if (failed && !job_detail.empty()) line += "\n(" + job_detail + ")";  // (its cause)
                     ui::notice(line.c_str(), failed);
                 }
+                if (!failed) check_notice();  // (the setup's own check, as it copied them)
+                if (setup_show > 0) setup_show--, ImGui::SetScrollHereY(1.0f);  // (frames: the notice's height is known from the next)
                 opt_end();
                 ImGui::EndChild();  // ##setup_body
                 {   // the footer: Back (not while the setup runs: input waits)
@@ -3031,8 +3187,10 @@ extern "C" void launcher_run(const char *root) {
                     fg->AddRectFilled(ba, bb, IM_COL32(255, 255, 255, 25), 12 * sc);
                     if (f > 0) fg->AddRectFilled(ba, ImVec2(ba.x + (bb.x - ba.x) * f, bb.y), IM_COL32(236, 194, 84, 255), 12 * sc);
                     char line[200];
-                    snprintf(line, sizeof line, "%s   %d%%", tr(test_busy ? "Setting up the game files..." : job.c_str()),
-                             (int)(f * 100));
+                    const char *step = tr(test_busy ? "Setting up the game files..." : job.c_str());
+                    if (int listed = g_listed) snprintf(line, sizeof line, "%s   %d", step, listed);  // (how many in all isn't known yet)
+                    else if (!test_busy && !g_total && !recompiling) snprintf(line, sizeof line, "%s", step);  // (nothing to measure)
+                    else snprintf(line, sizeof line, "%s   %d%%", step, (int)(f * 100));
                     ImVec2 ls = g_font_small->CalcTextSizeA(sfs, FLT_MAX, 0, line);
                     fg->AddText(g_font_small, sfs, ImVec2((a.x + b.x - ls.x) * 0.5f, bb.y + 26 * sc), IM_COL32(220, 216, 205, 255), line);
                     for (int i = 0; i < nnotes; i++) {
@@ -3184,6 +3342,7 @@ extern "C" void launcher_run(const char *root) {
         }
     }
     // play: hand the window to the game
+    g_check_stop = true;  // (a check of the game files running: not over the game's own loading)
     settings_save();
 #ifdef __APPLE__
     ImGui_ImplMetal_Shutdown();

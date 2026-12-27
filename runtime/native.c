@@ -97,9 +97,11 @@ void native_call(Cpu *c, uint64_t addr) {
 // ---- the gates' C side (on the host stack; c holds the guest's registers)
 void native_svc_c(Cpu *c, uint32_t imm) { rt_svc(c, imm, c->x[30]); }
 
-HostFn hle_slot_fn(uint64_t pc);  // dispatch.c
+// (hidden: called for every call into the runtime, and a call through the PLT costs ~1% of the game's threads;
+// the unwind flag is checked in place, rt_unwind_point's own test only matters while a reboot stops the threads)
+__attribute__((visibility("hidden"))) HostFn hle_slot_fn(uint64_t pc);  // dispatch.c
 void native_hle_c(Cpu *c, uint32_t i) {
-    rt_unwind_point();
+    if (__builtin_expect(g_rt_unwind, 0)) rt_unwind_point();
     HostFn f = hle_slot_fn(HLE_BASE + 16ull * i);
     f(c);
 }
@@ -239,7 +241,9 @@ static int dynres_tier(Cpu *c, int reg) {  // str w<reg>, [x19, #0x134]
 }
 static int fix_dynres_tier24(Cpu *c) { return dynres_tier(c, 24); }
 static int fix_dynres_tier0(Cpu *c) { return dynres_tier(c, 0); }
+void rt_coop_frame(Cpu *c);  // (runtime/coop.c: co-op's game frame, on the game's main thread)
 static int fix_step_ratio(Cpu *c) {  // ldr s0, [x19, #0x250] -> the step ratio itself
+    rt_coop_frame(c);  // (once per game frame: the frame controller's step, before the world's update)
     int32_t fps = *(const int32_t *)(uintptr_t)(c->x[19] + 0x250);
     vset(c, 0, rt_frame_ratio30(30.0f / (float)fps));
     return 3;
@@ -289,10 +293,9 @@ static int fade_step(Cpu *c, int rd) {  // fcvtzs w<rd>, s0: a fade's step, at l
     c->x[rd] = (uint32_t)r;
     return 3;
 }
-void rt_cutscene_tick(int which);  // nvn/objects.c: a cutscene function's entry (patches.py's four)
+void rt_cutscene_tick(int which);  // nvn/objects.c: a cutscene function's entry (patches.py's three)
 static int fix_cutscene0(Cpu *c) { (void)c; rt_cutscene_tick(0); return 0; }
 static int fix_cutscene1(Cpu *c) { (void)c; rt_cutscene_tick(1); return 0; }
-static int fix_cutscene2(Cpu *c) { (void)c; rt_cutscene_tick(2); return 0; }
 // Mark 3 is the update of the scripted camera animation action (ExecuteCameraMoveCameraAnimationInstructions, x0):
 // it counts only while the action has instructions ([x0 + 0x20]) and isn't done yet ([x0 + 0x18] bit 31), and the
 // store that marks it done (main+0xa5a670, str w10, [x19, #0x18]) ends the 30 fps hold right away instead of 200 ms
@@ -323,17 +326,27 @@ uint32_t rt_interval_pick(uint32_t game);
 static int fix_interval_pick(Cpu *c) { c->x[21] = rt_interval_pick((uint32_t)c->x[21]); return 0; }  // mov w8, #0x3c
 // Free aspect: the four places 1.4.3 hands an aspect ratio to a camera's perspective projection (sead's +0xb0), the
 // sites MacNativeGames found for its own wide screens: the camera's update and setup copying it, and two viewport
-// width / height divisions. Each runs here and gives a ratio near 16:9 the window's shape (hle/widescreen.c).
+// width / height divisions. Each runs here and gives a ratio near 16:9 the window's shape (hle/widescreen.c). On a
+// screen taller than 16:9 the projection's vertical field of view opens too (rt_widen_fov, Vert+): at the first two
+// the game has just copied the camera's near, far and fovy into it (+0x98..+0xac: fovy, then the sine, cosine and
+// tangent of its half), the projection in x20 / x23; at the viewport ones it is x8 (the stores right after).
 float rt_widen_aspect(float a);
-static int fix_aspect_load(Cpu *c, int rn, uint32_t off) {  // ldr s0, [x<rn>, #off]
+void rt_widen_fov(uint64_t proj, float game_aspect);
+static int fix_aspect_load(Cpu *c, int rn, uint32_t off, int rp) {  // ldr s0, [x<rn>, #off]
     float a;
     memcpy(&a, (const void *)(uintptr_t)(c->x[rn] + off), 4);
     vset(c, 0, rt_widen_aspect(a));
+    rt_widen_fov(c->x[rp], a);
     return 3;
 }
-static int fix_aspect_cam(Cpu *c) { return fix_aspect_load(c, 19, 0x140); }
-static int fix_aspect_setup(Cpu *c) { return fix_aspect_load(c, 22, 0x68); }
-static int fix_aspect_view(Cpu *c) { vset(c, 0, rt_widen_aspect(vget(c, 0) / vget(c, 1))); return 3; }  // fdiv s0, s0, s1
+static int fix_aspect_cam(Cpu *c) { return fix_aspect_load(c, 19, 0x140, 20); }
+static int fix_aspect_setup(Cpu *c) { return fix_aspect_load(c, 22, 0x68, 23); }
+static int fix_aspect_view(Cpu *c) {  // fdiv s0, s0, s1
+    float a = vget(c, 0) / vget(c, 1);
+    vset(c, 0, rt_widen_aspect(a));
+    rt_widen_fov(c->x[8], a);
+    return 3;
+}
 // Equipment-switch cooldown: the threshold the player update steps its countdown down to, FLT_EPSILON in the game, 0 on
 // real time - a measured step's remainder in (0, FLT_EPSILON] kept weapon, shield and bow changes locked until a load.
 bool rt_realtime(void);  // nvn/objects.c
@@ -815,7 +828,6 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {143, 0x7000615660, 0, 0x1e38000a, fix_fade_w10, "fade step"},
     {143, 0x700045c700, 0, 0xd10103ff, fix_cutscene0, "cutscene mark"},
     {143, 0x7002b23c7c, 0, 0xd100c3ff, fix_cutscene1, "cutscene mark"},
-    {143, 0x700042c3bc, 0, 0xd10283ff, fix_cutscene2, "cutscene mark"},
     {143, 0x7000a5a188, 0, 0xf9401008, fix_cutscene3, "cutscene mark"},
     {143, 0x7000a5a670, 0, 0xb9001a6a, fix_camera_done, "camera animation done"},
     {143, 0x70002db238, 0, 0x52800788, fix_interval_pick, "the interval picked (2 in cutscenes)"},

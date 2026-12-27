@@ -89,11 +89,13 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
         fit = fmin(dw / 1920.0, dh / 1080.0);
     }
     double shape = (dw / dh) / (16.0 / 9.0);
-    // Only wider than 16:9: the game's cameras widen to the window (hle/widescreen.c rt_persp_update), and its HUD and
-    // menus move out to the sides. Narrower (4:3, 16:10), nothing narrows them: the 16:9 view went into a narrower
-    // image, squeezed from the sides (an Anbernic RG477M, 4:3). There the 16:9 image fits the window with bars above
-    // and below, as with Original.
-    bool reshape = reshape_allowed && shape > 1.005;
+    // Wider than 16:9: the game's cameras widen to the window (hle/widescreen.c rt_persp_update), and its HUD and
+    // menus move out to the sides. Narrower (4:3, 16:10): only TOTK 1.4.3's cameras open upwards and downwards to the
+    // window (widescreen.c rt_widen_fov, widescreen_tall_shape); for the rest nothing narrows them - the 16:9 view went
+    // into a narrower image, squeezed from the sides (an Anbernic RG477M, 4:3) - so the 16:9 image fits the window with
+    // bars above and below, as with Original.
+    extern bool widescreen_tall_shape(double shape);
+    bool reshape = reshape_allowed && (shape > 1.005 || widescreen_tall_shape(shape));
     if (!reshape) shape = 1.0;
     // the final image: the window's resolution, in units of the Switch's 1080 lines
     double h = fmax(reshape ? dh / 1080.0 : fit, 0.1);
