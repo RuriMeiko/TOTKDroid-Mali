@@ -6561,29 +6561,37 @@ static bool up_patch(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) 
     return true;
 }
 
-static bool up_patch_frag(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {  // the fragment stage's grid & step
+static bool up_patch_frag(int k, uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {  // the fragment stage's grid & step
     const float *g = (const float *)(uintptr_t)addr;
     static float buf[0x10000 / 4];
-    static int nlog;
     uint64_t nw = (size < sizeof buf ? size : sizeof buf) / 4;
+    bool grid = up_frag_grid_shader(g_cur_fs_hash);
     uint32_t ngrid = 0, npair = 0;
     uint64_t frow = 0, fword = 0;
-    if (!up_patch_fs_cbuf(g, buf, nw, &up_fix, &ngrid, &npair, &frow, &fword)) return false;
-    if (nlog < 8) {
-        nlog++;
-        if (ngrid) {
-            uint64_t i = frow * 4;
-            LOG("[upsample] %ux%u target at %.2fx%.2f: fragment texel grid %gx%g -> %gx%g (row %llu, %u rows, %u pairs)\n",
-                up_fix.gw, up_fix.gh, up_fix.sx, up_fix.sy, g[i], g[i + 1], buf[i], buf[i + 1],
-                (unsigned long long)frow, ngrid, npair);
-        } else {
-            LOG("[upsample] %ux%u texture at %ux%u: fragment texel size %g %g -> %g %g (word %llu, %u pairs)\n",
-                up_fix.tw, up_fix.th, up_fix.aw, up_fix.ah, g[fword], g[fword + 1], buf[fword], buf[fword + 1],
-                (unsigned long long)fword, npair);
+    bool found = up_patch_fs_cbuf(g, buf, nw, &up_fix, grid, &ngrid, &npair, &frow, &fword);
+    // Each shader once per constant buffer: what was patched - or, for one not on up_frag_grid_shader's list, the grid row
+    // it has and keeps
+    static uint64_t told[64];
+    static int ntold;
+    uint64_t key = g_cur_fs_hash * 32 + (uint64_t)k;
+    bool seen = ntold >= 64;
+    for (int i = 0; i < ntold && !seen; i++) seen = told[i] == key;
+    if (!seen) {
+        uint64_t row = frow;
+        bool kept = false;
+        for (uint64_t i = 0; !grid && !kept && i + 3 < nw; i += 4)
+            if (up_grid_row_matches(&g[i], up_fix.gw, up_fix.gh)) kept = true, row = i / 4;
+        if (found || kept) {
+            told[ntold++] = key;
+            LOG("[upsample] fs %016llx (code %llx) cb%d, %ux%u target at %.2fx%.2f, gathers %ux%u: %u grid rows patched, %u texel "
+                "sizes%s (row %llu: %gx%g)\n", (unsigned long long)g_cur_fs_hash,
+                (unsigned long long)st.program->stages[1].code_addr, k - 3, up_fix.gw, up_fix.gh, up_fix.sx, up_fix.sy, up_fix.tw,
+                up_fix.th, ngrid, npair, kept ? "; a grid row left as it is, not on the list" : "",
+                (unsigned long long)(ngrid || kept ? row : fword / 4), ngrid || kept ? g[row * 4] : 0, ngrid || kept ? g[row * 4 + 1] : 0);
         }
     }
-    *out = ubo_span(vk_transient_copy(buf, nw * 4, 256), nw * 4);
-    return true;
+    if (found) *out = ubo_span(vk_transient_copy(buf, nw * 4, 256), nw * 4);
+    return found;
 }
 
 // nn::ui2d: a pane (its vertex constants f, cb3, at least 0x230 bytes) at the layout's middle in x whose rectangle is
@@ -6826,7 +6834,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
     }
     if (up_fix.sx > 0 && (stage == 0 || stage == 1)) {  // (a scaled scene's half-size upsample: up_fix - before the
         VkDescriptorBufferInfo d;                       //  in-place reads, which would bind the game's own values)
-        if (stage == 0 ? up_patch(r.addr, size, &d) : up_patch_frag(r.addr, size, &d)) return d;
+        if (stage == 0 ? up_patch(r.addr, size, &d) : up_patch_frag(k, r.addr, size, &d)) return d;
     }
 #ifdef __ANDROID__
     {

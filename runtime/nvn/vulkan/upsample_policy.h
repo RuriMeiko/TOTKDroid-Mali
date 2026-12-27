@@ -208,14 +208,33 @@ static inline bool up_patch_vs_cbuf(
     return found;
 }
 
+// TOTK 1.4.3's deferred lighting shaders that bring half-size buffers back by nearest depth, by fragment shader hash (the
+// code's, exec.c g_cur_fs_hash). Each reads cb4[18] = (w, h, 1/w, 1/h) of its target only as a texel step: .zw times a -1 / 0
+// / 1 offset, or times v2 (the vertex stage's position in the texel grid, which up_patch_vs_cbuf scales) - never times
+// gl_FragCoord (checked in the GLSL of all 19). The clouds (0e8354c24be3f956) aren't here: they read only cb3[38].zw, the
+// gathered texture's texel size, which the vec2 rule below already covers.
+static inline bool up_frag_grid_shader(uint64_t fs_hash) {
+    static const uint64_t list[] = {
+        0xf22828104512b59aull, 0x70586f818c71a3faull, 0x0685d1c554a90936ull, 0xccd909d10be0ffa5ull, 0xc4eea0f30814163dull,
+        0x54a5255cdbe96206ull, 0x321fa39d58ff156eull, 0x275e821b13b0d814ull, 0x71c7ef99e317a9bdull, 0x7bf74eff0a7d4935ull,
+        0x2178807956b82cf1ull, 0x7f6c09fa5e64a19bull, 0xe3726562d6267f37ull, 0x41e26c95606e5dcbull, 0x730a9d705e47b56full,
+        0xfe5271974c9c07d2ull, 0x532c7c6d5353bb90ull, 0x4aaf92234cacc933ull, 0xfe2af74db736e61bull,
+    };
+    for (unsigned i = 0; i < sizeof list / sizeof *list; i++)
+        if (list[i] == fs_hash) return true;
+    return false;
+}
+
 // Patches fragment constant-buffer upsample steps:
 //  1) 16-byte-aligned vec4(w, h, 1/w, 1/h) screen/half-res grids matching (u->gw, u->gh) * 2^k
-//     (e.g. TOTK deferred lighting cb4[18] = (1600, 896, 1/1600, 1/896) and clouds cb3[38] = (800, 448, 1/800, 1/448)).
+//     (e.g. TOTK deferred lighting cb4[18] = (1600, 896, 1/1600, 1/896)).
 //  2) Standalone 8-byte-aligned vec2(1/u->tw, 1/u->th) texel steps ONLY on rows that did NOT match (1),
 //     preventing any double-patching when a vec4 row's .zw happens to equal (1/tw, 1/th).
+// (1) only with `grid` (up_frag_grid_shader): many shaders share the screen-size row, and one doing
+// uv = gl_FragCoord * row.zw is right without it (translate.c divides gl_FragCoord by the scale). Without it, (2) alone.
 static inline bool up_patch_fs_cbuf(
     const float *src, float *dst, uint64_t nw,
-    const UpFixParams *u,
+    const UpFixParams *u, bool grid,
     uint32_t *n_grid_out, uint32_t *n_pair_out,
     uint64_t *first_grid_row_out, uint64_t *first_pair_word_out) {
     if (n_grid_out) *n_grid_out = 0;
@@ -233,7 +252,7 @@ static inline bool up_patch_fs_cbuf(
     uint64_t frow = 0, fword = 0;
 
     for (uint64_t i = 0; i + 3 < nw; i += 4) {
-        if (u->gw && u->gh && up_grid_row_matches(&src[i], u->gw, u->gh)) {
+        if (grid && u->gw && u->gh && up_grid_row_matches(&src[i], u->gw, u->gh)) {
             if (!found) {
                 memcpy(dst, src, (size_t)(nw * sizeof(float)));
                 found = true;

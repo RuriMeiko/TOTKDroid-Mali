@@ -214,7 +214,7 @@ static int test_cbuf_patching(void) {
     CHECK(dst[20 * 4 + 0] == 16000.0f && dst[20 * 4 + 1] == 800.0f);
 
     memset(dst, 0, sizeof(dst));
-    CHECK(up_patch_fs_cbuf(src, dst, 128, &u, &ng, &np, &frow, &fword) == true);
+    CHECK(up_patch_fs_cbuf(src, dst, 128, &u, true, &ng, &np, &frow, &fword) == true);
     CHECK(ng == 1 && np == 0 && frow == 18);
     CHECK_NEAR(dst[18 * 4 + 0], 2400.0f, 1e-4f);
     CHECK_NEAR(dst[18 * 4 + 1], 1120.0f, 1e-4f);
@@ -226,21 +226,21 @@ static int test_cbuf_patching(void) {
     // 2) 1.0x @ 20:9 widescreen (sx = 1.25, sy = 1.0, tw=800->1000, th=448->448)
     UpFixParams u_w1x = {.gw = 1600, .gh = 896, .sx = 1.25f, .sy = 1.0f, .tw = 800, .th = 448, .aw = 1000, .ah = 448};
     memset(dst, 0, sizeof(dst));
-    CHECK(up_patch_fs_cbuf(src, dst, 128, &u_w1x, &ng, &np, &frow, &fword) == true);
+    CHECK(up_patch_fs_cbuf(src, dst, 128, &u_w1x, true, &ng, &np, &frow, &fword) == true);
     CHECK(ng == 1 && np == 0 && frow == 18);
     CHECK_NEAR(dst[18 * 4 + 0], 2000.0f, 1e-4f);
     CHECK_NEAR(dst[18 * 4 + 1], 896.0f, 1e-4f);
     CHECK_NEAR(dst[18 * 4 + 2], 1.0f / 2000.0f, 1e-7f);
     CHECK_NEAR(dst[18 * 4 + 3], 1.0f / 896.0f, 1e-7f);
 
-    // 3) TOTK 24240ee00 clouds cb3[37..38] -> BOTH rows patched ONCE with ZERO double-patching!
+    // 3) Two grid rows in one buffer -> BOTH rows patched ONCE with ZERO double-patching!
     float clouds[160], cdst[160];
     memset(clouds, 0, sizeof(clouds));
     clouds[37 * 4 + 0] = 1600.0f; clouds[37 * 4 + 1] = 896.0f;
     clouds[37 * 4 + 2] = 1.0f / 1600.0f; clouds[37 * 4 + 3] = 1.0f / 896.0f;
     clouds[38 * 4 + 0] = 800.0f; clouds[38 * 4 + 1] = 448.0f;
     clouds[38 * 4 + 2] = 1.0f / 800.0f; clouds[38 * 4 + 3] = 1.0f / 448.0f;
-    CHECK(up_patch_fs_cbuf(clouds, cdst, 160, &u, &ng, &np, &frow, &fword) == true);
+    CHECK(up_patch_fs_cbuf(clouds, cdst, 160, &u, true, &ng, &np, &frow, &fword) == true);
     CHECK(ng == 2 && np == 0 && frow == 37);
     CHECK_NEAR(cdst[37 * 4 + 0], 2400.0f, 1e-4f);
     CHECK_NEAR(cdst[37 * 4 + 2], 1.0f / 2400.0f, 1e-7f);
@@ -249,10 +249,19 @@ static int test_cbuf_patching(void) {
     CHECK_NEAR(cdst[38 * 4 + 2], 1.0f / 1200.0f, 1e-7f);
     CHECK_NEAR(cdst[38 * 4 + 3], 1.0f / 560.0f, 1e-7f);
 
+    // 3b) A shader not on the list: its grid rows stay, the gathered texture's texel size (38.zw) is still patched
+    CHECK(up_frag_grid_shader(0x71c7ef99e317a9bdull) && up_frag_grid_shader(0xfe2af74db736e61bull));
+    CHECK(!up_frag_grid_shader(0x0e8354c24be3f956ull) && !up_frag_grid_shader(0) && !up_frag_grid_shader(0xbb380614074faba9ull));
+    CHECK(up_patch_fs_cbuf(src, dst, 128, &u, false, &ng, &np, &frow, &fword) == false);
+    CHECK(up_patch_fs_cbuf(clouds, cdst, 160, &u, false, &ng, &np, &frow, &fword) == true);
+    CHECK(ng == 0 && np == 1 && fword == 38 * 4 + 2);
+    CHECK(cdst[37 * 4 + 0] == 1600.0f && cdst[37 * 4 + 2] == 1.0f / 1600.0f && cdst[38 * 4 + 0] == 800.0f);
+    CHECK_NEAR(cdst[38 * 4 + 2], 1.0f / 1200.0f, 1e-7f);
+
     // 4) Standalone vec2(1/tw, 1/th) (including odd trailing 2-word tail) still patched!
     float pair_src[6] = {0.25f, 0.5f, 1.0f / 800.0f, 1.0f / 448.0f, 1.0f / 800.0f, 1.0f / 448.0f};
     float pair_dst[6] = {0};
-    CHECK(up_patch_fs_cbuf(pair_src, pair_dst, 6, &u, &ng, &np, &frow, &fword) == true);
+    CHECK(up_patch_fs_cbuf(pair_src, pair_dst, 6, &u, true, &ng, &np, &frow, &fword) == true);
     CHECK(ng == 0 && np == 2 && fword == 2);
     CHECK(pair_dst[0] == 0.25f && pair_dst[1] == 0.5f);
     CHECK_NEAR(pair_dst[2], 1.0f / 1200.0f, 1e-7f);
@@ -268,7 +277,7 @@ static int test_cbuf_patching(void) {
     hsrc[18 * 4 + 2] = 1.0f / 800.0f; hsrc[18 * 4 + 3] = 1.0f / 448.0f;
     hsrc[19 * 4 + 0] = 1280.0f; hsrc[19 * 4 + 1] = 720.0f;
     hsrc[19 * 4 + 2] = 1.0f / 1280.0f; hsrc[19 * 4 + 3] = 1.0f / 720.0f;
-    CHECK(up_patch_fs_cbuf(hsrc, hdst, 80, &u_half, &ng, &np, &frow, &fword) == true);
+    CHECK(up_patch_fs_cbuf(hsrc, hdst, 80, &u_half, true, &ng, &np, &frow, &fword) == true);
     CHECK(ng == 1 && np == 0 && frow == 18);
     CHECK_NEAR(hdst[18 * 4 + 0], 1200.0f, 1e-4f);
     CHECK_NEAR(hdst[18 * 4 + 1], 560.0f, 1e-4f);
@@ -278,7 +287,7 @@ static int test_cbuf_patching(void) {
 
     // 6) Unscaled 1:1 native 16:9 (tw == aw && th == ah) -> no-op
     UpFixParams u_nat = {.gw = 1600, .gh = 896, .sx = 1.0f, .sy = 1.0f, .tw = 800, .th = 448, .aw = 800, .ah = 448};
-    CHECK(up_patch_fs_cbuf(src, dst, 128, &u_nat, &ng, &np, &frow, &fword) == false);
+    CHECK(up_patch_fs_cbuf(src, dst, 128, &u_nat, true, &ng, &np, &frow, &fword) == false);
     return 0;
 }
 
