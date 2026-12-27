@@ -40,7 +40,7 @@ def run_c(cmd):
 
 
 tool = out / 'romfs_tool'
-run_c([args.cc, '-O2', '-Iruntime', '-o', host(tool), 'android/tools/romfs_tool.c', 'runtime/romfs_build.c'])
+run_c([args.cc, '-O2', '-Iruntime', '-o', host(tool), 'android/tools/romfs_tool.c', 'runtime/romfs_build.c', 'runtime/romfs_sums.c'])
 
 # synthetic: odd sizes (16-byte alignment), empty files and folders, hidden entries the image leaves out, one folder of
 # 40 files (the prime bucket count past 19), names that sort differently by bytes than by case

@@ -14,6 +14,15 @@ val gen = layout.buildDirectory.dir("generated/totkrecompandroid")
 // The release key: outside the repository, in ~/.totkrecompandroid/keystore.properties (storeFile, storePassword, keyAlias,
 // keyPassword); without it, release builds are signed with the debug key
 val releaseKey: File = File(System.getProperty("user.home"), ".totkrecompandroid/keystore.properties")
+// Qualcomm's QNN SDK (AI Engine Direct), for S2NSR / S2NFG on the NPU: -PtotkQnn=<SDK root> or the environment's
+// QNN_SDK_ROOT; off without it. With it the APK has the helper, libs2nsr.so (android/s2nsr), and the SDK's runtime in
+// assets/qnn/ (totkQnnAssets)
+val qnn: String = providers.gradleProperty("totkQnn").orElse(providers.environmentVariable("QNN_SDK_ROOT")).getOrElse("")
+// S2NSR's and S2NFG's trained weights (s2nsr.ndsw, s2nfg.nfgw; tools/s2nsr_train.py, tools/s2nfg_train.py):
+// -PtotkNpuWeights=<folder> or the environment's TOTK_NPU_WEIGHTS puts the ones in it into assets/npu/, with totkQnn only.
+// They are trained on the game's own frames: the folder is outside the repository
+val npuWeights: String =
+    providers.gradleProperty("totkNpuWeights").orElse(providers.environmentVariable("TOTK_NPU_WEIGHTS")).getOrElse("")
 
 android {
     namespace = "com.totkrecompandroid"
@@ -24,13 +33,15 @@ android {
         applicationId = "com.totkrecompandroid"
         minSdk = 30
         targetSdk = 36
-        versionCode = 16
-        versionName = "0.5.4-beta"
+        versionCode = 22
+        versionName = "0.6.1-beta"
         ndk {
             abiFilters += "arm64-v8a"
         }
+        buildConfigField("boolean", "TOTK_QNN", qnn.isNotEmpty().toString())
         externalNativeBuild {
             cmake {
+                arguments += "-DQNN_SDK_ROOT=${qnn.replace('\\', '/')}"
                 arguments += "-DTOTK_GEN_DIR=${gen.get().asFile.resolve("inc").absolutePath.replace('\\', '/')}"
                 // Lossless Scaling frame generation (runtime/nvn/vulkan/lsfg, GPL-3.0-or-later): in by default, which makes the
                 // APK GPL-3.0-or-later (NOTICE.md); -PtotkLsfg=false builds without it
@@ -45,6 +56,10 @@ android {
             path = file("src/main/cpp/CMakeLists.txt")
             version = "3.30.4"
         }
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     sourceSets {
@@ -102,6 +117,7 @@ val prepareTotkRecompAndroid by tasks.registering {
     val touchSkin = repo.resolve("assets/artwork/zonai-touch-atlas-v1.png")
     val touchActions = repo.resolve("assets/artwork/zonai-touch-actions-v1.png")
     val logo = repo.resolve("assets/artwork/totkdroid-logo-v1.png")
+    val sums = repo.resolve("assets/romfs-143.sums")  // (Settings > Files > Check: runtime/romfs_sums.h)
     // the menus' TOTKDroid Zonai Mobile UI (runtime/ui/ui_theme.mm; design/mobile-menu-v2): Karla (OFL) in five weights,
     // the line icons' atlas and the Zonai icons (Image Gen) cut into an atlas
     val karla = listOf("Regular", "Medium", "Text", "SemiBold", "Bold").map { repo.resolve("third_party/fonts/Karla/Karla-$it.ttf") }
@@ -109,7 +125,7 @@ val prepareTotkRecompAndroid by tasks.registering {
     val zonaiIcons = repo.resolve("assets/artwork/ui-icons-zonai-generated-v1@3x.png")
     val libs = listOf("libSDL3.so", "libshaderc_shared.so", "libavcodec.so", "libavformat.so", "libavutil.so", "libswscale.so",
                       "libswresample.so")  // (libavcodec's Opus decoder needs libswresample)
-    inputs.files(smaa, font, icon, background, touchSkin, touchActions, logo, uiIcons, zonaiIcons)
+    inputs.files(smaa, font, icon, background, touchSkin, touchActions, logo, sums, uiIcons, zonaiIcons)
     inputs.files(karla)
     inputs.files(libs.map { depLib(it) }.filter { it.exists() })
     if (deps.resolve("gen").exists()) inputs.dir(deps.resolve("gen"))  // (the game code's builder, below)
@@ -137,6 +153,7 @@ val prepareTotkRecompAndroid by tasks.registering {
         touchSkin.copyTo(out.resolve("assets/res/zonai-touch-atlas.png"), overwrite = true)
         touchActions.copyTo(out.resolve("assets/res/zonai-touch-actions.png"), overwrite = true)
         logo.copyTo(out.resolve("assets/res/launcher-logo.png"), overwrite = true)
+        sums.copyTo(out.resolve("assets/res/romfs-143.sums"), overwrite = true)
         for (f in karla) f.copyTo(out.resolve("assets/res/${f.name}"), overwrite = true)
         uiIcons.copyTo(out.resolve("assets/res/ui-icons@3x.png"), overwrite = true)
         zonaiIcons.copyTo(out.resolve("assets/res/ui-icons-zonai@3x.png"), overwrite = true)
@@ -196,4 +213,43 @@ val prepareTotkRecompAndroid by tasks.registering {
 tasks.named("preBuild") { dependsOn(prepareTotkRecompAndroid) }
 tasks.matching { it.name.startsWith("configureCMake") || it.name.startsWith("buildCMake") }.configureEach {
     dependsOn(prepareTotkRecompAndroid)
+}
+
+// QNN's runtime from the SDK named by totkQnn into assets/qnn/, with the SDK's licence: Hexagon v73 (8 Gen 2), v75
+// (8 Gen 3), v79 (8 Elite) and v81 (8 Elite Gen 5), the ones S2nsr.HEXAGON names. Nothing without totkQnn
+if (qnn.isNotEmpty()) {
+    val hexagon = listOf("73", "75", "79", "81")
+    val names = listOf("libQnnHtp.so", "libQnnHtpPrepare.so") +
+        hexagon.flatMap { listOf("libQnnHtpV${it}Stub.so", "libQnnHtpV${it}Skel.so") }
+    val out = layout.buildDirectory.dir("generated/totkqnn/assets")
+    val totkQnnAssets = tasks.register<Sync>("totkQnnAssets") {
+        from(File(qnn, "lib/aarch64-android")) {
+            include("libQnnHtp.so", "libQnnHtpPrepare.so")
+            hexagon.forEach { include("libQnnHtpV${it}Stub.so") }
+        }
+        hexagon.forEach { v -> from(File(qnn, "lib/hexagon-v$v/unsigned")) { include("libQnnHtpV${v}Skel.so") } }
+        from(File(qnn)) { include("LICENSE.pdf"); rename { "QNN-LICENSE.pdf" } }
+        rename { if (it.endsWith(".so")) "$it.qnn" else it }  // (AGP stores .so assets as they are: .so.qnn is deflated)
+        into(out.map { it.dir("qnn") })
+        doLast {
+            val missing = names.filter { !destinationDir.resolve("$it.qnn").exists() }
+            if (missing.isNotEmpty())
+                throw GradleException("totkQnn=$qnn lacks ${missing.joinToString()} (lib/aarch64-android, lib/hexagon-v*/unsigned)")
+        }
+    }
+    android.sourceSets.getByName("main").assets.srcDir(out.get().asFile)
+    tasks.named("preBuild") { dependsOn(totkQnnAssets) }
+    if (npuWeights.isNotEmpty()) {
+        // (checked here, not in the task: Gradle skips a copy that finds no files)
+        val found = listOf("s2nsr.ndsw", "s2nfg.nfgw").filter { File(npuWeights, it).isFile }
+        if (found.isEmpty()) throw GradleException("totkNpuWeights=$npuWeights has neither s2nsr.ndsw nor s2nfg.nfgw")
+        logger.lifecycle("NPU weights in the APK: ${found.joinToString()}")
+        val weightsOut = layout.buildDirectory.dir("generated/totknpu/assets")
+        val totkNpuAssets = tasks.register<Sync>("totkNpuAssets") {
+            from(File(npuWeights)) { include(found) }
+            into(weightsOut.map { it.dir("npu") })
+        }
+        android.sourceSets.getByName("main").assets.srcDir(weightsOut.get().asFile)
+        tasks.named("preBuild") { dependsOn(totkNpuAssets) }
+    }
 }

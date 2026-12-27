@@ -137,7 +137,7 @@ int main(int argc, char **argv) {
 (out / 'harness.c').write_text('#include <stdlib.h>\n' + harness)
 exe = out / 'test'
 subprocess.run([args.cc, '-O1', '-std=gnu11', '-I', str(root / 'runtime'), str(out / 'harness.c'),
-                str(root / 'runtime/romfs_build.c'), str(out / 'romfs_build_old.c'), '-o', str(exe)], check=True)
+                str(root / 'runtime/romfs_build.c'), str(root / 'runtime/romfs_sums.c'), str(out / 'romfs_build_old.c'), '-o', str(exe)], check=True)
 keep_dir = out / 'loose'
 shutil.rmtree(keep_dir, ignore_errors=True)
 keep_dir.mkdir()

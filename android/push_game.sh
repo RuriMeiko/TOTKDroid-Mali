@@ -63,7 +63,7 @@ if [ -n "${ROMFS_HOST:-}" ]; then
     fi
 elif ! adb shell test -f "$D/.romfs.bin.built"; then
     mkdir -p android/out
-    "$CC" --target=aarch64-linux-android30 -O2 -Iruntime -o android/out/romfs_tool android/tools/romfs_tool.c runtime/romfs_build.c
+    "$CC" --target=aarch64-linux-android30 -O2 -Iruntime -o android/out/romfs_tool android/tools/romfs_tool.c runtime/romfs_build.c runtime/romfs_sums.c
     adb push android/out/romfs_tool "$DEV_TMP/" >/dev/null
     adb shell chmod 755 "$DEV_TMP/romfs_tool"
     echo "building romfs.bin on the device..."

@@ -24,6 +24,56 @@
 #include "../renderer.h"
 #include "../texpatch.h"
 
+// ---- LARECOMP_TEXTURE_TRACE=1, the per-format part (texture_trace.h): uploads by format pair and conversion kind, the
+// images' residency by allocation (made in create_image / bc_shadow_create, retired in defer, freed in vk_collect_dead)
+// and the BC shadow resolves; tables every [vk] line (vk_texture_trace_tick, exec.c renderer_stats). The three kinds'
+// window lines (texture_trace_record) stay as they were. With the trace off: one flag test per image or level.
+#include "texture_trace.h"
+static bool texture_trace_on(void);
+static TtState tt_state;
+static pthread_mutex_t tt_lock = PTHREAD_MUTEX_INITIALIZER;  // (uploads and resolves on the render thread, images
+                                                             // destroyed on the game's, the tables on the present's)
+static int tt_kind_of(const TexBackend *b) {
+#ifdef __ANDROID__
+    if (b->bc_vf) {
+        if (b->format >= VK_FORMAT_EAC_R11_UNORM_BLOCK && b->format <= VK_FORMAT_EAC_R11G11_SNORM_BLOCK) return TT_BC_EAC;
+        if (b->format >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && b->format <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK)
+            return b->bc_vf == VK_FORMAT_BC3_UNORM_BLOCK || b->bc_vf == VK_FORMAT_BC3_SRGB_BLOCK ? TT_BC3_ASTC : TT_BC1_ASTC;
+        return TT_BC_EXPAND;
+    }
+#endif
+    if (b->astc_bw) return TT_ASTC_CPU;
+    return b->format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && b->format <= VK_FORMAT_BC7_SRGB_BLOCK ? TT_BC_NATIVE : TT_NATIVE;
+}
+// A level uploaded: its blocks, the guest bytes read, the staging bytes written, the CPU time from deswizzle to copy
+static void tt_note_upload(const NvnTexture *t, const TexBackend *b, uint64_t blocks, uint64_t in, uint64_t staging, uint64_t ns) {
+    pthread_mutex_lock(&tt_lock);
+    tt_upload(&tt_state, tt_row(&tt_state, t->format, vk_format(t->format), b->format, tt_kind_of(b)), blocks, in, staging, ns);
+    pthread_mutex_unlock(&tt_lock);
+}
+static void tt_note_alloc(VmaAllocation mem, uint32_t nvn, int32_t src, int32_t dst, int kind, uint64_t guest) {
+    if (!mem) return;
+    VmaAllocationInfo info;
+    vmaGetAllocationInfo(g_vk.vma, mem, &info);
+    pthread_mutex_lock(&tt_lock);
+    tt_alloc(&tt_state, mem, tt_row(&tt_state, nvn, src, dst, kind), info.size, guest);
+    pthread_mutex_unlock(&tt_lock);
+}
+static void tt_note_gone(VmaAllocation mem, bool freed) {  // (retired: destroyed by the game; freed: vmaDestroyImage)
+    pthread_mutex_lock(&tt_lock);
+    if (freed) tt_free(&tt_state, mem);
+    else tt_retire(&tt_state, mem);
+    pthread_mutex_unlock(&tt_lock);
+}
+static void tt_emit(void *ctx, const char *line) { (void)ctx; LOG("%s\n", line); }
+uint64_t renderer_present_count(void);
+void vk_texture_trace_tick(void) {
+    if (!texture_trace_on()) return;
+    pthread_mutex_lock(&tt_lock);
+    tt_window(&tt_state, SDL_GetTicksNS(), renderer_present_count(), tt_emit, NULL);
+    pthread_mutex_unlock(&tt_lock);
+}
+
 // ================================================================== formats
 typedef struct { VkFormat vf; uint8_t expand_rgb, alpha_one, chan[4]; } VkFmt;
 
@@ -42,6 +92,41 @@ static VkFormat depth24_stencil8(void) {
         bool ok = (p.optimalTilingFeatures & want) == want && !(e && !atoi(e));
         f = ok ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_D32_SFLOAT_S8_UINT;
         LOG("[vk] depth24 stencil8: %s\n", ok ? "D24_UNORM_S8_UINT" : "D32_SFLOAT_S8_UINT");
+    }
+    return f;
+}
+
+// Maleoon 920 advertises D16 but crashes when its image view is used (#188, ported from BOTWRecomp 15d97e0c).
+// Automatic: D16 where supported; on Maleoon (0x19e5) X8_D24_UNORM (D32_SFLOAT only if D24 is unavailable).
+// LARECOMP_DEPTH16=d16|d24|d32 overrides.
+static bool depth_format_ok(VkFormat f) {
+    VkFormatProperties p;
+    vkGetPhysicalDeviceFormatProperties(g_vk.phys, f, &p);
+    VkFormatFeatureFlags want = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    return (p.optimalTilingFeatures & want) == want;
+}
+
+static VkFormat depth16(void) {
+    static VkFormat f;
+    if (!f) {
+        bool d16_ok = depth_format_ok(VK_FORMAT_D16_UNORM);
+        int pick = -1;
+        const char *e = getenv("LARECOMP_DEPTH16"), *why = "automatic";
+        if (e && *e) pick = !strcmp(e, "d16") ? 0 : !strcmp(e, "d32") ? 1 : !strcmp(e, "d24") ? 2 : -1, why = "LARECOMP_DEPTH16";
+        if (pick < 0 && d16_ok && g_vk.props.vendorID != 0x19e5) pick = 0, why = "automatic";
+        else if (pick < 0) {
+            pick = depth_format_ok(VK_FORMAT_X8_D24_UNORM_PACK32) ? 2 : 1;
+            why = d16_ok ? "automatic: Maleoon driver rejects D16 views (#188)" : "automatic: D16 features unavailable";
+        }
+        f = pick == 0 ? VK_FORMAT_D16_UNORM : pick == 2 ? VK_FORMAT_X8_D24_UNORM_PACK32 : VK_FORMAT_D32_SFLOAT;
+        if (!depth_format_ok(f)) {
+            VkFormat alt[3] = {VK_FORMAT_D16_UNORM, VK_FORMAT_D32_SFLOAT, VK_FORMAT_X8_D24_UNORM_PACK32};
+            for (int i = 0; i < 3; i++) if (alt[i] != f && depth_format_ok(alt[i])) { f = alt[i]; break; }
+            why = "chosen format unsupported for every use here";
+        }
+        LOG("[vk] depth16: %s (%s)\n", f == VK_FORMAT_D16_UNORM ? "D16_UNORM" : f == VK_FORMAT_D32_SFLOAT ? "D32_SFLOAT instead of D16"
+                                       : "X8_D24_UNORM instead of D16", why);
     }
     return f;
 }
@@ -86,7 +171,7 @@ static VkFmt fmt_of(uint32_t f) {
     case 0x2F: return (VkFmt){VK_FORMAT_R32G32B32A32_UINT};
     case 0x30: return (VkFmt){VK_FORMAT_R32G32B32A32_SINT};
     case 0x31: return (VkFmt){VK_FORMAT_S8_UINT};
-    case 0x32: return (VkFmt){VK_FORMAT_D16_UNORM};  // (screen-sized ones: D32 float, create_image)
+    case 0x32: return (VkFmt){depth16()};  // (screen-sized ones: D32 float, create_image)
     case 0x33: return (VkFmt){VK_FORMAT_D32_SFLOAT};  // DEPTH24 (as on Metal: no 24-bit depth there)
     case 0x34: return (VkFmt){VK_FORMAT_D32_SFLOAT};
     case 0x35: return (VkFmt){depth24_stencil8()};
@@ -190,6 +275,8 @@ static bool format_supports(VkFormat f, VkFormatFeatureFlags want) {
 #define BCDEC_BC4BC5_PRECISE  // (signed BC4 / BC5: the game's normal maps)
 #include "../bcdec.h"
 #include "../bc1_astc.h"
+#include "../bc3_astc.h"
+#include "../bc_eac.h"
 
 // BC1 (most of BOTW's textures: ~150 MB of them around a village, ~1.1 GB as RGBA8 - the Mali phones' "low memory"
 // kills and 1-5 fps after a few minutes, #143 #155 #162) into ASTC 4x4 instead where the GPU samples it (every Mali):
@@ -228,6 +315,55 @@ static VkFormat bc_target(VkFormat bc, uint32_t *bpp) {
 
 static bool is_bc(VkFormat f) { return f >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && f <= VK_FORMAT_BC7_SRGB_BLOCK; }
 
+// M05 (docs/TODO-MALI-CLAUDE.md), experimental and off: BC formats kept compressed in a format every Mali samples,
+// instead of decoded. LARECOMP_BC_EAC=1: BC4 / BC5 as EAC R11 / RG11 (the same 8 / 16 bytes a block; R8 / RG8 are
+// twice that - BC4 -> R8 was ~86-101 MiB of the live textures on the Great Sky Island, Mali-G68), the palette refitted
+// to EAC's tables (bc_eac.c: ~1 step of 255 off on average, up to ~6 on 8-value ramps). LARECOMP_BC3_ASTC=1: BC3 as
+// ASTC 4x4 (16 bytes a block; RGBA8 is 4x that), alpha in 4 levels a block instead of 8 (bc3_astc.c; opaque and
+// 0/255 alpha exact). Only 2D (array, cube) textures without the image flag; the format they would become without:
+// VK_FORMAT_UNDEFINED.
+static VkFormat bc_keep_format(VkFormat bc) {
+    static int eac = -1, astc3 = -1;
+    if (eac < 0) {
+        const char *e = getenv("LARECOMP_BC_EAC"), *a = getenv("LARECOMP_BC3_ASTC");
+        VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        astc3 = a && atoi(a) && format_supports(VK_FORMAT_ASTC_4x4_UNORM_BLOCK, need) &&
+                format_supports(VK_FORMAT_ASTC_4x4_SRGB_BLOCK, need);
+        eac = e && atoi(e) && format_supports(VK_FORMAT_EAC_R11_UNORM_BLOCK, need) &&
+              format_supports(VK_FORMAT_EAC_R11_SNORM_BLOCK, need) && format_supports(VK_FORMAT_EAC_R11G11_UNORM_BLOCK, need) &&
+              format_supports(VK_FORMAT_EAC_R11G11_SNORM_BLOCK, need);
+        if (e && atoi(e)) LOG("[vk] BC4 / BC5 textures as EAC R11 / RG11 (LARECOMP_BC_EAC): %s\n", eac ? "on" : "EAC not sampled here");
+        if (eac) bc_eac_warmup_start();  // (the palettes fitted in the background, once: a fit in an upload is a hitch)
+        if (a && atoi(a)) LOG("[vk] BC3 textures as ASTC 4x4 (LARECOMP_BC3_ASTC): %s\n", astc3 ? "on" : "ASTC not sampled here");
+    }
+    switch (bc) {
+    case VK_FORMAT_BC4_UNORM_BLOCK: return eac ? VK_FORMAT_EAC_R11_UNORM_BLOCK : VK_FORMAT_UNDEFINED;
+    case VK_FORMAT_BC4_SNORM_BLOCK: return eac ? VK_FORMAT_EAC_R11_SNORM_BLOCK : VK_FORMAT_UNDEFINED;
+    case VK_FORMAT_BC5_UNORM_BLOCK: return eac ? VK_FORMAT_EAC_R11G11_UNORM_BLOCK : VK_FORMAT_UNDEFINED;
+    case VK_FORMAT_BC5_SNORM_BLOCK: return eac ? VK_FORMAT_EAC_R11G11_SNORM_BLOCK : VK_FORMAT_UNDEFINED;
+    case VK_FORMAT_BC3_UNORM_BLOCK: return astc3 ? VK_FORMAT_ASTC_4x4_UNORM_BLOCK : VK_FORMAT_UNDEFINED;
+    case VK_FORMAT_BC3_SRGB_BLOCK: return astc3 ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_UNDEFINED;
+    default: return VK_FORMAT_UNDEFINED;
+    }
+}
+static bool is_eac(VkFormat f) { return f >= VK_FORMAT_EAC_R11_UNORM_BLOCK && f <= VK_FORMAT_EAC_R11G11_SNORM_BLOCK; }
+static bool is_astc(VkFormat f) { return f >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK; }
+// Its BC blocks kept compressed (BC1 / BC3 -> ASTC, BC4 / BC5 -> EAC) rather than decoded into texels
+static bool bc_transcoded(const TexBackend *b) { return b->bc_vf && (is_eac(b->format) || is_astc(b->format)); }
+// The bytes of a transcoded block (EAC R11: 8)
+static uint32_t bc_out_block(VkFormat bc) { return bc == VK_FORMAT_BC4_UNORM_BLOCK || bc == VK_FORMAT_BC4_SNORM_BLOCK ? 8 : 16; }
+// n blocks of bc -> its transcoded blocks
+static void bc_transcode(VkFormat bc, const uint8_t *blocks, uint8_t *out, uint64_t n) {
+    switch (bc) {
+    case VK_FORMAT_BC4_UNORM_BLOCK: bc4_to_eac(blocks, out, n, 0); break;
+    case VK_FORMAT_BC4_SNORM_BLOCK: bc4_to_eac(blocks, out, n, 1); break;
+    case VK_FORMAT_BC5_UNORM_BLOCK: bc5_to_eac(blocks, out, n, 0); break;
+    case VK_FORMAT_BC5_SNORM_BLOCK: bc5_to_eac(blocks, out, n, 1); break;
+    case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC3_SRGB_BLOCK: bc3_to_astc(blocks, out, n); break;
+    default: bc1_to_astc(blocks, out, n); break;
+    }
+}
+
 // wb x hb blocks (bsize bytes each, rows of blocks) -> texels, rows of wb * 4 texels of bpp bytes
 static void bc_decode_rows(VkFormat bc, const uint8_t *blocks, uint32_t wb, uint32_t hb, uint32_t bsize, uint8_t *out, uint32_t bpp);
 // ---- BC decode in four parts at once (GPUs without BC: Mali, and the tests' LARECOMP_NO_BC): rows of blocks split
@@ -256,12 +392,12 @@ static void *bc_worker(void *arg) {
     for (;;) {
         sem_wait(&bc_job[i].go);
         if (bc_job[i].bpp) bc_decode_rows(bc_job[i].bc, bc_job[i].blocks, bc_job[i].wb, bc_job[i].hb, bc_job[i].bsize, bc_job[i].out, bc_job[i].bpp);
-        else bc1_to_astc(bc_job[i].blocks, bc_job[i].out, (uint64_t)bc_job[i].wb * bc_job[i].hb);
+        else bc_transcode(bc_job[i].bc, bc_job[i].blocks, bc_job[i].out, (uint64_t)bc_job[i].wb * bc_job[i].hb);
         sem_post(&bc_done);
     }
     return NULL;
 }
-// wb x hb blocks -> the decoded output (bpp bytes a texel; 0: BC1 -> ASTC 4x4 blocks, 16 bytes each), split by rows
+// wb x hb blocks -> the decoded output (bpp bytes a texel; 0: blocks transcoded, bc_transcode), split by rows
 static void bc_decode_par(VkFormat bc, const uint8_t *blocks, uint32_t wb, uint32_t hb, uint32_t bsize, uint8_t *out, uint32_t bpp) {
     if (bc_par < 0) {
         bool little_cores = false;
@@ -286,10 +422,10 @@ static void bc_decode_par(VkFormat bc, const uint8_t *blocks, uint32_t wb, uint3
         }
     }
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;  // (the helpers serve one caller at a time; another: alone)
-    uint64_t row_out = bpp ? (uint64_t)wb * 4 * bpp * 4 : (uint64_t)wb * 16;  // (one row of blocks, decoded)
+    uint64_t row_out = bpp ? (uint64_t)wb * 4 * bpp * 4 : (uint64_t)wb * bc_out_block(bc);  // (one row of blocks, decoded)
     if (!bc_par || (uint64_t)wb * hb < BC_PAR_MIN || hb < BC_PARTS || pthread_mutex_trylock(&mu)) {
         if (bpp) bc_decode_rows(bc, blocks, wb, hb, bsize, out, bpp);
-        else bc1_to_astc(blocks, out, (uint64_t)wb * hb);
+        else bc_transcode(bc, blocks, out, (uint64_t)wb * hb);
         return;
     }
     uint32_t part = hb / BC_PARTS;
@@ -301,7 +437,7 @@ static void bc_decode_par(VkFormat bc, const uint8_t *blocks, uint32_t wb, uint3
         sem_post(&bc_job[i].go);
     }
     if (bpp) bc_decode_rows(bc, blocks, wb, part, bsize, out, bpp);
-    else bc1_to_astc(blocks, out, (uint64_t)wb * part);
+    else bc_transcode(bc, blocks, out, (uint64_t)wb * part);
     for (int i = 0; i < BC_PARTS - 1; i++) sem_wait(&bc_done);
     pthread_mutex_unlock(&mu);
 }
@@ -485,7 +621,10 @@ void vk_collect_dead(void) {
     for (int i = 0; i < ndead; i++) {
         if (dead[i].seq > done) { dead[k++] = dead[i]; continue; }
         if (dead[i].view) vk_rp_forget_view(dead[i].view), vkDestroyImageView(g_vk.dev, dead[i].view, NULL);
-        else vmaDestroyImage(g_vk.vma, dead[i].img, dead[i].mem);
+        else {
+            if (dead[i].mem && texture_trace_on()) tt_note_gone(dead[i].mem, true);
+            vmaDestroyImage(g_vk.vma, dead[i].img, dead[i].mem);
+        }
     }
     ndead = k;
     DEAD_UNLOCK();
@@ -558,6 +697,11 @@ static uint8_t tex_compute_skip(const NvnTexture *t, VkImageType type, uint8_t r
     return 0;
 }
 
+// Block-compressed textures keep the guest's size at any internal resolution. TOTK compresses a 1920x1080 picture to BC1
+// on the GPU as a Lightroot is activated, a texel a block; that BC1 followed the scale (1280x720 at 50 %), and the
+// guest's 480x270 blocks were copied into a 320x180 shadow image: past its memory, the device lost (Mali-G68).
+static bool tex_in_blocks(const NvnTexture *t) { return t->layout.fmt && (t->layout.fmt->bw > 1 || t->layout.fmt->bh > 1); }
+
 static void create_image(NvnTexture *t, TexBackend *b) {
     VkFmt mf = fmt_of(t->format);
     b->scalable = b->rs_group != RS_NONE;
@@ -609,7 +753,8 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         static int f32 = -1;
         if (f32 < 0) f32 = !getenv("LARECOMP_VK_D16_AS_D32") ? 1 : atoi(getenv("LARECOMP_VK_D16_AS_D32"));
         float a = (float)t->width / (float)(t->height ? t->height : 1);  // (its 1600x896 / 800x448; the maps: 400x400, 424x424)
-        if (f32 > 1 || (f32 && (b->rs_group != RS_NONE || (a > 1.74f && a < 1.81f)))) vf = VK_FORMAT_D32_SFLOAT;
+        if ((f32 > 1 || (f32 && (b->rs_group != RS_NONE || (a > 1.74f && a < 1.81f)))) && depth_format_ok(VK_FORMAT_D32_SFLOAT))
+            vf = VK_FORMAT_D32_SFLOAT;
     }
     VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     b->astc_bw = b->astc_bh = 0;
@@ -640,7 +785,19 @@ static void create_image(NvnTexture *t, TexBackend *b) {
             static bool told;
             if (!told) { told = true; LOG("[vk] no BC textures on this GPU: decoded on the CPU at upload\n"); }
             b->bc_vf = vf;
-            vf = bc_target(vf, &bpp);
+            static int keep_f4 = -1;
+            if (keep_f4 < 0) {
+                keep_f4 = getenv("LARECOMP_BC_KEEP_FLAG4") && atoi(getenv("LARECOMP_BC_KEEP_FLAG4"));
+                if (keep_f4) LOG("[vk] BC textures with image flag 0x4 kept compressed too (LARECOMP_BC_KEEP_FLAG4)\n");
+            }
+            VkFormat kf = type != VK_IMAGE_TYPE_3D && samples == 1 && (keep_f4 || !(t->flags & 4)) ? bc_keep_format(vf) : VK_FORMAT_UNDEFINED;
+            if (!kf && bc_keep_format(vf)) {  // (LARECOMP_BC_EAC / LARECOMP_BC3_ASTC on, this one left decoded: why)
+                static int nlog;
+                if (nlog++ < 32)
+                    LOG("[vk] BC texture %ux%ux%u (nvn %#x, flags %#x, target %u) left decoded: %s\n", t->width, t->height, t->depth,
+                        t->format, t->flags, t->target, type == VK_IMAGE_TYPE_3D ? "3D" : samples > 1 ? "multisample" : "image flag");
+            }
+            vf = kf ? kf : bc_target(vf, &bpp);
         } else
 #endif
         if (astc && fi && fi->bpb == 16) {  // desktop GPUs: decoded on the CPU into an RGBA8 image of the same colour space
@@ -744,9 +901,12 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
         vkCmdPipelineBarrier2(cb, &di);
     }
+    if (texture_trace_on())
+        tt_note_alloc(b->mem, t->format, vk_format(t->format), b->format, tt_kind_of(b), tegra_total_size(&t->layout));
 }
 
 static void defer(Dead d) {
+    if (d.mem && texture_trace_on()) tt_note_gone(d.mem, false);
     d.seq = vk_pending_seq();
     DEAD_LOCK();
     if (ndead == cap_dead) { cap_dead = cap_dead ? cap_dead * 2 : 256; dead = realloc(dead, cap_dead * sizeof *dead); }
@@ -771,10 +931,20 @@ static uint64_t bc_upload_blocks(VkCommandBuffer cb, TexBackend *b, const uint8_
                                  uint32_t bsize, uint32_t lv, uint32_t layer, uint32_t z, uint64_t *decode_ns) {
     uint32_t bpp;
     bc_target(b->bc_vf, &bpp);
-    uint64_t out_size = bpp ? (uint64_t)wb * 4 * hb * 4 * bpp : (uint64_t)wb * hb * 16;
+    if (bc_transcoded(b)) bpp = 0;
+    uint64_t out_size = bpp ? (uint64_t)wb * 4 * hb * 4 * bpp : (uint64_t)wb * hb * bc_out_block(b->bc_vf);
     VkSpan s = vk_transient(out_size, 16);
     uint64_t decode_start = decode_ns ? SDL_GetTicksNS() : 0;
-    bc_decode_par(b->bc_vf, blocks, wb, hb, bsize, s.ptr, bpp);  // (bpp 0: BC1 -> ASTC 4x4)
+    bc_decode_par(b->bc_vf, blocks, wb, hb, bsize, s.ptr, bpp);  // (bpp 0: blocks transcoded - BC1 / BC3 -> ASTC 4x4, BC4 / BC5 -> EAC)
+    if (is_eac(b->format)) {  // (the palettes fitted so far: once at 1024 and each doubling)
+        static uint64_t next_log = 1024;
+        uint64_t n = bc_eac_fits();
+        if (n >= next_log) {
+            next_log = n * 2;
+            LOG("[vk] EAC palettes fitted: %llu (warm-up %llu, state %d, phase %d)\n", (unsigned long long)n,
+                (unsigned long long)bc_eac_warm_fits(), bc_eac_warm_state(), bc_eac_warm_phase());
+        }
+    }
     if (decode_ns) *decode_ns = SDL_GetTicksNS() - decode_start;
     uint32_t iw = level_w(b, lv), ih = level_h(b, lv);
     VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = wb * 4, .bufferImageHeight = hb * 4,
@@ -922,6 +1092,12 @@ static bool tex_cache_eligible(const NvnTexture *t, uint64_t total) {
     if (!tex_cache_cap_bytes()) return false;
     if (!t || !t->addr || t->target == 10 || t->samples > 1) return false;
     if (t->flags & (8 | 0x50)) return false;
+#ifdef __ANDROID__
+    // (a BC texture with the image flag is decoded unless LARECOMP_BC_KEEP_FLAG4=1; never alias decoded and compressed)
+    static int cache_keep_f4 = -1;
+    if (cache_keep_f4 < 0) cache_keep_f4 = getenv("LARECOMP_BC_KEEP_FLAG4") && atoi(getenv("LARECOMP_BC_KEEP_FLAG4"));
+    if ((t->flags & 4) && !cache_keep_f4 && is_bc(vk_format(t->format))) return false;
+#endif
     if (renderer_format_is_depth(t->format)) return false;
     if (!t->layout.fmt || t->layout.fmt->bw <= 1 || !t->layout.fmt->bpb) return false;
     if (total < 4096 || total > (16u << 20)) return false;
@@ -1149,7 +1325,7 @@ static TexBackend *tex_backend(NvnTexture *t) {
     }
     vk_collect_dead();
     b = calloc(1, sizeof *b);
-    b->rs_group = tex_scale_group(t);
+    b->rs_group = tex_in_blocks(t) ? RS_NONE : tex_scale_group(t);
     create_image(t, b);
     t->backend = b;
     live_add(t, b);
@@ -1517,10 +1693,25 @@ static bool tex_check_queue(TexBackend *b, const uint8_t *mem, uint64_t size, ui
     if (ok) {
         tcheck_q[tcheck_tail++ % TCHECK_N] = (typeof(tcheck_q[0])){b, mem, size, expect};
         prof_tex_helper_jobs++;
-        pthread_cond_signal(&tcheck_more);
+        // The thread woken for 16 checks at a time (and at each present: tex_check_kick), not for each: a wake is a
+        // system call, and one per texture check was ~4% of the render thread on the POCO F7 Ultra (2026-12-13; two
+        // in-run A/Bs at ~53 fps, unlocked: +2.1% and +3.5%). Its answer is read at the texture's next check, a frame
+        // or more later. LARECOMP_TEX_CHECK_BATCH=0 / LARECOMP_AB=<frames>:tcbatch:
+        // each check wakes it, as before.
+        static int batch = -1;
+        if (batch < 0) batch = !getenv("LARECOMP_TEX_CHECK_BATCH") || atoi(getenv("LARECOMP_TEX_CHECK_BATCH"));
+        extern int vk_ab(const char *what);
+        int ab = vk_ab("tcbatch");
+        if (!(ab >= 0 ? ab == 1 : batch) || tcheck_tail - tcheck_head >= 16) pthread_cond_signal(&tcheck_more);
     }
     pthread_mutex_unlock(&tcheck_lock);
     return ok;
+}
+void tex_check_kick(void) {  // (each present: the checks queued since the last wake)
+    if (!tcheck_started) return;
+    pthread_mutex_lock(&tcheck_lock);
+    if (tcheck_tail != tcheck_head) pthread_cond_signal(&tcheck_more);
+    pthread_mutex_unlock(&tcheck_lock);
 }
 static void tex_check_forget(TexBackend *b) {  // (before b is freed)
     pthread_mutex_lock(&tcheck_lock);
@@ -1793,6 +1984,7 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
         for (uint32_t lv = b->skip; lv < levels; lv++) {
             LevelLayout l = tegra_level(&t->layout, lv);
             uint32_t il = lv - b->skip;  // (the image's level)
+            uint64_t tt_t0 = texture_trace_on() ? SDL_GetTicksNS() : 0;
             if (b->astc_bw) {  // blocks -> linear block rows -> RGBA8 texels
                 const uint8_t *src = (const uint8_t *)(uintptr_t)t->addr + layer * layer_size + l.offset;
                 uint8_t *blocks = texture_scratch((uint64_t)l.wb * l.hb * 16);
@@ -1809,6 +2001,7 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
                 vk_dl_note_upload((void *)b->image, rg.imageExtent.width, rg.imageExtent.height, rg.imageSubresource.mipLevel);
                 vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
                 texture_trace_record(TEX_TRACE_ASTC, (uint64_t)l.wb * l.hb * 16, (uint64_t)l.w * l.h * 4, decode_ns);
+                if (tt_t0) tt_note_upload(t, b, (uint64_t)l.wb * l.hb, (uint64_t)l.wb * l.hb * 16, (uint64_t)l.w * l.h * 4, SDL_GetTicksNS() - tt_t0);
                 continue;
             }
 #ifdef __ANDROID__
@@ -1822,15 +2015,17 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
                 uint64_t decode_ns = 0;
                 uint64_t out_size = bc_upload_blocks(cb, b, blocks, l.wb, l.hb, bsize, il, layer, 0, texture_trace_on() ? &decode_ns : NULL);
                 texture_trace_record(TEX_TRACE_BC, (uint64_t)l.wb * l.hb * bsize, out_size, decode_ns);
+                if (tt_t0) tt_note_upload(t, b, (uint64_t)l.wb * l.hb, (uint64_t)l.wb * l.hb * bsize, out_size, SDL_GetTicksNS() - tt_t0);
                 continue;
             }
 #endif
             uint32_t row = l.wb * fi->bpb;
             uint64_t sz = (uint64_t)row * l.hb * l.d;
             bool expand = mf.expand_rgb && fi->bpb == 3;
-            uint32_t out_row = expand ? l.wb * 4 : row;
+            bool depth16_expand = vk_depth16_wide(t->format, b->format);
+            uint32_t out_row = expand || depth16_expand ? l.wb * 4 : row;
             VkSpan s = vk_transient((uint64_t)out_row * l.hb * l.d, 16);
-            uint8_t *lin = expand ? texture_scratch(sz) : s.ptr;
+            uint8_t *lin = expand || depth16_expand ? texture_scratch(sz) : s.ptr;
             const uint8_t *src = (const uint8_t *)(uintptr_t)t->addr + layer * layer_size + l.offset;
             if (linear) {
                 for (uint32_t y = 0; y < l.hb; y++) memcpy(lin + (uint64_t)y * row, src + (uint64_t)y * LIN_STRIDE(row), row);
@@ -1881,6 +2076,14 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
                 uint8_t *o = s.ptr;
                 uint64_t n = (uint64_t)l.wb * l.hb * l.d;
                 for (uint64_t i = 0; i < n; i++) { o[i * 4] = lin[i * 3]; o[i * 4 + 1] = lin[i * 3 + 1]; o[i * 4 + 2] = lin[i * 3 + 2]; o[i * 4 + 3] = 255; }
+            } else if (depth16_expand) {  // NVN D16 -> D32 or X8_D24 (depth16)
+                uint32_t *out = s.ptr;
+                uint64_t n = (uint64_t)l.wb * l.hb * l.d;
+                for (uint64_t i = 0; i < n; i++) {
+                    uint16_t value;
+                    memcpy(&value, lin + i * 2, sizeof value);
+                    out[i] = vk_depth16_out(value, b->format);
+                }
             }
             uint32_t w = l.w, hh = l.h, d = l.d;
             // the copy stays inside the image's level: a texture allocated at the internal resolution (16:9, render
@@ -1898,11 +2101,13 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
             if (b->scalable && b->aspect == VK_IMAGE_ASPECT_COLOR_BIT && b->depth == 1 &&
                 (l.w != level_w(b, il) || l.h != level_h(b, il))) {  // (guest-size texels into a scaled allocation)
                 upload_scaled(cb, b, s, rg, l.w, l.h);
+                if (tt_t0) tt_note_upload(t, b, (uint64_t)l.wb * l.hb * l.d, sz, (uint64_t)out_row * l.hb * l.d, SDL_GetTicksNS() - tt_t0);
                 continue;
             }
             vk_dl_note_upload((void *)b->image, rg.imageExtent.width, rg.imageExtent.height, rg.imageSubresource.mipLevel);
                 vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
             texture_trace_record(TEX_TRACE_NATIVE, sz, (uint64_t)out_row * l.hb * l.d, 0);
+            if (tt_t0) tt_note_upload(t, b, (uint64_t)l.wb * l.hb * l.d, sz, (uint64_t)out_row * l.hb * l.d, SDL_GetTicksNS() - tt_t0);
         }
     }
 #ifdef __ANDROID__
@@ -2279,7 +2484,7 @@ uint8_t vk_texture_scale_group(NvnTexture *t) { return tex_backend(t)->rs_group;
 void vk_make_scalable_like(NvnTexture *t, NvnTexture *like) {
     TexBackend *b = tex_backend(t);
     uint8_t g = tex_backend(like)->rs_group;
-    if (b->rs_group || !g || (t->target != 1 && t->target != 4) || t->samples > 1) return;  // (a group stays)
+    if (b->rs_group || !g || (t->target != 1 && t->target != 4) || t->samples > 1 || tex_in_blocks(t)) return;  // (a group stays)
     b->rs_group = g;
     destroy_image(b);
     create_image(t, b);
@@ -2401,7 +2606,11 @@ VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool 
         VkFormat vf = fmt_of(v->format).vf;
         if (vk_format(t->format) == b->format) fmt = vk_view_format(t, vf);  // (fallback images keep their own format)
 #ifdef __ANDROID__
-        else if (b->bc_vf && is_bc(vf)) { uint32_t bpp; fmt = bc_target(vf, &bpp); }  // (decoded BC: its sRGB / UNORM view)
+        else if (b->bc_vf && is_bc(vf) && bc_transcoded(b) && !(b->bc_vf >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && b->bc_vf <= VK_FORMAT_BC1_RGBA_SRGB_BLOCK)) {
+            // (BC3 / BC4 / BC5 kept compressed: the view's sign or sRGB in the same class, else the image's own format)
+            VkFormat kf = bc_keep_format(vf);
+            fmt = kf && is_eac(kf) == is_eac(b->format) && bc_out_block(vf) == bc_out_block(b->bc_vf) ? kf : b->format;
+        } else if (b->bc_vf && is_bc(vf)) { uint32_t bpp; fmt = bc_target(vf, &bpp); }  // (decoded BC: its sRGB / UNORM view)
 #endif
     }
     uint32_t lv0 = v && (v->setmask & 1) ? v->base_level : 0;
@@ -2514,12 +2723,15 @@ VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool 
 // up (Mali-G925, 2026-11-03). Such draws go to a shadow image in the view's format at the block grid instead; before
 // the texture is next read (a pass that doesn't draw into it, a dispatch, a copy, the present) the blocks drawn come
 // back to the CPU (one wait on the GPU each time) and are decoded into the image.
+// On a GPU with BC the image holds the blocks themselves, and the shadow's are copied into it on the GPU. (Attached
+// itself, as it was before, its pass was begun at its size in texels - 1920x1080 over 480x270 blocks.)
 typedef struct BcShadow {
     TexBackend img;      // level lv holds bc_blocks() of the texture's level lv (wider when that isn't a power of two)
     uint32_t bsize;      // bytes a block
     uint32_t first[16];  // level lv's slices (3D) / layers: drawn[first[lv] + z]
     uint8_t *drawn;      // drawn into since the last decode - only those decoded (the rest of the shadow is undefined)
     bool dirty;
+    uint32_t tt_nvn;     // (LARECOMP_TEXTURE_TRACE) the texture's NVN format
 } BcShadow;
 static TexBackend *bc_dirty[16];  // (the textures with a dirty shadow: a pass's targets at most)
 static int nbc_dirty;
@@ -2569,6 +2781,11 @@ static void bc_shadow_fill(NvnTexture *t, TexBackend *b, BcShadow *s, const BcSh
         for (uint32_t lv = 0; lv < levels; lv++) {
             LevelLayout l = tegra_level(&t->layout, lv);
             uint32_t d = is3d ? l.d : 1, row = l.wb * s->bsize;
+            if (l.wb > bc_blocks(b->width, lv) || l.hb > bc_blocks(b->height, lv) || d > level_slices(b, lv)) {
+                static int nlog;  // (an image smaller than the guest's: half-size textures)
+                if (nlog++ < 4) LOG("[vk] BC %ux%u level %u: %ux%u blocks past its shadow, not copied\n", t->width, t->height, lv, l.wb, l.hb);
+                continue;
+            }
             VkSpan sp = vk_transient((uint64_t)row * l.hb * d, 16);
             const uint8_t *src = (const uint8_t *)(uintptr_t)t->addr + layer * layer_size + l.offset;
             if (t->flags & 0x50)  // (linear: rows t->stride apart with flag 0x10, packed with 0x40 - upload_texture)
@@ -2617,6 +2834,8 @@ static BcShadow *bc_shadow_create(NvnTexture *t, TexBackend *b, VkFormat vf, uin
         return NULL;
     }
     vk_image_init_layout(vk_upload_cmd(), i->image, VK_IMAGE_ASPECT_COLOR_BIT);
+    s->tt_nvn = t->format;
+    if (texture_trace_on()) tt_note_alloc(i->mem, t->format, b->bc_vf, vf, TT_SHADOW, 0);
     s->bsize = bsize;
     bc_shadow_fill(t, b, s, from);
     if (from) {  // (replaced: not dirty - vk_bc_shadows_resolve decoded it)
@@ -2627,8 +2846,8 @@ static BcShadow *bc_shadow_create(NvnTexture *t, TexBackend *b, VkFormat vf, uin
     }
     b->bc_shadow = s;
     static int nlog;
-    if (nlog++ < 8) LOG("[vk] BC texture %ux%ux%u (nvn %#x) drawn into as %d: blocks decoded after the draws\n",
-                        t->width, t->height, t->depth, t->format, vf);
+    if (nlog++ < 8) LOG("[vk] BC texture %ux%ux%u (nvn %#x) drawn into as %d: blocks %s after the draws\n",
+                        t->width, t->height, t->depth, t->format, vf, b->bc_vf ? "decoded" : "copied");
     return s;
 }
 
@@ -2637,7 +2856,7 @@ static VkFormat bc_shadow_format(const NvnTexture *t, const NvnTextureView *v) {
     const TexBackend *b = t->backend;
     static int off = -1;  // (LARECOMP_NO_BC_SHADOW=1: none - the draws land in the decoded texels, as before)
     if (off < 0) off = getenv("LARECOMP_NO_BC_SHADOW") != NULL;
-    if (off || !b || !b->bc_vf || !v || !(v->setmask & 4) || b->samples > 1) return VK_FORMAT_UNDEFINED;
+    if (off || !b || (!b->bc_vf && (!is_bc(b->format) || b->skip)) || !v || !(v->setmask & 4) || b->samples > 1) return VK_FORMAT_UNDEFINED;
     const FormatInfo *bf = t->layout.fmt, *vfi = nvn_format_info(v->format);
     if (!bf || !vfi || bf->bw != 4 || bf->bh != 4 || vfi->bw != 1 || vfi->bh != 1 || vfi->bpb != bf->bpb) return VK_FORMAT_UNDEFINED;
     uint32_t lv = v->setmask & 1 ? v->base_level : 0;
@@ -2683,10 +2902,34 @@ static void bc_shadow_resolve(TexBackend *b) {
         s->dirty = false;
         return;
     }
+    if (!b->bc_vf) {  // (the image is BC: a texel of the shadow is a block of it, copied on the GPU)
+        VkImageCopy *c = (VkImageCopy *)malloc(nslices * sizeof *c);
+        for (uint32_t lv = 0; c && lv < nlv; lv++)
+            for (uint32_t z = 0; z < level_slices(b, lv); z++) {
+                if (!s->drawn[s->first[lv] + z]) continue;
+                VkImageSubresourceLayers sr = {VK_IMAGE_ASPECT_COLOR_BIT, lv, is3d ? 0 : z, 1};
+                VkOffset3D o = {0, 0, is3d ? (int32_t)z : 0};
+                c[n++] = (VkImageCopy){.srcSubresource = sr, .srcOffset = o, .dstSubresource = sr, .dstOffset = o,
+                                       .extent = {bc_blocks(b->width, lv), bc_blocks(b->height, lv), 1}};
+            }
+        if (n) {
+            VkCommandBuffer cb = vk_cmd();
+            vk_full_barrier(cb);
+            vkCmdCopyImage(cb, s->img.image, VK_IMAGE_LAYOUT_GENERAL, b->image, VK_IMAGE_LAYOUT_GENERAL, n, c);
+            vk_full_barrier(cb);
+        }
+        free(c);
+        free(rg);
+        memset(s->drawn, 0, nslices);
+        s->dirty = false;
+        return;
+    }
     uint64_t total = 0;
+    uint32_t lvmask = 0;  // (LARECOMP_TEXTURE_TRACE: the levels decoded)
     for (uint32_t lv = 0; lv < nlv; lv++)
         for (uint32_t z = 0; z < level_slices(b, lv); z++) {
             if (!s->drawn[s->first[lv] + z]) continue;
+            lvmask |= 1u << lv;
             uint32_t wb = bc_blocks(b->width, lv), hb = bc_blocks(b->height, lv);
             rg[n++] = (VkBufferImageCopy){.bufferOffset = total, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv, is3d ? 0 : z, 1},
                                           .imageOffset = {0, 0, is3d ? (int32_t)z : 0}, .imageExtent = {wb, hb, 1}};
@@ -2708,13 +2951,24 @@ static void bc_shadow_resolve(TexBackend *b) {
         vk_readback_ready(total);
         uint64_t t1 = SDL_GetTicksNS();
         cb = vk_cmd();
+        bool tt = texture_trace_on();
+        uint64_t tt_dec = 0, tt_up = 0;
         for (uint32_t i = 0; i < n; i++) {
             const VkBufferImageCopy *r = &rg[i];
-            bc_upload_blocks(cb, b, (const uint8_t *)rb.ptr + (r->bufferOffset - rb.off), r->imageExtent.width,
-                             r->imageExtent.height, s->bsize, r->imageSubresource.mipLevel,
-                             r->imageSubresource.baseArrayLayer, (uint32_t)r->imageOffset.z, NULL);
+            uint64_t dn = 0;
+            tt_up += bc_upload_blocks(cb, b, (const uint8_t *)rb.ptr + (r->bufferOffset - rb.off), r->imageExtent.width,
+                                      r->imageExtent.height, s->bsize, r->imageSubresource.mipLevel,
+                                      r->imageSubresource.baseArrayLayer, (uint32_t)r->imageOffset.z, tt ? &dn : NULL);
+            tt_dec += dn;
         }
         vk_full_barrier(cb);
+        if (tt) {  // (the wait: renderer_flush + vk_readback_ready - the queue's earlier work too, not the decode alone)
+            uint64_t rec = SDL_GetTicksNS() - t1;
+            pthread_mutex_lock(&tt_lock);
+            tt_shadow(&tt_state, tt_row(&tt_state, s->tt_nvn, b->bc_vf, s->img.format, TT_SHADOW), renderer_present_count(), n,
+                      (uint64_t)__builtin_popcount(lvmask), total, tt_up, t1 - t0, tt_dec, rec > tt_dec ? rec - tt_dec : 0);
+            pthread_mutex_unlock(&tt_lock);
+        }
         // (each decode: the GPU waited for - the render thread blocked - and the CPU's decode; the first 8, then every 64th)
         static uint64_t nres;
         if (nres++ < 8 || nres % 64 == 0) {
