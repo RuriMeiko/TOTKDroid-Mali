@@ -19,10 +19,15 @@ int main(void) {
     sh_f[15] = -0.4259f;
     sh_f[23] = 1.0f;
     CHECK(ui_text_shadow_match_cbuf(0x100, sh_f));
-    CHECK(ui_text_shadow_match_cbuf(0x80, sh_f));
-    CHECK(!ui_text_shadow_match_cbuf(0x40, sh_f));
+    CHECK(!ui_text_shadow_match_cbuf(0x80, sh_f));
+    CHECK(!ui_text_shadow_match_cbuf(0x200, sh_f));
+    sh_f[13] = -0.17f;
+    CHECK(!ui_text_shadow_match_cbuf(0x100, sh_f));
+    sh_f[13] = 0.17f;
+    CHECK(ui_text_shadow_fs(0xa8f8133c589f63d1ull) && ui_text_shadow_fs(0x71e00f0f7ae905c2ull));
+    CHECK(!ui_text_shadow_fs(0xaa23c00593bd3652ull) && !ui_text_shadow_fs(0x7234786660b77508ull));
 
-    // (a) Loading screen "Next tip": shadow quad center crossed threshold while crisp text origin stayed unshifted
+    // (a) The shadow's centre past a HUD limit, its text's origin not: the shadow comes back to its text
     float gpu_ubo1[64];
     memcpy(gpu_ubo1, sh_f, sizeof gpu_ubo1);
     for (int i = 8; i < 12; i++) gpu_ubo1[i] /= g;
@@ -33,7 +38,7 @@ int main(void) {
     CHECK(fabsf(gpu_ubo1[11] - (sh_f[11] / g)) < 1e-5f);
     CHECK(fabsf(gpu_ubo1[15] - sh_f[15]) < 1e-5f);
 
-    // (b) HUD top-left wide notification: text origin shifted left, shadow center was inside inner threshold
+    // (b) A wide text at the top left: its origin moved to the edge, its shadow's centre still inside the middle
     float sh_hud[64];
     memset(sh_hud, 0, sizeof sh_hud);
     sh_hud[8] = 0.80f;
@@ -51,7 +56,7 @@ int main(void) {
     CHECK(n == 1);
     CHECK(fabsf(gpu_ubo2[11] - (sh_hud[11] / g + dx_hud / (960.0f * g))) < 1e-5f);
 
-    // (c) Stacked 2-pass HUD clock/temperature shadow moving up (+740 Y) & right (+dx X)
+    // (c) A shadow drawn in two passes at one place: both go up (740 units) and right with the text
     float sh_clk[64];
     memset(sh_clk, 0, sizeof sh_clk);
     sh_clk[8] = 0.16f;
@@ -73,6 +78,33 @@ int main(void) {
     CHECK(fabsf(gpu_c1[11] - (sh_clk[11] / g + dx_r / (960.0f * g))) < 1e-5f);
     CHECK(fabsf(gpu_c1[15] - (sh_clk[15] + dy_top / 540.0f)) < 1e-5f);
     CHECK(fabsf(gpu_c2[11] - gpu_c1[11]) < 1e-5f && fabsf(gpu_c2[15] - gpu_c1[15]) < 1e-5f);
+
+    // (c2) shadow A, shadow B, text A, text B (the clock and the temperature, in reach of each other): each text takes
+    // its own shadow only
+    float sh_a[64], sh_b[64], gpu_a[64], gpu_b[64];
+    memset(sh_a, 0, sizeof sh_a);
+    sh_a[8] = 0.10f; sh_a[11] = 0.55f; sh_a[13] = 0.08f; sh_a[15] = -0.7685f; sh_a[23] = 1.0f;
+    memcpy(sh_b, sh_a, sizeof sh_b);
+    sh_b[11] = 0.70f;
+    memcpy(gpu_a, sh_a, sizeof gpu_a);
+    memcpy(gpu_b, sh_b, sizeof gpu_b);
+    ui_text_shadow_record(&ring, 1330, 21, 130, gpu_a, sh_a, gpu_a[11], gpu_a[15], 1.0f);
+    ui_text_shadow_record(&ring, 1330, 21, 131, gpu_b, sh_b, gpu_b[11], gpu_b[15], 1.0f);
+    CHECK(ui_text_shadow_reconcile(&ring, 1330, 21, 132, 0.52f, -0.7685f, 0.52f, -0.7685f + 1.0f, 1.0f) == 1);
+    CHECK(fabsf(gpu_a[15] - (sh_a[15] + 1.0f)) < 1e-5f && gpu_b[15] == sh_b[15]);
+    CHECK(ui_text_shadow_reconcile(&ring, 1330, 21, 133, 0.67f, -0.7685f, 0.67f, -0.7685f + 0.5f, 1.0f) == 1);
+    CHECK(fabsf(gpu_b[15] - (sh_b[15] + 0.5f)) < 1e-5f && fabsf(gpu_a[15] - (sh_a[15] + 1.0f)) < 1e-5f);
+
+    // (c3) 16:9 with the touch controls: the shadow's centre left of HUD_TOP_X (430) and not moved, its text right of it
+    // and moved up 740 units
+    float sh_t[64], gpu_t[64];
+    memset(sh_t, 0, sizeof sh_t);
+    sh_t[8] = 0.12f; sh_t[11] = 420.0f / 960.0f; sh_t[13] = 0.08f; sh_t[15] = -415.0f / 540.0f; sh_t[23] = 1.0f;
+    memcpy(gpu_t, sh_t, sizeof gpu_t);
+    ui_text_shadow_record(&ring, 1340, 22, 140, gpu_t, sh_t, gpu_t[11], gpu_t[15], 1.0f);
+    float ty = -415.0f / 540.0f;
+    CHECK(ui_text_shadow_reconcile(&ring, 1340, 22, 141, 440.0f / 960.0f, ty, 440.0f / 960.0f, ty + 740.0f / 540.0f, 1.0f) == 1);
+    CHECK(fabsf(gpu_t[15] - (sh_t[15] + 740.0f / 540.0f)) < 1e-5f && gpu_t[11] == sh_t[11]);
 
     // (d) wide_map_on() (m[3] = f[3]): shadow narrows around f[3], not around 0
     float sh_map[64], gpu_map[64];

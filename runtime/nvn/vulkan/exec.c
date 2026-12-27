@@ -6967,20 +6967,20 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 if (size >= 0x230) m[23] += dy;
                 else {
                     m[7] += dy / 540.0f;
-                    ui_text_shadow_reconcile(&g_ui_text_shadows, renderer_present_count(), vk_pending_seq(), stat_draws,
-                                             f[3], f[7], m[3], m[7], g);
+                    if (ui_text_shadow_fs(g_cur_fs_hash))  // (its shadow, drawn just before, goes where it went)
+                        ui_text_shadow_reconcile(&g_ui_text_shadows, pf, vk_pending_seq(), stat_draws, f[3], f[7], m[3], m[7], g);
                 }
                 if (!c.ptr) c = vk_transient_copy(stack_buf, size, 256);
                 return ubo_span(c, size);
-            } else if (size < 0x230) {
+            } else if (size < 0x230 && ui_text_shadow_fs(g_cur_fs_hash)) {  // (not moved: neither is its shadow)
                 ui_text_shadow_reconcile(&g_ui_text_shadows, renderer_present_count(), vk_pending_seq(), stat_draws,
                                          f[3], f[7], f[3], f[7], 1.0f);
             }
         }
         // A text's blurred shadow goes with its text (above): the clock's stayed at the bottom when the clock went up with
-        // the minimap (#138), and on the wide image each was beside its text. On wide screens, record the transient UBO
-        // pointer so the paired crisp nn::font text draw immediately following reconciles m[11]/m[15] 1:1 (eliminating
-        // threshold-straddling drift on Loading tips, HUD clock/temp, and top-left notifications).
+        // the minimap (#138), and on the wide image each was beside its text. Its constants are remembered for the text
+        // drawn next, whose own displacement decides (ui_shadow_align.h) - also when the shadow itself wouldn't move, its
+        // centre outside the corner that goes up with the touch controls and its text inside (top)
         if (g_game_version == 143 && g_cur_fs_hash == TOTK_TEXT_SHADOW_FS && t0 &&
             vk_texture_scale_group(t0) == RS_OUT && ui_text_shadow_match_cbuf(size, f)) {
             extern bool widescreen_allowed(void);
@@ -6993,9 +6993,10 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
             extern bool widescreen_tall_shape(double shape);
             extern float widescreen_hud_shift_v_143(float y);
             bool tall = widescreen_allowed() && g < 0.999f && widescreen_tall_shape(g);
-            if (wide || tall || dy != 0) {
-                float m[128];
-                memcpy(m, f, (size_t)size);
+            bool top = widescreen_hud_top(960.0f, -540.0f) != 0;
+            if (wide || tall || dy != 0 || top) {
+                float m[64];
+                memcpy(m, f, sizeof m);
                 if (wide) {
                     bool map = wide_map_frame && pf - wide_map_frame <= 1 && wide_map_on();
                     for (int i = 8; i < 12; i++) m[i] /= g;

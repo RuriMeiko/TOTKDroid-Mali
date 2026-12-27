@@ -1,26 +1,17 @@
 #pragma once
-// Pure 20:9 widescreen & HUD-top alignment reconciler for TOTK 1.4.3 blurred text drop-shadows
-// (fs 7234786660b77508, NDC transform in cb3 f[8..23]) paired with their immediately following
-// crisp nn::font text draws (cb3 f[0..15]).
+// TOTK 1.4.3: keeps a text's blurred shadow (fs 7234786660b77508, its matrix in cb3 f[8..23]) with its text (cb3 f[0..15]).
 //
-// Root cause (verified in 02_title_load.log f900 & ground89g_map/game.log f1320):
-// TOTK draws each text's blurred drop-shadow quad (centered at f[11]*960, f[15]*540) immediately
-// BEFORE the crisp nn::font glyphs (anchored at left/top origin f[3]*960, f[7]*540).
-// Computing HUD/loading/map shifts independently from quad center vs text origin caused crisp text
-// and its blurred shadow to straddle threshold boundaries (load_ui 0.25, HUD_TOP_X 430, HUD_TOP_Y -210,
-// hud_inner_min 500, |y| 210, or hud_recent box), splitting blurry shadow and crisp text by +-227 px X
-// or +740 px Y.
+// The game draws each shadow right before its text: 1144 of 1144 shadows in Find X8 pane logs (HUD, map, Scope: 12 runs)
+// were followed directly by a text draw, always from one of the two shaders in ui_text_shadow_fs, and every
+// shadow's constants were 0x100 bytes. cbuf_info moves the two apart from each other, though: the shadow by its centre
+// (f[11], f[15]), the text by its origin (f[3], f[7]). A label with one on each side of a HUD limit (widescreen.c
+// HUD_TOP_X / HUD_TOP_Y, the 200 units of widescreen_hud_shift_143) had only one of the two moved.
 //
-// Fix: Every patched 7234786660b77508 shadow records its host-mapped transient ring pointer (m_ptr),
-// original unpatched f[11]/f[15], scale factor g, and layout bounding box into a 4-slot ring. When its
-// paired crisp text draw executes immediately afterward in the SAME unsubmitted command buffer (same
-// frame & pending_seq, draw gap <= 6, text origin inside the shadow quad bounds), it writes the crisp
-// text's exact NDC translation delta (dx_ndc = final_m3 - orig_f3/g, dy_ndc = final_m7 - orig_f7)
-// directly into m_ptr[11] and m_ptr[15] (write-only to WC memory, using L1-cached orig_f11/orig_f15).
-// Identity:
-//   text_x(px)   = (f0*px + f3)/g + dx_ndc
-//   shadow_x(qx) = (f8*qx + orig_f11)/g + dx_ndc
-//   -> shadow_x - text_x = (16:9 blur offset)/g uniformly across HUD, loading, map, scope, and menus!
+// So a shadow's transient constants are remembered (moved or not: ui_text_shadow_record), and the text drawn after it, in
+// the same command buffer, gives it its own displacement (ui_text_shadow_reconcile). Only writes to the transient memory
+// (write-combined): the original values are kept here.
+//   text_x(px)   = (f0*px + f3) / g + dx
+//   shadow_x(qx) = (f8*qx + f11) / g + dx
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -48,10 +39,14 @@ typedef struct {
 } UiTextShadowRing;
 
 static inline bool ui_text_shadow_match_cbuf(uint64_t size, const float *f) {
-    return size >= 0x60 && size <= 0x200 &&
-           f[8] != 0.0f && f[9] == 0.0f && f[10] == 0.0f &&
-           f[12] == 0.0f && f[13] != 0.0f && f[14] == 0.0f &&
-           f[20] == 0.0f && f[21] == 0.0f && f[22] == 0.0f && f[23] == 1.0f;
+    return size == 0x100 && f[8] > 0 && f[9] == 0 && f[10] == 0 && f[12] == 0 && f[13] > 0 && f[14] == 0 &&
+           f[20] == 0 && f[21] == 0 && f[22] == 0 && f[23] == 1.0f;
+}
+
+// The text shaders a shadow is drawn for. Other draws taking the text branch (aa23c00593bd3652, 541c3f6c644a6d2a, ...)
+// never followed a shadow, and must not take one.
+static inline bool ui_text_shadow_fs(uint64_t fs_hash) {
+    return fs_hash == 0xa8f8133c589f63d1ull || fs_hash == 0x71e00f0f7ae905c2ull;
 }
 
 static inline void ui_text_shadow_record(UiTextShadowRing *r, uint64_t frame, uint64_t pending_seq,
@@ -75,9 +70,9 @@ static inline void ui_text_shadow_record(UiTextShadowRing *r, uint64_t frame, ui
     s->matched = false;
 }
 
-// Reconcile any immediately preceding unmatched 7234786660b77508 shadow(s) with this crisp text draw's
-// final NDC matrix (orig_f3/orig_f7 -> final_m3/final_m7, narrowed by g_text).
-// Returns number of shadow draws reconciled.
+// Gives the nearest shadow still without a text this text's displacement (orig_f3/orig_f7 -> final_m3/final_m7, narrowed
+// by g_text), and only that one: with shadow A, shadow B, text A, text B, text A must leave B's shadow alone. Shadows at
+// the same place (a shadow drawn in more than one pass) go together. Returns the number of shadow draws taken.
 static inline int ui_text_shadow_reconcile(UiTextShadowRing *r, uint64_t frame, uint64_t pending_seq,
                                            uint64_t draw_seq, float orig_f3, float orig_f7,
                                            float final_m3, float final_m7, float g_text) {
@@ -86,23 +81,26 @@ static inline int ui_text_shadow_reconcile(UiTextShadowRing *r, uint64_t frame, 
     float tx = orig_f3 * 960.0f, ty = orig_f7 * 540.0f;
     float dx_ndc = final_m3 - (orig_f3 / gt);
     float dy_ndc = final_m7 - orig_f7;
-    int patched = 0;
-    for (uint32_t k = 1; k <= UI_TEXT_SHADOW_RING; k++) {
+    UiTextShadowSlot *hit[UI_TEXT_SHADOW_RING], *best = NULL;
+    int nhit = 0, patched = 0;
+    float best_d = 0;
+    for (uint32_t k = 1; k <= UI_TEXT_SHADOW_RING; k++) {  // (the last one drawn first: it wins a tie)
         UiTextShadowSlot *s = &r->slots[(r->next - k) & (UI_TEXT_SHADOW_RING - 1u)];
-        if (!s->m_ptr || s->matched) break;
+        if (!s->m_ptr || s->matched) continue;
         if (s->frame != frame || s->pending_seq != pending_seq) continue;
         if (draw_seq < s->draw_seq || draw_seq - s->draw_seq > 6u) continue;
-        if (fabsf(tx - s->cx) > s->span_x + 128.0f || fabsf(ty - s->cy) > s->span_y + 96.0f) continue;
+        float ex = fabsf(tx - s->cx), ey = fabsf(ty - s->cy);
+        if (ex > s->span_x + 128.0f || ey > s->span_y + 96.0f) continue;
+        hit[nhit++] = s;
+        if (!best || ex * ex + ey * ey < best_d) best = s, best_d = ex * ex + ey * ey;
+    }
+    for (int i = 0; i < nhit; i++) {
+        UiTextShadowSlot *s = hit[i];
+        if (fabsf(s->cx - best->cx) > 1.0f || fabsf(s->cy - best->cy) > 1.0f) continue;
         float want_m11 = s->orig_f11 / s->g + dx_ndc;
         float want_m15 = s->orig_f15 + dy_ndc;
-        if (fabsf(want_m11 - s->applied_m11) > 1e-5f) {
-            s->m_ptr[11] = want_m11;
-            s->applied_m11 = want_m11;
-        }
-        if (fabsf(want_m15 - s->applied_m15) > 1e-5f) {
-            s->m_ptr[15] = want_m15;
-            s->applied_m15 = want_m15;
-        }
+        if (fabsf(want_m11 - s->applied_m11) > 1e-5f) s->m_ptr[11] = s->applied_m11 = want_m11;
+        if (fabsf(want_m15 - s->applied_m15) > 1e-5f) s->m_ptr[15] = s->applied_m15 = want_m15;
         s->matched = true;
         patched++;
     }
