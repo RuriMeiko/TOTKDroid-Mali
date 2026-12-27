@@ -471,6 +471,10 @@ void input_frame(uint64_t frame) {
         }
         for (int i = 0; i < 16; i++) if (!strcmp(name, names[i])) b |= 1ull << i;
     }
+#ifdef __ANDROID__
+    extern void vk_nsr_dump_stick(int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry);
+    vk_nsr_dump_stick(&lx, &ly, &rx, &ry);  // (S2NSR's training pairs: what moves between them)
+#endif
     script_buttons = b;
     script_lx = lx;
     script_ly = ly;

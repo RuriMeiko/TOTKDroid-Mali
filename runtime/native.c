@@ -241,7 +241,9 @@ static int dynres_tier(Cpu *c, int reg) {  // str w<reg>, [x19, #0x134]
 }
 static int fix_dynres_tier24(Cpu *c) { return dynres_tier(c, 24); }
 static int fix_dynres_tier0(Cpu *c) { return dynres_tier(c, 0); }
+void rt_coop_frame(Cpu *c);  // (runtime/coop.c: co-op's game frame, on the game's main thread)
 static int fix_step_ratio(Cpu *c) {  // ldr s0, [x19, #0x250] -> the step ratio itself
+    rt_coop_frame(c);  // (once per game frame: the frame controller's step, before the world's update)
     int32_t fps = *(const int32_t *)(uintptr_t)(c->x[19] + 0x250);
     vset(c, 0, rt_frame_ratio30(30.0f / (float)fps));
     return 3;
@@ -291,10 +293,9 @@ static int fade_step(Cpu *c, int rd) {  // fcvtzs w<rd>, s0: a fade's step, at l
     c->x[rd] = (uint32_t)r;
     return 3;
 }
-void rt_cutscene_tick(int which);  // nvn/objects.c: a cutscene function's entry (patches.py's four)
+void rt_cutscene_tick(int which);  // nvn/objects.c: a cutscene function's entry (patches.py's three)
 static int fix_cutscene0(Cpu *c) { (void)c; rt_cutscene_tick(0); return 0; }
 static int fix_cutscene1(Cpu *c) { (void)c; rt_cutscene_tick(1); return 0; }
-static int fix_cutscene2(Cpu *c) { (void)c; rt_cutscene_tick(2); return 0; }
 // Mark 3 is the update of the scripted camera animation action (ExecuteCameraMoveCameraAnimationInstructions, x0):
 // it counts only while the action has instructions ([x0 + 0x20]) and isn't done yet ([x0 + 0x18] bit 31), and the
 // store that marks it done (main+0xa5a670, str w10, [x19, #0x18]) ends the 30 fps hold right away instead of 200 ms
@@ -827,7 +828,6 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {143, 0x7000615660, 0, 0x1e38000a, fix_fade_w10, "fade step"},
     {143, 0x700045c700, 0, 0xd10103ff, fix_cutscene0, "cutscene mark"},
     {143, 0x7002b23c7c, 0, 0xd100c3ff, fix_cutscene1, "cutscene mark"},
-    {143, 0x700042c3bc, 0, 0xd10283ff, fix_cutscene2, "cutscene mark"},
     {143, 0x7000a5a188, 0, 0xf9401008, fix_cutscene3, "cutscene mark"},
     {143, 0x7000a5a670, 0, 0xb9001a6a, fix_camera_done, "camera animation done"},
     {143, 0x70002db238, 0, 0x52800788, fix_interval_pick, "the interval picked (2 in cutscenes)"},

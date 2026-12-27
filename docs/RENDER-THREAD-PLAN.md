@@ -293,7 +293,8 @@ surface seed, `LARECOMP_AB=300:replay`, the first 2700 frames skipped:
     (~2.7 ms). Under a power cap, that power is what the frame lacks.
 - **An event in the seed holds 30 fps.** A cutscene mark from ~50 s (`[totk] cutscene: presents held at 30 fps`,
   never "over") held the first run (`rp_ab7`) at 30 fps from ~40 s. That is the "event from ~95 s" seen before. A/Bs
-  on this seed need `LARECOMP_CUTSCENE_FPS30=0`.
+  on this seed need `LARECOMP_CUTSCENE_FPS30=0`. (2026-12-22: no longer. It was mark 2, which ran for ordinary
+  objects of the open world and is gone; this seed now holds 60. See docs/TOTK-PORT.md.)
 - What that leaves for (c): the next stages would only shave waits (~2.7 ms a frame) from a thread that, hot, isn't
   what holds the frame. The ~5 ms of render-thread CPU it saves would show only on a cool phone, or on one whose
   render thread holds the frame at its clocks.

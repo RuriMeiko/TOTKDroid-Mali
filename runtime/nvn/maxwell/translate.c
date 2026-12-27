@@ -48,6 +48,9 @@ bool maxwell_fast_minmax;
 bool maxwell_cb_window;
 bool maxwell_cb1_opaque;
 bool maxwell_finite_position;
+bool maxwell_state_ifchain;  // (exec.c: Mali r49p1 state machines as if / else chains; issue #193)
+bool maxwell_state_split;    // (and long straight-line cases split)
+bool maxwell_iadd32_plain;   // (IADD32I with neither carry in nor out as a plain 32-bit add; r49p1 only)
 const uint8_t *maxwell_dbg_code;
 uint32_t maxwell_dbg_pc;
 int maxwell_dbg_reg;
@@ -114,6 +117,11 @@ typedef struct {
     uint32_t lmem_const_words;  // local memory words the LDL / STL at constant addresses reach (lmem_words)
     bool lmem_dynamic;          // an LDL / STL at a register's address
     uint32_t lmem_sph_bytes;    // the SPH's local memory size (graphics stages; 0: none given)
+    // (MW_PERF_IPA, fragment GLSL) what a register holds at this point of the straight-line code: 1 position w as the
+    // IPA of 0x7c gives it (gl_FragCoord.w), 2 its reciprocal (MUFU.RCP of a 1); 0 anything else. ipa_w_mark: the value
+    // the instruction being translated leaves in register ipa_w_reg (-1 none). (gu-native 1df350c1)
+    uint8_t ipa_w[256];
+    int ipa_w_reg, ipa_w_mark;
 } Ctx;
 
 // Whether this shader's VOTE / SHFL / lane ids use the subgroup (a warp of lanes) or each invocation is one lane by
@@ -350,6 +358,9 @@ static void attr_load(Ctx *c, int dst, uint32_t addr, const char *idx) {
                     char mb[16];
                     sprintf(e, "as_type<uint>(in.v%d[%d] * as_type<float>(%s))", a, comp, reg(c, c->ipa_mul, mb));
                 } else if (c->ipa_mode == 0) sprintf(e, "as_type<uint>(in.v%d[%d] * in.pos.w)", a, comp);
+                else if (c->ipa_mode == 1 && c->ipa_mul != RZ && c->key && (c->key->perf & MW_PERF_IPA) &&
+                         c->ipa_w[c->ipa_mul] == 2)  // (times w, times 1 / w: the varying as interpolated)
+                    sprintf(e, "as_type<uint>(in.v%d[%d])", a, comp);
                 else if (c->ipa_mode == 1 && c->ipa_mul != RZ) {
                     char mb[16];
                     sprintf(e, "as_type<uint>(in.v%d[%d] * in.pos.w * as_type<float>(%s))", a, comp, reg(c, c->ipa_mul, mb));
@@ -1380,8 +1391,12 @@ static void gmem_open(Ctx *c, int a, bool wide, int64_t off) {
             "uint ga = al - 0x%08xu; uint gh = ah - 0x%08xu - uint(al < 0x%08xu); bool ok = gh == 0u",
             lo, (uint32_t)off, hi, off < 0 ? 0xFFFFFFFFu : 0u,
             (uint32_t)maxwell_gmem_base, (uint32_t)(maxwell_gmem_base >> 32), (uint32_t)maxwell_gmem_base);
-        if (maxwell_gmem_size < 0x100000000ull) sp(&c->body, " && ga < 0x%08xu", (uint32_t)maxwell_gmem_size);
+        if (maxwell_gmem_bda) sp(&c->body, " && ga < gheap_.limit");
+        else if (maxwell_gmem_size < 0x100000000ull) sp(&c->body, " && ga < 0x%08xu", (uint32_t)maxwell_gmem_size);
         sp(&c->body, ";\n");
+    } else if (c->glsl && maxwell_gmem_bda) {
+        sp(&c->body, "    { ulong ga = %s - 0x%llxul; bool ok = ga < ulong(gheap_.limit);\n", addr,
+           (unsigned long long)maxwell_gmem_base);
     } else {
         sp(&c->body, "    { ulong ga = %s - 0x%llxul; bool ok = ga < 0x%llxul;\n", addr,
            (unsigned long long)maxwell_gmem_base, (unsigned long long)maxwell_gmem_size);
@@ -1503,6 +1518,7 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         attr_load(c, d, addr, NULL);
         c->ipa_mode = -1;
         if (bits(w, 51, 1) && d != RZ) sp(&c->body, "    r%d = as_type<uint>(saturate(as_type<float>(r%d)));\n", d, d);
+        else if (addr == 0x7C && mode == 0 && !idx && d != RZ && !guarded) c->ipa_w_reg = d, c->ipa_w_mark = 1;
     } else if (OPM(0xefd8000000000000ull, 0xfff8000000000000ull)) {  // LD attribute
         int n = 1 + (int)bits(w, 47, 2);
         uint32_t addr = (uint32_t)bits(w, 20, 10);
@@ -1599,6 +1615,8 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         default: fail(c, "mufu %d", fn); return;
         }
         set_reg(c, d, FRES(t, bits(w, 50, 1)));
+        if (fn == 4 && a != RZ && d != RZ && c->ipa_w[a] == 1 && !bits(w, 48, 1) && !bits(w, 46, 1) && !bits(w, 50, 1) && !guarded)
+            c->ipa_w_reg = d, c->ipa_w_mark = 2;  // (1 / gl_FragCoord.w: attr_load)
     } else if (OPM(0x5c90000000000000ull, 0xfff8000000000000ull) || OPM(0x4c90000000000000ull, 0xfff8000000000000ull) ||
                OPM(0x3890000000000000ull, 0xfef8000000000000ull)) {  // RRO: range reduction (no-op for us)
         const char *x = NA(F(B(true)), bits(w, 45, 1), bits(w, 49, 1));
@@ -1751,7 +1769,7 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         sprintf(t, "(%s%s + %s%s%s)", bits(w, 49, 1) ? "-" : "", R(a), bits(w, 48, 1) ? "-" : "", B(false),
                 bits(w, 43, 1) ? " + cc" : "");
         if (bits(w, 47, 1)) {
-            sp(&c->body, "    { uint s = %s%s; uint t2 = %s%s; uint res = s + t2%s; cc = (res < s) ? 1u : 0u;\n", bits(w, 49, 1) ? "-" : "",
+            sp(&c->body, "    { uint s = %s%s; uint add_b = %s%s; uint res = s + add_b%s; cc = (res < s) ? 1u : 0u;\n", bits(w, 49, 1) ? "-" : "",
                R(a), bits(w, 48, 1) ? "-" : "", B(false), bits(w, 43, 1) ? " + cc" : "");
             if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      r%d = res;\n", d); }
             sp(&c->body, "    }\n");
@@ -1765,12 +1783,22 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
             sp(&c->body, "    { uint ca, cb; uint sum = uaddCarry(%s%s, 0x%08xu, ca); sum = uaddCarry(sum, %s, cb);\n",
                 bits(w, 56, 1) ? "-" : "", R(a), (uint32_t)bits(w, 20, 32), x ? "cc" : "0u");
             if (wcc) sp(&c->body, "      cc = (ca + cb) & 1u;\n");
+            if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      r%d = uint(sum);\n", d); }
+            sp(&c->body, "    }\n");
+        } else if (c->glsl && !wcc && !x && maxwell_iadd32_plain) {
+            // no carry in or out: a plain 32-bit add (the uint64 sum only added a truncation, and r49p1's
+            // compiler stalled on those in TOTK's huge state-machine vertex shaders, issue #193). PR #215 review:
+            // behind the r49 gate (was every GPU) - other drivers need a regression run before that change.
+            if (d != RZ) {
+                c->reg_used[d] = 1;
+                sp(&c->body, "    r%d = %s%s + 0x%08xu;\n", d, bits(w, 56, 1) ? "-" : "", R(a), (uint32_t)bits(w, 20, 32));
+            }
         } else {
             sp(&c->body, "    { ulong sum = ulong(%s%s) + ulong(0x%08xu)%s;%s\n", bits(w, 56, 1) ? "-" : "", R(a), (uint32_t)bits(w, 20, 32),
                x ? " + ulong(cc)" : "", wcc ? " cc = uint(sum >> 32) & 1u;" : "");
+            if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      r%d = uint(sum);\n", d); }
+            sp(&c->body, "    }\n");
         }
-        if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      r%d = uint(sum);\n", d); }
-        sp(&c->body, "    }\n");
     } else if (OPM(0x5cc0000000000000ull, 0xfff0000000000000ull) || OPM(0x4cc0000000000000ull, 0xfff0000000000000ull) ||
                OPM(0x38c0000000000000ull, 0xfef0000000000000ull)) {  // IADD3
         bool wcc3 = bits(w, 47, 1), x3 = bits(w, 48, 1);
@@ -1812,7 +1840,7 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
                 B(false));
         if (bits(w, 47, 1)) {  // .CC: carry out for a following IADD.X (64-bit address math)
             c->uses_cc = true;
-            sp(&c->body, "    { uint s = %s%s << %du; uint t2 = %s%s; uint res = s + t2; cc = (res < s) ? 1u : 0u;\n",
+            sp(&c->body, "    { uint s = %s%s << %du; uint add_b = %s%s; uint res = s + add_b; cc = (res < s) ? 1u : 0u;\n",
                bits(w, 49, 1) ? "-" : "", R(a), (int)bits(w, 39, 5), bits(w, 48, 1) ? "-" : "", B(false));
             if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      r%d = res;\n", d); }
             sp(&c->body, "    }\n");
@@ -3284,6 +3312,194 @@ static bool structure(Ctx *c, const uint64_t *code, size_t end, const uint8_t *l
     return ok;
 }
 
+typedef struct { uint32_t *labels; int nl; Str body; int ncode; } SmBlk;
+
+static bool sm_is_code(const char *l, size_t n) {
+    size_t i = 0;
+    while (i < n && (l[i] == ' ' || l[i] == '\t' || l[i] == '\r')) i++;
+    return i < n && !(n - i >= 2 && l[i] == '/' && l[i + 1] == '/');
+}
+static int sm_trimmed_eq(const char *l, size_t n, const char *s) {
+    size_t a = 0, b = n;
+    while (a < b && (l[a] == ' ' || l[a] == '\t' || l[a] == '\r')) a++;
+    while (b > a && (l[b - 1] == ' ' || l[b - 1] == '\t' || l[b - 1] == '\r')) b--;
+    size_t m = strlen(s);
+    return b - a == m && !memcmp(l + a, s, m);
+}
+static int sm_ends_with(const char *l, size_t n, const char *suf) {
+    size_t b = n;
+    while (b && (l[b - 1] == ' ' || l[b - 1] == '\t' || l[b - 1] == '\r' || l[b - 1] == '\n')) b--;
+    size_t m = strlen(suf);
+    return b >= m && !memcmp(l + b - m, suf, m);
+}
+static int sm_starts_with(const char *l, size_t n, const char *pre) {
+    size_t a = 0;
+    while (a < n && (l[a] == ' ' || l[a] == '\t')) a++;
+    size_t m = strlen(pre);
+    return n - a >= m && !memcmp(l + a, pre, m);
+}
+static void sm_cond(Str *d, const uint32_t *labels, int n) {
+    for (int q = 0; q < n; q++) {
+        if (q) sp(d, " || ");
+        if (labels[q] >= 0x10000000u) sp(d, "pc == 0x%08xu", labels[q]);
+        else sp(d, "pc == %uu", labels[q]);
+    }
+}
+
+static void state_machine_fix(Str *s) {
+    char *src = s->buf;
+    char *sw = strstr(src, "  switch (pc) {\n");
+    if (!sw) return;
+    static const char fallback[] = "    exit_now = true; break;\n";
+    char *tm = strstr(sw, "    exit_now = true; break;\n  default: exit_now = true; break;\n  }\n  if (exit_now) break;\n  }\n");
+    if (!tm) return;
+    char *body_start = sw + strlen("  switch (pc) {\n");
+    char *body_end = tm + strlen(fallback);
+    SmBlk *bl = NULL;
+    int nb = 0, cb = 0;
+    Str cur = {0};
+    uint32_t *labels = NULL;
+    int nl = 0, cl = 0, cur_code = 0, cur_open = 0;
+    for (char *p = body_start; p < body_end;) {
+        char *e = memchr(p, '\n', (size_t)(body_end - p));
+        size_t n = e ? (size_t)(e - p + 1) : (size_t)(body_end - p);
+        int is_case = 0;
+        uint32_t cas = 0;
+        if (n > 8 && !memcmp(p, "  case ", 7) && p[n - 1] == '\n' && p[n - 2] == ':' && p[n - 3] == 'u') {
+            size_t k = 7;
+            uint32_t v = 0;
+            int digs = 0;
+            while (k + 3 < n && p[k] >= '0' && p[k] <= '9') v = v * 10 + (uint32_t)(p[k++] - '0'), digs++;
+            if (digs && p[k] == 'u' && p[k + 1] == ':' && k + 2 == n - 1) is_case = 1, cas = v;
+        }
+        if (is_case) {
+            if (cur_open && cur_code) {
+                if (nb == cb) bl = realloc(bl, sizeof *bl * (size_t)(cb = cb ? cb * 2 : 32));
+                bl[nb++] = (SmBlk){labels, nl, cur, cur_code};
+                labels = NULL, nl = cl = 0, cur = (Str){0}, cur_code = 0;
+            }
+            cur_open = 1;
+            if (nl == cl) labels = realloc(labels, sizeof *labels * (size_t)(cl = cl ? cl * 2 : 4));
+            labels[nl++] = cas;
+        } else if (cur_open) {
+            sp(&cur, "%.*s", (int)n, p);
+            if (sm_is_code(p, n)) cur_code++;
+        }
+        p += n;
+    }
+    if (cur_open && cur_code) {
+        if (nb == cb) bl = realloc(bl, sizeof *bl * (size_t)(cb = cb ? cb * 2 : 32));
+        bl[nb++] = (SmBlk){labels, nl, cur, cur_code};
+        labels = NULL;
+    }
+    free(labels);
+    if (!nb) return;
+    // PR #215 review: only large state machines (the ~100 KB ones r49p1 stalled on): small shaders keep the
+    // switch, where falling through to the next case is free and every state costs one table dispatch.
+    if (s->len < (32u << 10) && nb < 32) {
+        for (int i = 0; i < nb; i++) free(bl[i].labels), free(bl[i].body.buf);
+        free(bl);
+        return;
+    }
+    // PR #215 review: the original bound stays. A split point or fall-through gives its turn of the guard loop back
+    // (`guard--;` where it continues), so those forward-only moves can't use up the bound: real jumps still count.
+    uint64_t glim = 100000ull;
+
+    Str out = {0};
+    {
+        const char *gs = strstr(src, "guard < 100000u");
+        if (gs && gs < sw) {
+            sp(&out, "%.*sguard < %lluu", (int)(gs - src), src, (unsigned long long)glim);
+            const char *af = gs + sizeof("guard < 100000u") - 1;
+            sp(&out, "%.*s", (int)(sw - af), af);
+        } else {
+            sp(&out, "%.*s", (int)(sw - src), src);
+        }
+    }
+    sp(&out, "  do {\n");
+    uint32_t syn = 0xffff0001u;
+    bool first_branch = true;
+    for (int bi = 0; bi < nb; bi++) {
+        SmBlk *b = &bl[bi];
+        uint32_t nxt = bi + 1 < nb ? bl[bi + 1].labels[0] : 0;
+        const char *tp = b->body.buf;
+        size_t tlen = b->body.len;
+        typedef struct { const char *p; size_t n; } Ln;
+        Ln *ln = NULL;
+        int nln = 0, cln = 0;
+        for (const char *p = tp; p < tp + tlen;) {
+            const char *e = memchr(p, '\n', (size_t)(tp + tlen - p));
+            size_t n = e ? (size_t)(e - p + 1) : (size_t)(tp + tlen - p);
+            if (nln == cln) ln = realloc(ln, sizeof *ln * (size_t)(cln = cln ? cln * 2 : 64));
+            ln[nln++] = (Ln){p, n};
+            p += n;
+        }
+        int *cut = NULL, ncut = 0, ccut = 0;
+        uint32_t *cutid = NULL;
+        if (maxwell_state_split && b->ncode > 360) {
+            int depth = 0, code = 0, last_cut_code = 0;
+            const char *prev_code = NULL;
+            size_t prev_len = 0;
+            for (int i = 0; i < nln; i++) {
+                const char *l = ln[i].p;
+                size_t n = ln[i].n;
+                bool isc = sm_is_code(l, n);
+                if (isc && depth == 0 && prev_code && code - last_cut_code >= 120 &&
+                    (sm_ends_with(prev_code, prev_len, ";") || sm_ends_with(prev_code, prev_len, "}")) &&
+                    !sm_starts_with(l, n, "}") && !sm_starts_with(l, n, "else")) {
+                    if (ncut == ccut) {
+                        cut = realloc(cut, sizeof *cut * (size_t)(ccut = ccut ? ccut * 2 : 8));
+                        cutid = realloc(cutid, sizeof *cutid * (size_t)ccut);
+                    }
+                    cut[ncut] = i;
+                    cutid[ncut] = syn++;
+                    ncut++;
+                    last_cut_code = code;
+                }
+                if (isc) {
+                    prev_code = l, prev_len = n, code++;
+                    for (size_t k = 0; k < n; k++) {
+                        if (k + 1 < n && l[k] == '/' && l[k + 1] == '/') break;
+                        if (l[k] == '{') depth++;
+                        else if (l[k] == '}') depth--;
+                    }
+                }
+            }
+        }
+        int nparts = ncut + 1;
+        for (int pi = 0; pi < nparts; pi++) {
+            int a = pi == 0 ? 0 : cut[pi - 1];
+            int e = pi == nparts - 1 ? nln : cut[pi];
+            sp(&out, first_branch ? "  if (" : "  } else if (");
+            first_branch = false;
+            if (pi == 0) sm_cond(&out, b->labels, b->nl);
+            else sm_cond(&out, &cutid[pi - 1], 1);
+            sp(&out, ") {\n");
+            for (int i = a; i < e; i++) sp(&out, "%.*s", (int)ln[i].n, ln[i].p);
+            if (pi + 1 < nparts) {
+                sp(&out, "    guard--; pc = 0x%08xu; continue;\n", cutid[pi]);
+            } else {
+                const char *lastp = NULL;
+                size_t lastn = 0;
+                for (int i = e - 1; i >= a; i--)
+                    if (sm_is_code(ln[i].p, ln[i].n)) { lastp = ln[i].p, lastn = ln[i].n; break; }
+                bool term = lastp && ((sm_ends_with(lastp, lastn, "continue;") && !sm_starts_with(lastp, lastn, "if")) ||
+                                      sm_trimmed_eq(lastp, lastn, "break;") || sm_ends_with(lastp, lastn, "return;") ||
+                                      sm_ends_with(lastp, lastn, "exit_now = true; break;"));
+                if (!term && nxt) sp(&out, "    guard--; pc = %uu; continue;\n", nxt);
+            }
+        }
+        free(ln), free(cut), free(cutid);
+    }
+    sp(&out, "  } else {\n    exit_now = true; break;\n  }\n  } while (false);\n");
+    char *tail2 = strstr(body_end, "  if (exit_now) break;\n");
+    if (tail2) sp(&out, "%s", tail2);
+    for (int i = 0; i < nb; i++) free(bl[i].labels), free(bl[i].body.buf);
+    free(bl);
+    free(s->buf);
+    s->buf = out.buf, s->len = out.len, s->cap = out.cap;
+}
+
 static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     ShaderInfo *info = c->info;
     const ShaderKey *key = c->key;
@@ -3293,10 +3509,9 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     if (maxwell_cb_window && (stage == STAGE_VERTEX || stage == STAGE_FRAGMENT))
         info->cbwin_mask = info->cbuf_dynamic & info->cbuf_mask & 0x1FFF8u;  // (the game's: 3..16)
     glsl_rewrite(c, &body, c->body.buf ? c->body.buf : "");
-    if (info->uses_gmem && maxwell_gmem_bda && maxwell_gmem_chunk_shift && body.buf) {
-        // (the heap in blocks: maxwell_gmem_chunk_shift) every gmem_.w[i] the emitters wrote becomes gmem_w(i), the
-        // block's pointer picked by i - here, after the fact, so the one-block text stays as it was (and the shader
-        // caches made from it with it)
+    if (info->uses_gmem && maxwell_gmem_bda && body.buf) {
+        // (BDA: single-buffer or chunked) every gmem_.w[i] becomes gmem_w(i), which computes the 64-bit GPU address with
+        // unsigned uaddCarry (avoiding 32-bit signed OpAccessChain offset overflow past 2 GiB on Turnip Adreno 7xx)
         Str nb = {0};
         const char *p = body.buf, *q;
         while ((q = strstr(p, "gmem_.w["))) {
@@ -3325,6 +3540,7 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     sp(&s, "#version 460\n");
     if (!maxwell_no_int64) sp(&s, "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n");
     if (c->uses_vote) sp(&s, "#extension GL_KHR_shader_subgroup_vote : require\n#extension GL_KHR_shader_subgroup_ballot : require\n");
+    if (c->key && (c->key->perf & MW_PERF_NMINMAX)) sp(&s, "#extension GL_EXT_spirv_intrinsics : require\n");
     if (info->uses_gmem && maxwell_gmem_bda)
         sp(&s, "#extension GL_EXT_buffer_reference : require\n#extension GL_EXT_buffer_reference_uvec2 : require\n");
     sp(&s, "%s", glsl_prelude);
@@ -3344,7 +3560,18 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         // operand that isn't NaN and a clamp to [0, 1] is the saturate modifier (NaN to 0) - the Maxwell semantics
         // the helpers spell out with NaN tests (two tests and selects per fmin / fmax, ~40 in the lit pass's light
         // loop). For the code after here only.
-        sp(&s, "#define fmin min\n#define fmax max\n#define saturate(x) clamp((x), 0.0f, 1.0f)\n");
+        if (!(c->key && (c->key->perf & MW_PERF_NMINMAX)))
+            sp(&s, "#define fmin min\n#define fmax max\n#define saturate(x) clamp((x), 0.0f, 1.0f)\n");
+    }
+    if (c->key && (c->key->perf & MW_PERF_NMINMAX)) {
+        // (MW_PERF_NMINMAX, gu-native 1df350c1) one instruction each with the NaN rules kept: GLSL.std.450's NMin and
+        // NMax (79, 80) give the operand that isn't NaN, NClamp (81) is NMin(NMax(x, 0), 1) - NaN saturates to 0. GLSL
+        // has no names for them: GL_EXT_spirv_intrinsics. For the code after here only (the prelude's own helpers keep
+        // theirs).
+        sp(&s, "spirv_instruction(set = \"GLSL.std.450\", id = 79) float nmin_(float a, float b);\n"
+               "spirv_instruction(set = \"GLSL.std.450\", id = 80) float nmax_(float a, float b);\n"
+               "spirv_instruction(set = \"GLSL.std.450\", id = 81) float nclamp_(float x, float lo, float hi);\n"
+               "#define fmin nmin_\n#define fmax nmax_\n#define saturate(x) nclamp_((x), 0.0f, 1.0f)\n");
     }
     for (int i = 0; i < 18; i++) {
         if (!(info->cbuf_mask & (1u << i))) continue;
@@ -3362,18 +3589,21 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
             sp(&s, "#define cbrw%d(off) cbw%d(min((off) >> 4, %uu))[((off) >> 2) & 3u]\n", i, i, n - 1);
         }
     }
-    if (info->uses_gmem && maxwell_gmem_bda) {  // (the same gmem_.w[] accesses, through the heap's device address)
+    if (info->uses_gmem && maxwell_gmem_bda) {  // (scalar GWord + uaddCarry: safe past 2 GiB, bounded by gheap_.limit)
         info->gmem_bda = true;
-        sp(&s, "layout(buffer_reference, std430, buffer_reference_align = 4) %sbuffer GHeap { uint w[]; };\n",
+        sp(&s, "layout(buffer_reference, std430, buffer_reference_align = 4) %sbuffer GWord { uint v; };\n",
            c->uses_gmem_store ? "" : "readonly ");
-        if (maxwell_gmem_chunk_shift) {  // (the heap in blocks, each block's address less its start: maxwell_gmem_chunk_shift)
-            sp(&s, "layout(std430, set = %d, binding = %d) readonly buffer GHeapAddr { uvec2 a[16]; } gheap_;\n", set,
+        if (maxwell_gmem_chunk_shift) {  // (the heap in blocks: each block holds its true base address; maxwell_gmem_chunk_shift)
+            sp(&s, "layout(std430, set = %d, binding = %d) readonly buffer GHeapAddr { uvec2 a[16]; uint limit; uint pad_; } gheap_;\n", set,
                GMEM_BUFFER_INDEX);
-            sp(&s, "#define gmem_w(i) GHeap(gheap_.a[min((i) >> %du, 15u)]).w[i]\n", maxwell_gmem_chunk_shift);
+            sp(&s, "uvec2 gheap_ptr(uint wi) { uvec2 b = gheap_.a[min(wi >> %du, 15u)]; uint c; uint lo = uaddCarry(b.x, (wi & %uu) << 2, c); return uvec2(lo, b.y + c); }\n",
+               maxwell_gmem_chunk_shift, (1u << maxwell_gmem_chunk_shift) - 1u);
+            sp(&s, "#define gmem_w(i) GWord(gheap_ptr(i)).v\n");
         } else {
-            sp(&s, "layout(std430, set = %d, binding = %d) readonly buffer GHeapAddr { uvec2 a; } gheap_;\n", set,
+            sp(&s, "layout(std430, set = %d, binding = %d) readonly buffer GHeapAddr { uvec2 a; uint limit; uint pad_; } gheap_;\n", set,
                GMEM_BUFFER_INDEX);
-            sp(&s, "#define gmem_ GHeap(gheap_.a)\n");
+            sp(&s, "uvec2 gheap_ptr(uint wi) { uint c; uint lo = uaddCarry(gheap_.a.x, wi << 2, c); return uvec2(lo, gheap_.a.y + c); }\n");
+            sp(&s, "#define gmem_w(i) GWord(gheap_ptr(i)).v\n");
         }
     } else if (info->uses_gmem)
         sp(&s, "layout(std430, set = %d, binding = %d) %sbuffer GMem { uint w[]; } gmem_;\n", set, GMEM_BUFFER_INDEX,
@@ -3553,12 +3783,51 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         }
     }
     sp(&s, "}\n");
+    if (any_branch && !c->structured && maxwell_state_ifchain) state_machine_fix(&s);
     info->msl = glsl_with_prelude(s.buf);  // (only the helpers it calls)
     info->attr_mask = c->in_attr_mask;
     info->out_mask = stage == STAGE_FRAGMENT ? c->omap_target : c->out_attr_mask;
     free(c->body.buf);
     free(c);
     return info;
+}
+
+// (MW_PERF_IPA) After an instruction's text (from at): a register it assigns, under any condition, no longer holds what
+// ipa_w says; then the instruction's own mark. Every register write is spelled "r<n> = ..." (or a compound assignment)
+// in the body. (gu-native 1df350c1)
+static void ipa_w_track(Ctx *c, size_t at) {
+    const char *b = c->body.buf, *e = b + c->body.len;
+    for (const char *p = b + at; p < e; p++) {
+        if (*p != 'r' || (p > b && id_char(p[-1]))) continue;
+        const char *q = p + 1;
+        int r = 0;
+        while (q < e && *q >= '0' && *q <= '9' && r < 1000) r = r * 10 + (*q++ - '0');
+        if (q == p + 1 || (q < e && id_char(*q))) continue;
+        while (q < e && *q == ' ') q++;
+        if (e - q < 3) continue;
+        bool set = (q[0] == '=' && q[1] != '=') || (q[0] && strchr("+-*/%&|^", q[0]) && q[1] == '=') ||
+                   ((q[0] == '<' || q[0] == '>') && q[1] == q[0] && q[2] == '=') || (q[0] == '+' && q[1] == '+') ||
+                   (q[0] == '-' && q[1] == '-');
+        if (set && r < 256) c->ipa_w[r] = 0;
+    }
+    if (c->ipa_w_reg >= 0) c->ipa_w[c->ipa_w_reg] = (uint8_t)c->ipa_w_mark;
+}
+
+// (MW_PERF_VSTRIM, gu-native 1df350c1) A GLSL vertex shader's outputs not in keep (its fragment shader's attr_mask)
+// become plain variables: their math and stores are then dead code to the driver's compiler (and the tiler stores
+// fewer varyings a vertex). Only those declarations change.
+void maxwell_trim_outputs(ShaderInfo *vs, uint32_t keep) {
+    if (!vs || !vs->msl || vs->stage != STAGE_VERTEX) return;
+    for (int i = 0; i < 32; i++) {
+        if (!(vs->out_mask & ~keep & (1u << i))) continue;
+        char decl[64], var[24];
+        int n = snprintf(decl, sizeof decl, "layout(location = %d) out vec4 v%d;\n", i, i);
+        int m = snprintf(var, sizeof var, "vec4 v%d;\n", i);
+        char *at = strstr(vs->msl, decl);
+        if (!at) continue;
+        memcpy(at, var, (size_t)m);
+        memmove(at + m, at + n, strlen(at + n) + 1);
+    }
 }
 
 ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, const ShaderKey *key) {
@@ -3660,13 +3929,18 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
         us = calloc(end + 1, sizeof *us);
         ue = calloc(end + 1, sizeof *ue);
     }
+    bool ipa_fold = c->glsl && stage == STAGE_FRAGMENT && key && (key->perf & MW_PERF_IPA);
     for (size_t i = 0; i < end && !c->fail; i++) {
         if (i % 4 == 0) continue;
         uint32_t pc = (uint32_t)(i * 8);
         if (any_branch && label[i]) sp(&c->body, "  case %uu:\n", pc);
+        if (label[i]) memset(c->ipa_w, 0, sizeof c->ipa_w);  // (reached from elsewhere too)
         if (us) us[i] = (uint32_t)c->body.len;
         if (annotate) sp(&c->body, "    // pc %x: %016llx\n", pc, (unsigned long long)((const uint64_t *)code)[i]);
+        size_t ipa_at = c->body.len;
+        c->ipa_w_reg = -1;
         emit_insn(c, ((const uint64_t *)code)[i], pc);
+        if (ipa_fold) ipa_w_track(c, ipa_at);
         if (dbg && pc == maxwell_dbg_pc) {
             int rr = maxwell_dbg_reg % 1000, half = maxwell_dbg_reg / 1000;  // +1000: low f16, +2000: high f16
             c->reg_used[rr] = 1;
