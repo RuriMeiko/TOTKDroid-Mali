@@ -25,7 +25,8 @@ typedef struct {
     uint32_t load[FB_VIEWS], store[FB_VIEWS], sload, sstore;  // (index 8: depth; VkAttachmentLoadOp / StoreOp)
     VkImageLayout layout[FB_VIEWS];
     uint8_t depth, stencil;  // the depth / stencil attachment's aspects in use
-    uint8_t pad[2];          // explicit zero tail padding for exact byte-wise key comparisons/hashing
+    uint8_t inputs;          // (LARECOMP_FEEDBACK_INPUT_ATT) the game's passes: colour attachments declared as input attachments too
+    uint8_t pad[1];          // explicit zero tail padding for exact byte-wise key comparisons/hashing
 } RpKey;
 
 typedef struct { RpKey k; VkRenderPass rp; uint8_t used; } RpEnt;
@@ -46,9 +47,34 @@ static __thread bool begun;  // (this thread's vk_begin_rendering began a render
 
 static uint64_t mix(uint64_t h, uint64_t v) { return (h ^ v) * 0x100000001b3ull; }
 
+// LARECOMP_FEEDBACK_INPUT_ATT=1 (experimental, off by default): the fragment shaders that read a colour target their own
+// render pass writes (TOTK's shrine decals: exec.c resolve_feedback) read it as an INPUT ATTACHMENT (subpassLoad), in the
+// same subpass, after a BY_REGION barrier that matches the self-dependency below. Without it the pass ends before each
+// such draw (a tiler stores and loads the whole G-buffer again: ~215 breaks a frame in a shrine, 4.3 fps). Measured on
+// the Redmi Note 12 Pro+ (Mali-G68, shrine, 15/12/2026) with the barrier but still a sampled read - undefined, the
+// measurement only (LARECOMP_AB=<frames>:fbbar): +73.6% on r32p1 (4.28 -> 7.44 fps), +48.7% on MaliSX2 (5.59 -> 8.31 fps).
+// The input attachment is the defined way to get that speed (Vulkan 1.0, no extension), measured so in the same shrine
+// (16/12, LARECOMP_AB=60:inatt, diag16): pass ends 228 -> 2 a frame, +76.2% on r32p1 (4.11 -> 7.24 fps), +37.4% on MaliSX2
+// (5.59 -> 7.68 fps), screenshots as without it. The game's render passes then declare each colour attachment as an
+// input attachment too (same index, GENERAL layout), and so do the render passes its pipelines are made against
+// (vk_rp_compat_ex / vk_begin_rendering_ex, inputs): compatible with every pass of the game. Not the swapchain's
+// (COLOR_ATTACHMENT_OPTIMAL, no input attachment there) nor their pipelines'. Classic render passes only (no dynamic rendering): with dynamic rendering the option does nothing. One caveat:
+// inside one draw, overlapping triangles that read the pixel another one wrote are not ordered without
+// VK_EXT_rasterization_order_attachment_access (Mali orders them in hardware in practice; the extension is not used here).
+bool vk_feedback_input_att(void) {
+    static int env = -1;
+    if (env < 0) env = getenv("LARECOMP_FEEDBACK_INPUT_ATT") && atoi(getenv("LARECOMP_FEEDBACK_INPUT_ATT"));
+    if (!env || g_vk.dyn_render) return false;
+    static _Atomic bool logged;
+    if (!atomic_exchange_explicit(&logged, true, memory_order_relaxed))
+        LOG("[vk] colour targets a pass writes are read as input attachments where a draw would end the pass (LARECOMP_FEEDBACK_INPUT_ATT)\n");
+    return true;
+}
+
 static VkRenderPass make_rp(const RpKey *k) {
     VkAttachmentDescription a[FB_VIEWS];
-    VkAttachmentReference cr[8], dr = {VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_GENERAL};
+    VkAttachmentReference cr[8], ir[8], dr = {VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_GENERAL};
+    const bool input_att = k->inputs && vk_feedback_input_att();  // (not the swapchain's passes - COLOR_ATTACHMENT_OPTIMAL - nor their pipelines')
     uint32_t n = 0;
     for (uint32_t i = 0; i < k->ncolor; i++) {
         cr[i] = (VkAttachmentReference){VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_GENERAL};
@@ -58,6 +84,16 @@ static VkRenderPass make_rp(const RpKey *k) {
                                          .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
                                          .initialLayout = k->layout[i], .finalLayout = k->layout[i]};
         cr[i] = (VkAttachmentReference){n++, k->layout[i]};
+    }
+    for (uint32_t i = 0; i < k->ncolor; i++) {  // (input attachments: the colour ones again; one used as both stays GENERAL)
+        ir[i] = (VkAttachmentReference){VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_GENERAL};
+        if (input_att && cr[i].attachment != VK_ATTACHMENT_UNUSED) {
+            if (k->layout[i] == VK_IMAGE_LAYOUT_GENERAL) ir[i] = cr[i];
+            else {
+                static int logged;
+                if (logged++ < 4) LOG("[vk] input attachments: colour %u is in layout %d, not GENERAL: not an input attachment\n", i, (int)k->layout[i]);
+            }
+        }
     }
     if (k->ds != VK_FORMAT_UNDEFINED) {
         a[n] = (VkAttachmentDescription){.format = k->ds, .samples = k->samples,
@@ -70,6 +106,7 @@ static VkRenderPass make_rp(const RpKey *k) {
     }
     VkSubpassDescription sp = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = k->ncolor,
                                .pColorAttachments = cr, .pDepthStencilAttachment = &dr};
+    if (input_att) sp.inputAttachmentCount = k->ncolor, sp.pInputAttachments = ir;
     // (a barrier inside the pass needs one: the attachments' writes to the fragment work after them, per region)
     const VkPipelineStageFlags fb_stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
                                            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
@@ -79,6 +116,7 @@ static VkRenderPass make_rp(const RpKey *k) {
                                                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                                                 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                                .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT};
+    if (input_att) dep.dstAccessMask |= VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
     VkRenderPassCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = n, .pAttachments = a,
                                  .subpassCount = 1, .pSubpasses = &sp, .dependencyCount = 1, .pDependencies = &dep};
     VkRenderPass rp = VK_NULL_HANDLE;
@@ -162,9 +200,16 @@ static VkRenderPass get_rp(const RpKey *k) {  // (lock held)
 }
 
 VkRenderPass vk_rp_compat(uint32_t ncolor, const VkFormat *colors, VkFormat depth, VkFormat stencil, VkSampleCountFlagBits samples) {
+    return vk_rp_compat_ex(ncolor, colors, depth, stencil, samples, false);
+}
+// inputs: a pipeline of the game's passes (exec.c) - with LARECOMP_FEEDBACK_INPUT_ATT their render passes declare input
+// attachments, and compatibility counts those
+VkRenderPass vk_rp_compat_ex(uint32_t ncolor, const VkFormat *colors, VkFormat depth, VkFormat stencil, VkSampleCountFlagBits samples,
+                             bool inputs) {
     if (g_vk.dyn_render) return VK_NULL_HANDLE;
     RpKey k;
     memset(&k, 0, sizeof k);  // (padding too: keys compare as bytes)
+    k.inputs = inputs && vk_feedback_input_att();
     k.ncolor = ncolor > 8 ? 8 : ncolor;
     for (uint32_t i = 0; i < k.ncolor; i++) k.color[i] = colors ? colors[i] : VK_FORMAT_UNDEFINED;
     k.ds = depth != VK_FORMAT_UNDEFINED ? depth : stencil;
@@ -286,9 +331,15 @@ void vk_rp_collect(uint64_t done) {
 // ---- begin / end
 void vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkFormat *colors, VkFormat ds_format,
                         VkSampleCountFlagBits samples) {
+    vk_begin_rendering_ex(cb, ri, colors, ds_format, samples, false);
+}
+// inputs: one of the game's passes (exec.c begin_pass): LARECOMP_FEEDBACK_INPUT_ATT's input attachments
+void vk_begin_rendering_ex(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkFormat *colors, VkFormat ds_format,
+                           VkSampleCountFlagBits samples, bool inputs) {
     if (g_vk.dyn_render) { vkCmdBeginRendering(cb, ri); return; }
     RpKey k;
     memset(&k, 0, sizeof k);
+    k.inputs = inputs && vk_feedback_input_att();
     k.ncolor = ri->colorAttachmentCount > 8 ? 8 : ri->colorAttachmentCount;
     k.samples = samples ? samples : VK_SAMPLE_COUNT_1_BIT;
     VkImageView views[FB_VIEWS];

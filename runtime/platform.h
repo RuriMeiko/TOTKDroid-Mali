@@ -35,6 +35,8 @@ int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, u
 // No-ops elsewhere (Windows tracks writes itself).
 void plat_write_tracking_enable(uint64_t lo, uint64_t hi);
 void plat_write_prepare(uint64_t addr, uint64_t size);
+void plat_write_mark(uint64_t addr, uint64_t size);  // (plat_write_prepare's tracking part alone: the range watch's reopen)
+void rt_range_watch_open(uint64_t addr, uint64_t size);  // (dispatch.c: plat_write_prepare opens the watched pages under it)
 enum { PLAT_PROT_NONE = 0, PLAT_PROT_READ = 1, PLAT_PROT_RW = 3 };
 int plat_protect(uint64_t addr, uint64_t size, int prot);  // 0 on success
 #define PLAT_PAGE 0x4000ull  // largest page size we deal with (macOS 16K; multiple of Windows' 4K)
@@ -73,7 +75,8 @@ void plat_print_backtrace(void);
 void plat_fatal_notice(void);  // a fatal error is about to end the process: tell the user (Windows release: message box)
 void plat_crash_handler_install(void);  // per thread where the OS needs it (alternate signal stack)
 // Called by the crash handler (runtime/dispatch.c): true = fault handled (watchpoint), resume.
-bool rt_fault_watch(uint64_t fault_addr, uint64_t host_pc);
+// wnr: 1 a write, 0 a read, -1 unknown; regs: x0-x30 and sp at the fault (native game code), or NULL.
+bool rt_fault_watch(uint64_t fault_addr, uint64_t host_pc, int wnr, const uint64_t *regs);
 void rt_fault_report(const char *what, uint64_t fault_addr, uint64_t host_pc, uint64_t host_lr) __attribute__((noreturn));
 
 #ifdef __ANDROID__

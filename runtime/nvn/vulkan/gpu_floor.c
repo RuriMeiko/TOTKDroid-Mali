@@ -144,7 +144,66 @@ static int gpu_clock_mhz(void) {  // (-1 when the app may not read it)
     return (int)(strtoull(b, NULL, 10) / 1000000);
 }
 
+// GPU turbo (LARECOMP_GPU_TURBO=1; LARECOMP_AB=<n>:gputurbo for an A/B): the device's power control off through KGSL
+// (IOCTL_KGSL_SETPROPERTY KGSL_PROP_PWRCTRL 0, as libadrenotools' adrenotools_set_turbo), so the GPU holds its top clock
+// whatever driver draws - the clock trap's other lever. WINDROID-EMU's DARK-SOULS-ANDROID 66b232fb (DM_GPU_TURBO) on
+// this game, Legion Y700: a shrine's GPU 18 -> 15 ms, the open world 30 -> 60 fps with drops, the GPU 53 -> 75 C.
+// It is the whole device's: given back when the app goes to the background and at exit (00c5ddea), and sent again
+// every 60 frames while on. Opt-in: heat and battery. The kernel keeps it after the process dies (a force stop, a crash):
+// a file in the app's own folder says it was left on, and the next start gives it back (LARECOMP_GPU_TURBO=0 does too).
+// POCO F7 Ultra (Adreno 830), Great Sky Island at a forced 60, LARECOMP_AB=300:gputurbo twice (2026-12-11): 48.8 / 47.1 fps
+// off, 47.4 / 45.2 on, p95 worse - no gain there.
+#define KGSL_PROP_PWRCTRL 0xE
+static int turbo_cur = -1;
+static const char *turbo_mark(void) {
+    static char path[512];
+    if (!path[0]) {
+        extern const char *SDL_GetAndroidInternalStoragePath(void);
+        const char *d = SDL_GetAndroidInternalStoragePath();
+        snprintf(path, sizeof path, "%s/gpu_turbo_on", d ? d : ".");
+    }
+    return path;
+}
+static void turbo_set(int on) {
+    if (on == turbo_cur) return;
+    int fd = open("/dev/kgsl-3d0", O_RDWR | O_CLOEXEC);
+    if (fd < 0) { if (turbo_cur < 0) LOG("[vk] GPU turbo: no /dev/kgsl-3d0 (%d)\n", errno); turbo_cur = on; return; }
+    unsigned v = on ? 0u : 1u;
+    struct kgsl_gp gp = {.type = KGSL_PROP_PWRCTRL, .value = &v, .sizebytes = sizeof v};
+    int r = ioctl(fd, KGSL_IOCTL_SETPROPERTY, &gp);
+    int err = r ? errno : 0;
+    close(fd);
+    if (turbo_cur < 0 || on != turbo_cur) LOG("[vk] GPU turbo (KGSL power control %s): %s\n", on ? "off" : "back on", r ? strerror(err) : "ok");
+    if (!r && on) { FILE *f = fopen(turbo_mark(), "w"); if (f) fclose(f); }
+    if (!r && !on) unlink(turbo_mark());
+    turbo_cur = on;
+}
+static bool turbo_bg;
+void vk_gpu_turbo_background(bool bg) {  // (device.c background_watch; at exit with true)
+    turbo_bg = bg;
+    if (bg && turbo_cur > 0) turbo_set(0);
+}
+static void turbo_frame(uint64_t frame) {
+    static int env = -2;
+    if (env == -2) { const char *e = getenv("LARECOMP_GPU_TURBO"); env = e ? atoi(e) : -1; }
+    extern int vk_ab(const char *what);
+    int ab = vk_ab("gputurbo"), on = ab >= 0 ? ab : env > 0;
+    if (turbo_bg) on = 0;
+    static bool checked;
+    if (!checked) {  // (left on by a run that died, or asked off: given back once)
+        checked = true;
+        if (!on && (env == 0 || access(turbo_mark(), F_OK) == 0)) turbo_cur = 1, turbo_set(0);
+    }
+    if (on <= 0 && turbo_cur <= 0) return;
+    static uint64_t sent;
+    if (on && turbo_cur > 0 && frame < sent + 60 && frame >= sent) return;
+    sent = frame;
+    if (on && turbo_cur > 0) turbo_cur = -1;  // (sent again: another app may have set it back)
+    turbo_set(on);
+}
+
 void vk_gpu_floor_frame(uint64_t frame) {  // (device.c, each game frame)
+    turbo_frame(frame);
     if (!kg_n) return;
     extern int vk_ab(const char *what);
     int ab = vk_ab("gpufloor"), s = floor_env();

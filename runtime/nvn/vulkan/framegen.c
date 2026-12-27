@@ -17,6 +17,7 @@
 
 #include "../../paths.h"
 #include "../../settings.h"
+#include "s2nfg.h"  // (vk_nfg_on: the other generator)
 #include "vk.h"
 #ifdef TOTK_LSFG
 #include "lsfg/lsfg.h"
@@ -33,11 +34,17 @@ static void status(const char *s) {
     snprintf(g_status, sizeof g_status, "%s", s);
 }
 
+// The panel's refresh period (s), 0 when unknown (S2NFG's too: device.c)
+double framegen_refresh_s(void) {
+    const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetPrimaryDisplay());
+    return m && m->refresh_rate > 1 ? 1.0 / m->refresh_rate : 0;
+}
+
 static int env_int(const char *name, int def) {
     const char *e = getenv(name);
     return e && *e ? atoi(e) : def;
 }
-static bool fg_on(void) { return env_int("LARECOMP_LSFG", g_settings.lsfg ? 1 : 0) != 0; }
+static bool fg_on(void) { return env_int("LARECOMP_LSFG", g_settings.lsfg && g_settings.fg_engine == FG_LSFG) != 0 && !vk_nfg_on(); }
 
 #ifndef TOTK_LSFG
 int vk_fg_frame(TexBackend *b, double *hold, TexBackend *gen[3]) {
@@ -228,10 +235,7 @@ static bool rebuild(VkExtent2D e, int flow) {
 }
 
 // The panel's refresh period (s), 0 when unknown
-static double refresh_s(void) {
-    const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetPrimaryDisplay());
-    return m && m->refresh_rate > 1 ? 1.0 / m->refresh_rate : 0;
-}
+static double refresh_s(void) { return framegen_refresh_s(); }
 
 // The game's image b about to be shown: the generated frames before it (gen, at most 3; their count returned) and how
 // long each image of this game frame should stay (*hold, s). The work is recorded into the frame's command buffer.

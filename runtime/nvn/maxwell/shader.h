@@ -52,7 +52,14 @@ typedef struct {
     bool gmem_linear_lookup;  // Qualcomm compute: cached linear GMap lookup avoids its compiler's binary-search failure
     bool early_z;             // fragment: the NVN control section's early-Z-force flag (+0x718; in the padding: older
                               // keys hash as before)
+    uint8_t perf;             // MW_PERF_*: translator switches from MHGU's gu-native (1df350c1; in the padding too: 0
+                              // hashes as before)
 } ShaderKey;
+// ShaderKey.perf (gu-native, khorne-hub, 1df350c1 - measured on a Mali-G57: the main pass 18% faster with all three):
+// NMINMAX fmin / fmax / saturate as GLSL.std.450 NMin / NMax / NClamp (one instruction each, NaN rules kept); IPA a
+// varying the shader multiplies by w and then by 1 / w read as it is; VSTRIM the vertex outputs the fragment shader
+// doesn't read become plain variables (maxwell_trim_outputs; the renderer calls it).
+enum { MW_PERF_NMINMAX = 1, MW_PERF_IPA = 2, MW_PERF_VSTRIM = 4 };
 
 typedef struct {
     uint32_t handle_offset;  // byte offset of the texture handle in the bound texture cbuf
@@ -95,7 +102,7 @@ typedef struct {
 #define GMAP_BUFFER_INDEX 20
 #define GFAST_BUFFER_INDEX 21
 #define GMAP_MAX 48  // ranges in the table (GMap { uvec4 gmap[GMAP_MAX + 1]; }: [i] = addr lo, addr hi, size, word offset;
-                     // [GMAP_MAX].x = count). 48: a draw's own ranges and the 32 learned ones (vulkan/exec.c gres_learn)
+                     // [GMAP_MAX].x = count). 48: a draw's own ranges and the 40 learned ones (vulkan/exec.c gres_learn)
                      // - at 16 they overflowed after loads, and the draw fell back to the CPU copying it all (BOTW #89)
 extern uint64_t maxwell_gmem_base, maxwell_gmem_size;
 // (GLSL) every stage's global memory through the GMap table, not only compute: set by a backend that can't wrap the
@@ -151,9 +158,20 @@ extern bool maxwell_native_half;
 // the cbuf (index + 1, 0: none), .y its first row there, .z how many. The runtime binds such a buffer in place and
 // copies only the rows the game rewrites between draws (vulkan/exec.c cbwin_bind).
 extern bool maxwell_cb_window;
+
+// (GLSL, Mali r49p1) a shader that keeps its state machine emitted with an if / else chain instead of
+// `switch (pc)` and (maxwell_state_split) its very long straight-line cases split into synthetic states: Arm's
+// compiler never returned from a few 100 KB state-machine shaders of TOTK's heat scenes (issue #193)
+extern bool maxwell_state_ifchain;
+extern bool maxwell_state_split;
+extern bool maxwell_iadd32_plain;  // (PR #215 review: r49 gate for the plain IADD32I, was every GPU)
 // (GLSL) an indexed read of cbuf 1 - a jump table's, `idx << 2`, whose row is `>> 4` - with a zero the shader compiler
 // can't see added to its offset. Arm erratum 3787671 (Mali r42p0-r47p0): `(x << c0) >> c1` with literal c1 > c0 is wrong.
 extern bool maxwell_cb1_opaque;
+// A vertex position with a NaN or an infinity in it moved out of the view before it is drawn (Arm's drivers draw such
+// triangles stretched or black the screen: yassinsolim's cod4-recomp 540686d6, MW2_FINITE_POSITION, Mali-G610).
+// An integer test on the bits, which no fast-math rule folds away. exec.c finite_position: Mali only.
+extern bool maxwell_finite_position;
 #define CBPATCH_BUFFER_INDEX 23
 // (GLSL) fmin / fmax / saturate as GLSL min / max / clamp: the GPU returns the non-NaN operand and saturates NaN to 0
 // (Adreno, as D3D requires) - what the NaN-testing helpers do. Set by the Android backend.
@@ -169,6 +187,8 @@ extern const uint8_t *maxwell_dbg_vs;
 
 // code: shader binary (with the 0x50-byte SPH header for graphics stages)
 ShaderInfo *maxwell_translate(const uint8_t *code, size_t max_size, int stage, const ShaderKey *key);
+// (MW_PERF_VSTRIM) A GLSL vertex shader's outputs not in keep (its fragment shader's attr_mask) become plain variables.
+void maxwell_trim_outputs(ShaderInfo *vs, uint32_t keep);
 // Constants immediately following code, with their actual readable byte count (zero disables table inspection).
 ShaderInfo *maxwell_translate_bounded(const uint8_t *code, size_t max_size, size_t const_size, int stage, const ShaderKey *key);
 void maxwell_free(ShaderInfo *s);

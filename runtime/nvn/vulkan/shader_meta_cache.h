@@ -23,7 +23,7 @@
 #define MW_META_VERSION 1u  // the file layout
 // Bump when exec.c derives the stored per-program values differently (vs_uses_vid, fs_gather), or the translator
 // reads something new that the key doesn't cover; the build id (translate.c, shader.h, this file, shaders.c) covers the rest.
-#define MW_META_LOGIC   1u
+#define MW_META_LOGIC   2u  // (2: PR #215 review - plain IADD32I behind its own r49 flag, ifchain only large shaders)
 
 // A new ShaderKey / ShaderInfo / ShaderTexture field must be hashed (key) or stored (file) below first.
 _Static_assert(sizeof(bool) == 1 && sizeof(ShaderKey) == 52, "ShaderKey changed: update mw_stage_key");
@@ -62,6 +62,11 @@ enum {
     MW_TF_GMEM_CHUNKS     = 1u << 15,  // (the heap in blocks: maxwell_gmem_chunk_shift in bits 16-20)
     MW_TF_GMEM_BDA_COMPUTE = 1u << 21, // (maxwell_gmem_bda_compute: the imported heap, Mali)
     MW_TF_CB1_OPAQUE      = 1u << 22,  // (maxwell_cb1_opaque: Mali r42-r47)
+    MW_TF_FINITE_POS      = 1u << 23,  // (maxwell_finite_position: Mali)
+    MW_TF_GMEM_BDA_SAFE   = 1u << 24,  // (BDA scalar GWord + uaddCarry + dynamic gheap_.limit; invalidates old BDA cache)
+    MW_TF_STATE_IFCHAIN   = 1u << 25,  // (maxwell_state_ifchain: Arm r49 state machines as if / else chains)
+    MW_TF_STATE_SPLIT     = 1u << 26,  // (maxwell_state_split: split very long straight-line state cases)
+    MW_TF_IADD32_PLAIN     = 1u << 27,  // (maxwell_iadd32_plain: IADD32I without carry as a 32-bit add, r49p1 only)
 };
 enum {
     MW_TE_NO_VS_SNAP        = 1u << 0,

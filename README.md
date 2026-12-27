@@ -43,6 +43,11 @@ Android only (arm64, Vulkan). Windows, Linux or macOS may be used as development
   voices. Water, the sea of clouds, and the grass and lighting (no more black squares) match the Switch. The world
   steps by real time, so frames above 16.7 ms never slow the game down. Character voices, music and ambience reach the
   mix. With Qualcomm's own driver it plays too, more slowly.
+- On a Mali GPU, use [MaliSX2 0.7.0](https://github.com/bmdhacks/malisx2/releases/tag/v0.7.0): download
+  `malisx2-0.7.0-7ff78affed.zip` and pick it with Install a driver (don't unzip it). On a Mali-G68 (Redmi Note 12 Pro+) it ran
+  the Great Sky Island 13% faster than the phone's own driver and MaliSX2 0.6.2, with the right picture. It supports the
+  Mali-G31/G51/G52/G76, G57/G68/G77/G78, G310/G510/G610/G710, G615/G715 and G620/G720; only the G68 has been tested
+  with TOTKDroid.
 - Frame rate: Video > Frame rate has 30, Auto (prefers 60, cutscenes held at 30) and 60. The game's own dynamic
   resolution is off; the scene is 1600x896, scaled to the output (FSR 1, GSR, SMAA / FXAA).
 - Video > Aspect ratio > Unlocked: the world and the menus fill a wide screen (the HUD stays in the middle 16:9).

@@ -19,6 +19,18 @@ static void put(Bits *b, int pos, int n, uint32_t v) {  // bits [pos, pos + n), 
         if (v >> i & 1) b->w[pos >> 6] |= 1ull << (pos & 63);
 }
 
+// Five BC1 texels have 10 index bits. They form one ASTC trit group for RGB,
+// or two complete groups when each texel also has an alpha weight.
+typedef struct {
+    uint8_t rgb[1024], last_rgb[4], last_rgba[4];
+    uint16_t rgba[1024];
+} WeightCodes;
+static WeightCodes g_weights[2];  // indexed by whether the endpoints were swapped
+
+static unsigned trit_index(const uint8_t *w) {
+    return w[0] + 3u * w[1] + 9u * w[2] + 27u * w[3] + 81u * w[4];
+}
+
 // The 8-bit code of five trits: the smallest T that the spec's decoding maps to them (C.2.12), so that a short last
 // group's missing high bits are zero
 static uint8_t g_trit_code[243];
@@ -39,6 +51,25 @@ static void trits_init(void) {
         else t[2] = C >> 4 & 1, t[1] = C >> 2 & 3, t[0] = (C >> 1 & 1) << 1 | (C & 1 & ~(C >> 1) & 1);
         int i = t[0] + 3 * t[1] + 9 * t[2] + 27 * t[3] + 81 * t[4];
         if (!seen[i]) seen[i] = 1, g_trit_code[i] = (uint8_t)T;
+    }
+    const uint8_t rgb[2][4] = {{0, 2, 1, 0}, {2, 0, 1, 0}};
+    for (unsigned swap = 0; swap < 2; swap++) {
+        WeightCodes *table = &g_weights[swap];
+        for (unsigned k = 0; k < 4; k++) {
+            unsigned alpha = k == 3 ? 0 : 2;
+            table->last_rgb[k] = g_trit_code[rgb[swap][k]] & 3;
+            table->last_rgba[k] = g_trit_code[rgb[swap][k] + 3 * alpha] & 15;
+        }
+        for (unsigned group = 0; group < 1024; group++) {
+            uint8_t color[5], both[10];
+            for (unsigned t = 0; t < 5; t++) {
+                unsigned k = (group >> (2 * t)) & 3;
+                color[t] = both[2 * t] = rgb[swap][k];
+                both[2 * t + 1] = k == 3 ? 0 : 2;
+            }
+            table->rgb[group] = g_trit_code[trit_index(color)];
+            table->rgba[group] = (uint16_t)(g_trit_code[trit_index(both)] | (unsigned)g_trit_code[trit_index(both + 5)] << 8);
+        }
     }
 }
 static pthread_once_t g_trits_once = PTHREAD_ONCE_INIT;
@@ -165,21 +196,9 @@ static void one_fast(const uint8_t *in, uint8_t *out) {
         const int *a = swap ? q1 : q0, *z = swap ? q0 : q1;
         uint64_t ep = (uint64_t)a[0] | (uint64_t)z[0] << 7 | (uint64_t)a[1] << 14 | (uint64_t)z[1] << 21 |
                       (uint64_t)a[2] << 28 | (uint64_t)z[2] << 35 | 127ull << 49;
-        static const uint8_t map3[3] = {0, 2, 1};
-        int clear_q = u0 <= u1 ? 0 : 2;
-        uint8_t w[32];
-        for (int i = 0; i < 16; i++) {
-            int k = idx >> 2 * i & 3;
-            int q = k == 3 ? clear_q : map3[k];
-            w[2 * i] = (uint8_t)(swap ? 2 - q : q);
-            w[2 * i + 1] = k == 3 ? 0 : 2;
-        }
-        uint64_t seq = 0;
-        for (int g = 0; g < 30; g += 5) {
-            int t = w[g] + 3 * (w[g + 1] + 3 * (w[g + 2] + 3 * (w[g + 3] + 3 * w[g + 4])));
-            seq |= (uint64_t)g_trit_code[t] << (g / 5 * 8);
-        }
-        seq |= (uint64_t)(g_trit_code[w[30] + 3 * w[31]] & 15) << 48;
+        const WeightCodes *t = &g_weights[swap];
+        uint64_t seq = t->rgba[idx & 1023] | (uint64_t)t->rgba[(idx >> 10) & 1023] << 16 |
+                       (uint64_t)t->rgba[(idx >> 20) & 1023] << 32 | (uint64_t)t->last_rgba[idx >> 30] << 48;
         uint64_t lo = 0x451u | 12u << 13 | ep << 17;
         uint64_t hi = ep >> 47 | 3ull << 10 | rbit64(seq);
         memcpy(out, &lo, 8);
@@ -197,19 +216,9 @@ static void one_fast(const uint8_t *in, uint8_t *out) {
         uint32_t q = lo | hi;
         seq = swap ? (uint32_t)~q : q;
     } else {
-        // index -> weight 0, 2, 1 (trits), 5 to a group of 8 bits, the last (one weight) in 2
-        static const uint8_t map3[4] = {0, 2, 1, 0};
-        uint8_t w[16];
-        for (int i = 0; i < 16; i++) {
-            int q = map3[idx >> 2 * i & 3];
-            w[i] = (uint8_t)(swap ? 2 - q : q);
-        }
-        seq = 0;
-        for (int g = 0; g < 15; g += 5) {
-            int t = w[g] + 3 * (w[g + 1] + 3 * (w[g + 2] + 3 * (w[g + 3] + 3 * w[g + 4])));
-            seq |= (uint64_t)g_trit_code[t] << (g / 5 * 8);
-        }
-        seq |= (uint64_t)(g_trit_code[w[15]] & 3) << 24;
+        const WeightCodes *t = &g_weights[swap];
+        seq = t->rgb[idx & 1023] | (uint32_t)t->rgb[(idx >> 10) & 1023] << 8 |
+              (uint32_t)t->rgb[(idx >> 20) & 1023] << 16 | (uint32_t)t->last_rgb[idx >> 30] << 24;
     }
     uint64_t lo = (four ? 0x42u : 0x51u) | 8u << 13 | ep << 17;
     uint64_t hi = ep >> 47 | rbit64(seq);

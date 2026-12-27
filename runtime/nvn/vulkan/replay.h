@@ -298,21 +298,27 @@ static inline void rpCmdCopyImageToBuffer(VkCommandBuffer cb, VkImage img, VkIma
     __builtin_memcpy(&p[4], c, sizeof *c);
     rp_publish(n);
 }
-// (vkCmdPipelineBarrier2 with one memory barrier)
-static inline void rpMemBarrier(VkCommandBuffer cb, VkPipelineStageFlags2 ss, VkAccessFlags2 sa, VkPipelineStageFlags2 ds,
-                                VkAccessFlags2 da) {
+// (vkCmdPipelineBarrier2 with one memory barrier; rpMemBarrierFlags: with dependency flags - BY_REGION inside a render
+// pass, as its self-dependency has)
+static inline void rpMemBarrierFlags(VkCommandBuffer cb, VkPipelineStageFlags2 ss, VkAccessFlags2 sa, VkPipelineStageFlags2 ds,
+                                     VkAccessFlags2 da, VkDependencyFlags flags) {
     if (!rp_on) {
         VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = ss, .srcAccessMask = sa,
                                .dstStageMask = ds, .dstAccessMask = da};
-        VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+        VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .dependencyFlags = flags, .memoryBarrierCount = 1,
+                               .pMemoryBarriers = &mb};
         vkCmdPipelineBarrier2(cb, &di);
         return;
     }
     uint64_t *p = rp_reserve(6, cb);
-    p[0] = RP_HDR(RP_MEM_BARRIER, 6, 0, 0);
+    p[0] = RP_HDR(RP_MEM_BARRIER, 6, flags, 0);
     p[2] = ss, p[3] = sa, p[4] = ds, p[5] = da;
     rp_publish(6);
     rp_commit();
+}
+static inline void rpMemBarrier(VkCommandBuffer cb, VkPipelineStageFlags2 ss, VkAccessFlags2 sa, VkPipelineStageFlags2 ds,
+                                VkAccessFlags2 da) {
+    rpMemBarrierFlags(cb, ss, sa, ds, da, 0);
 }
 #define RP_SZW(t) ((uint32_t)((sizeof(t) + 7) / 8))
 // (header aux: color attachments | depth << 8 | stencil << 9; the structures copied, their pointers set again by the replay)
@@ -340,13 +346,15 @@ static inline bool rpCmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo
 #define rpCmdEndRendering vkCmdEndRendering
 #define rpCmdDispatch vkCmdDispatch
 #define rpCmdCopyImageToBuffer(cb, img, layout, buf, c) vkCmdCopyImageToBuffer(cb, img, layout, buf, 1, c)
-static inline void rpMemBarrier(VkCommandBuffer cb, VkPipelineStageFlags2 ss, VkAccessFlags2 sa, VkPipelineStageFlags2 ds,
-                                VkAccessFlags2 da) {
+static inline void rpMemBarrierFlags(VkCommandBuffer cb, VkPipelineStageFlags2 ss, VkAccessFlags2 sa, VkPipelineStageFlags2 ds,
+                                     VkAccessFlags2 da, VkDependencyFlags flags) {
     VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = ss, .srcAccessMask = sa,
                            .dstStageMask = ds, .dstAccessMask = da};
-    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .dependencyFlags = flags, .memoryBarrierCount = 1,
+                           .pMemoryBarriers = &mb};
     vkCmdPipelineBarrier2(cb, &di);
 }
+#define rpMemBarrier(cb, ss, sa, ds, da) rpMemBarrierFlags(cb, ss, sa, ds, da, 0)
 #define rpFullBarrier vk_full_barrier
 static inline bool vk_rp_installed(void) { return false; }
 static inline void vk_rp_latch(bool want) { (void)want; }

@@ -23,7 +23,35 @@ static uint64_t rnd(void) {  // splitmix64
     return z ^ (z >> 31);
 }
 
+// Exercise every 10-bit lookup index in each weight group and all four tail indices.
+// The endpoint pairs cover increasing, decreasing and equal endpoint channel sums.
+static int check_three_colour_groups(void) {
+    const uint16_t endpoints[][2] = {{0, 0xffff}, {0x07ff, 0xf800}, {0x7bef, 0x7bef}};
+    for (size_t e = 0; e < sizeof endpoints / sizeof endpoints[0]; e++) {
+        uint16_t c0 = endpoints[e][0], c1 = endpoints[e][1];
+        uint8_t bc[8] = {(uint8_t)c0, (uint8_t)(c0 >> 8), (uint8_t)c1, (uint8_t)(c1 >> 8)};
+        for (unsigned shift = 0; shift < 30; shift += 10) {
+            for (unsigned group = 0; group < 1024; group++) {
+                for (unsigned tail = 0; tail < 4; tail++) {
+                    uint32_t indices = (uint32_t)group << shift | (uint32_t)tail << 30;
+                    for (unsigned b = 0; b < 4; b++) bc[4 + b] = (uint8_t)(indices >> (8 * b));
+                    uint8_t actual[16], expected[16];
+                    bc1_to_astc(bc, actual, 1);
+                    bc1_to_astc_ref(bc, expected, 1);
+                    if (memcmp(actual, expected, sizeof actual)) {
+                        fprintf(stderr, "Three-colour weight mismatch: %04x/%04x, shift %u, group %u, tail %u\n",
+                                (unsigned)c0, (unsigned)c1, shift, group, tail);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (check_three_colour_groups()) return 1;
     long n = argc > 1 ? atol(argv[1]) : 1000000;
     const char *kind[3] = {"4 colours", "3 colours", "3 colours + transparent"};
     int worst[2][3] = {{0}}, alpha_bad[2][3] = {{0}}, illegal = 0;
