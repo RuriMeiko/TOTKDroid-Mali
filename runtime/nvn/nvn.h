@@ -112,6 +112,9 @@ typedef struct {
     uint64_t callback, callback_data;
     bool recording;
     uint64_t guest;  // the guest NVNcommandBuffer*
+    // nvnCommandBufferSetCopyRowStride / SetCopyImageStride: this command buffer's (0: tightly packed), baked into each
+    // buffer <-> texture copy it records (cmdbuf.c), as NVN does - not a state the replay carries from list to list
+    uint64_t copy_row_stride, copy_image_stride;
 } NvnCmdBuf;
 
 // One recorded command: header, the call's integer and float arguments, then copied data.

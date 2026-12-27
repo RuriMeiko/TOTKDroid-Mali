@@ -1,8 +1,9 @@
 // User settings (totkrecompandroid.ini next to the executable's working directory), edited from the in-game menu.
 #pragma once
-// the performance overlay's items (Settings.overlay_items, ui/perf_overlay.mm)
+// the performance overlay's items (Settings.overlay_items, ui/perf_overlay.mm). OVERLAY_LOW1 (the 1% low) is off by
+// default: outside OVERLAY_ALL, so a saved overlay_items = 63 keeps it off too
 enum { OVERLAY_FPS = 1, OVERLAY_THROTTLE = 2, OVERLAY_GPU = 4, OVERLAY_CPU = 8, OVERLAY_BATTERY = 16, OVERLAY_MEMORY = 32,
-       OVERLAY_ALL = 63 };
+       OVERLAY_ALL = 63, OVERLAY_LOW1 = 64 };
 #include <stdbool.h>
 
 enum { ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1, ASPECT_STRETCH = 2 };
@@ -10,12 +11,17 @@ enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9, RES_Q75 = 10, RES_Q25
 // (11 was 67% of the display: larecomp.ini "67%" now loads as RES_Q75)
 enum { OUT_AUTO = -1 };  // (Settings.out_lines)
 enum { UPSCALE_BILINEAR = 0, UPSCALE_METALFX = 1 /* macOS */, UPSCALE_FSR1 = 2 /* AMD FSR 1 */,
-       UPSCALE_SGSR1 = 3 /* Vulkan: Snapdragon Game Super Resolution 1 */ };
+       UPSCALE_SGSR1 = 3 /* Vulkan: Snapdragon Game Super Resolution 1 */,
+       UPSCALE_S2NSR = 4 /* Android: Swap2 Neural Super Resolution, on a Snapdragon's NPU */ };
 #ifdef __APPLE__
 #define UPSCALE_SHARP UPSCALE_METALFX  // each OS's non-bilinear upscaler (the default)
 #else
 #define UPSCALE_SHARP UPSCALE_FSR1
 #endif
+// Settings.scale_filter: how the GPU resizes the final image to the window (nvn/vulkan/exec.c vk_present_draw). The
+// values are stable (the ini keeps their names: settings.c); bilinear, 0, is what the present always did.
+enum { SCALE_FILTER_BILINEAR = 0, SCALE_FILTER_NEAREST = 1, SCALE_FILTER_BICUBIC = 2, SCALE_FILTER_FSR1 = 3 };
+enum { FG_LSFG = 0, FG_S2NFG = 1 };  // Settings.fg_engine: who makes the frames (vulkan/lsfg; vulkan/s2nfg.c)
 enum { AA_OFF = 0, AA_SMAA = 1, AA_FXAA = 2 };
 // System language served to the game (runtime/services/am.c GetDesiredLanguage, services/hid_set.c GetLanguageCode):
 // the game picks its text language from it, as it would from the Switch's own system setting. LANG_AUTO follows the
@@ -33,6 +39,10 @@ typedef struct {
     int out_lines;       // Output resolution: the final image (scene + HUD) at most this many lines, scaled up to the
                          // screen at the end (0: the screen's own; 1080 / 900 / 720; OUT_AUTO: 1080 on taller
                          // screens, Android's default) - nvn/output_scale.c
+    bool out_display;    // Android: Output resolution's image scaled up to the screen by the display (the window images
+                         // at its size, the compositor scaling them) instead of the GPU's last pass - nvn/vulkan/device.c
+    int scale_filter;    // SCALE_FILTER_*: the GPU's resize of the final image to the window when it is smaller (not with
+                         // out_display, where the display scales it; not the 3D scene's upscale: upscaler)
     int antialias;       // AA_*: anti-aliasing of the game image before it is scaled to the window
     float volume;        // master volume, 1 = 100%
     bool reverb;         // room reverb effect
@@ -42,6 +52,7 @@ typedef struct {
     // game frame (2-4), the motion estimation's resolution (0 the game's own, or 25-100 %)
     bool lsfg;
     int lsfg_mult, lsfg_flow;
+    int fg_engine;       // FG_*: lsfg turns either on; S2NFG always shows 2 frames for one of the game's (vulkan/s2nfg.c)
     bool motion;          // the phone's (or a controller's) gyroscope as the controller's motion sensor (hle/motion.c)
     int rumble;           // the game's vibration, % strength (0 off) on the controller, or the phone without one (hle/input.c)
     int shadow_res;       // the game's shadow map size: 0 its own, 288, 256 (native.c fix_shadow_size)
@@ -55,8 +66,11 @@ typedef struct {
     bool motion_flat;     // the phone's sensors as the Switch's screen in handheld mode, not a flat controller (hle/motion.c)
 #ifdef __ANDROID__
     bool touch_controls;  // on-screen controls while no controller is connected (ui/touch_controls.mm)
-    int overlay_style;    // Show FPS's overlay (ui/perf_overlay.mm): 0 full, 1 compact (one line); a double tap switches
+    int overlay_style;    // Show FPS's overlay (ui/perf_overlay.mm): 0 full, 1 compact (one line), 2 the frame rate alone;
+                          // a double tap switches
     int overlay_scale, overlay_opacity;  // its size and opacity, % (40..150, 20..100): Swap2-Native's
+    int overlay_bg;       // its background's opacity, % (0..100: 0 the text alone, outlined), under overlay_opacity
+    bool overlay_fps_color;  // the frame rate green / yellow / red against the frame rate aimed at (perf_overlay.mm)
     int overlay_items;    // OVERLAY_* bits: what it shows (all by default)
     float overlay_pos[2]; // its top left, a share of the screen, dragged there with a finger (negative: the corner)
     int fps_mode;         // 0 Auto, 1 30 fps, 2 60 fps, 3 20 fps, 4 40/45 fps (display dependent), 5 unlocked (TOTK on
@@ -114,6 +128,13 @@ typedef struct {
     bool autoplay;       // the start screen plays by itself after a short countdown once the game is set up (a touch or
                          // a key during it stays on the start screen; ui/launcher.mm)
     char mods_off[512];  // game mods turned off (runtime/mods.c: their folder names, separated by '|')
+    // co-op (the menu's Multiplayer page, ui/coop_menu.mm): the page's rooms show while it is on; the nickname others see;
+    // the last address joined; the port and name of a room this phone hosts
+    bool coop_enabled;
+    char coop_name[24];   // (COOP_NAME_LEN)
+    char coop_addr[160];
+    int coop_port;
+    char coop_room[24];
 } Settings;
 
 extern Settings g_settings;

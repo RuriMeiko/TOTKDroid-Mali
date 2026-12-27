@@ -217,13 +217,14 @@ VkShaderModule vk_compile_glsl(const char *src, int stage, const char *name) {
 enum { OP_TYPE_IMAGE = 25, OP_TYPE_SAMPLER = 26, OP_TYPE_SAMPLED_IMAGE = 27, OP_TYPE_ARRAY = 28, OP_TYPE_RUNTIME_ARRAY = 29,
        OP_TYPE_STRUCT = 30, OP_TYPE_POINTER = 32, OP_VARIABLE = 59, OP_DECORATE = 71 };
 enum { DEC_BLOCK = 2, DEC_BUFFER_BLOCK = 3, DEC_BINDING = 33, DEC_SET = 34 };
+enum { DIM_SUBPASS_DATA = 6 };  // (OpTypeImage's Dim: subpassInput, LARECOMP_FEEDBACK_INPUT_ATT)
 enum { SC_UNIFORM_CONSTANT = 0, SC_UNIFORM = 2, SC_STORAGE_BUFFER = 12 };
 
 int vk_reflect(const uint32_t *spv, size_t n, VkBindingInfo *out, int max) {
     if (n < 5 || spv[0] != 0x07230203) return 0;
     uint32_t bound = spv[3];
     int32_t *binding = malloc(bound * sizeof *binding), *set = malloc(bound * sizeof *set);
-    uint8_t *flags = calloc(bound, 1);    // 1 Block, 2 BufferBlock
+    uint8_t *flags = calloc(bound, 1);    // 1 Block, 2 BufferBlock, 4 image with Dim SubpassData
     uint32_t *op = calloc(bound, sizeof *op), *ref = calloc(bound, sizeof *ref), *sc = calloc(bound, sizeof *sc);
     for (uint32_t i = 0; i < bound; i++) binding[i] = set[i] = -1;
     for (size_t i = 5; i < n;) {
@@ -237,6 +238,7 @@ int vk_reflect(const uint32_t *spv, size_t n, VkBindingInfo *out, int max) {
             else if (w[2] == DEC_BUFFER_BLOCK) flags[w[1]] |= 2;
         } else if ((o == OP_TYPE_IMAGE || o == OP_TYPE_SAMPLER || o == OP_TYPE_SAMPLED_IMAGE || o == OP_TYPE_STRUCT) && wc >= 2 && w[1] < bound) {
             op[w[1]] = o;
+            if (o == OP_TYPE_IMAGE && wc >= 4 && w[3] == DIM_SUBPASS_DATA) flags[w[1]] |= 4;  // (subpassInput: an input attachment)
         } else if ((o == OP_TYPE_ARRAY || o == OP_TYPE_RUNTIME_ARRAY) && wc >= 3 && w[1] < bound) {
             op[w[1]] = o;
             ref[w[1]] = w[2];
@@ -259,7 +261,7 @@ int vk_reflect(const uint32_t *spv, size_t n, VkBindingInfo *out, int max) {
         VkDescriptorType dt;
         if (t >= bound) continue;
         if (op[t] == OP_TYPE_SAMPLED_IMAGE) dt = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        else if (op[t] == OP_TYPE_IMAGE) dt = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        else if (op[t] == OP_TYPE_IMAGE) dt = (flags[t] & 4) ? VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
         else if (op[t] == OP_TYPE_SAMPLER) dt = VK_DESCRIPTOR_TYPE_SAMPLER;
         else if (op[t] == OP_TYPE_STRUCT && (sc[id] == SC_STORAGE_BUFFER || (flags[t] & 2))) dt = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         else if (op[t] == OP_TYPE_STRUCT && sc[id] == SC_UNIFORM) dt = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -274,7 +276,11 @@ VkDescriptorSetLayout vk_set_layout(const VkBindingInfo *b, int n, uint32_t set,
     VkDescriptorSetLayoutBinding lb[96];
     uint32_t k = 0;
     for (int i = 0; i < n && k < 96; i++)
-        if (b[i].set == set) lb[k++] = (VkDescriptorSetLayoutBinding){b[i].binding, b[i].type, 1, stages, NULL};
+        if (b[i].set == set) {
+            // (an input attachment is read by fragment shaders only)
+            VkShaderStageFlags sf = b[i].type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ? VK_SHADER_STAGE_FRAGMENT_BIT : stages;
+            lb[k++] = (VkDescriptorSetLayoutBinding){b[i].binding, b[i].type, 1, sf, NULL};
+        }
     VkDescriptorSetLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = k, .pBindings = lb};
     VkDescriptorSetLayout l;
     VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &ci, NULL, &l));
@@ -367,6 +373,38 @@ static const char *builtin_src(const char *name, int *stage) {
                "layout(location = 0) in vec2 uv;\n"
                "layout(location = 0) out vec4 o;\n"
                "void main() { o = texture(t, uv); }\n";
+    }
+    // Settings > Video > "Scaling filter: Bicubic" (exec.c vk_present_draw, only when the final image is scaled up):
+    // Catmull-Rom (B = 0, C = 0.5) over the 4x4 texels around uv, in 9 bilinear reads - each pair of middle texels
+    // shares one read placed by their weights, so the sampler blends them (Sigg & Hadwiger, GPU Gems 2 ch. 20; written
+    // from the formula). Its negative lobes overshoot at hard edges (a light rim around the HUD's text): the result is
+    // kept inside the 2x2 texels around uv, so the edge stays steep and no halo is drawn.
+    if (!strcmp(name, "present_bicubic.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D t;\n"
+               "layout(location = 0) in vec2 uv;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "vec3 rd(float x, float y) { return texture(t, vec2(x, y)).rgb; }\n"
+               "void main() {\n"
+               "  vec2 size = vec2(textureSize(t, 0)), inv = 1.0 / size;\n"
+               "  vec2 p = uv * size - 0.5, c = floor(p), f = p - c;\n"
+               "  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n"
+               "  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n"
+               "  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n"
+               "  vec2 w3 = f * f * (-0.5 + 0.5 * f);\n"
+               "  vec2 w12 = w1 + w2;\n"  // (1 + f/2 - f^2/2: never 0)
+               "  vec2 a = (c - 0.5) * inv, m = (c + 0.5 + w2 / w12) * inv, b = (c + 2.5) * inv;\n"
+               "  vec3 r = (rd(a.x, a.y) * w0.x + rd(m.x, a.y) * w12.x + rd(b.x, a.y) * w3.x) * w0.y\n"
+               "         + (rd(a.x, m.y) * w0.x + rd(m.x, m.y) * w12.x + rd(b.x, m.y) * w3.x) * w12.y\n"
+               "         + (rd(a.x, b.y) * w0.x + rd(m.x, b.y) * w12.x + rd(b.x, b.y) * w3.x) * w3.y;\n"
+               "  ivec2 i = ivec2(c), hi = ivec2(size) - 1;\n"
+               "  vec3 t00 = texelFetch(t, clamp(i, ivec2(0), hi), 0).rgb;\n"
+               "  vec3 t10 = texelFetch(t, clamp(i + ivec2(1, 0), ivec2(0), hi), 0).rgb;\n"
+               "  vec3 t01 = texelFetch(t, clamp(i + ivec2(0, 1), ivec2(0), hi), 0).rgb;\n"
+               "  vec3 t11 = texelFetch(t, clamp(i + ivec2(1, 1), ivec2(0), hi), 0).rgb;\n"
+               "  o = vec4(clamp(r, min(min(t00, t10), min(t01, t11)), max(max(t00, t10), max(t01, t11))), 1.0);\n"
+               "}\n";
     }
     // ---- post passes before the present (Video tab "Anti-aliasing" / "Upscaler"): exec.c vk_present_draw.
     // Each draws a fullscreen triangle into an image the size of its output; push constants: two vec4.

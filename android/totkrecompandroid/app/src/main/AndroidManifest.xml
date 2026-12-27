@@ -10,8 +10,12 @@
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
     <uses-permission android:name="android.permission.VIBRATE" />
-    <!-- The start screen's banner: banner/banner.json and its picture from the repository's main (ui/launcher.mm) -->
+    <!-- The start screen's banner: banner/banner.json and its picture from the repository's main (ui/launcher.mm); co-op
+         rooms (UDP, only while the player hosts or joins one; a public STUN server is asked only when an invite code is
+         made) -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Co-op room discovery: receiving the hosts' UDP broadcast beacons (WifiManager.MulticastLock) -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- The game code build in the foreground with the screen off (BuildService) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
@@ -34,6 +38,10 @@
 
         <!-- SDL hints (SDL_ENV.*): landscape only (SDL would allow any orientation for a resizable window) -->
         <meta-data android:name="SDL_ENV.SDL_ORIENTATIONS" android:value="LandscapeLeft LandscapeRight" />
+
+        <!-- S2NSR / S2NFG on the NPU (S2nsrService): QNN's stub reaches the Hexagon DSP through the vendor's libcdsprpc.so,
+             which an app targeting Android 12 or later may load only when it names it here; not required -->
+        <uses-native-library android:name="libcdsprpc.so" android:required="false" />
 
         <!-- simpleperf over adb on release builds (CPU profiles: docs/las/ANDROID-PORT.md); nothing else changes -->
         <profileable android:shell="true" />
@@ -67,5 +75,11 @@
             android:name=".BuildService"
             android:foregroundServiceType="dataSync"
             android:exported="false" />
+        <!-- The NPU helper (libs2nsr.so, the only code that opens Qualcomm's QNN runtime) in a process of its own; bound
+             by S2nsr.setup only in a build with QNN on a phone with a supported NPU -->
+        <service
+            android:name=".S2nsrService"
+            android:exported="false"
+            android:process=":npu" />
     </application>
 </manifest>

@@ -40,6 +40,7 @@ Settings g_settings = {
     .overlay_pos = {-1, -1},
     .overlay_scale = 75,
     .overlay_opacity = 100,
+    .overlay_bg = 100,
     .overlay_items = OVERLAY_ALL,
     .touch_pos = {{-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1},
                   {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}},
@@ -81,6 +82,9 @@ Settings g_settings = {
                                 // 300 frames after each load. BOTW saw Link's legs sink with it: to check in TOTK's play)
     .out_lines = OUT_AUTO,      // (POCO F7 Ultra, 3200x1440, 1.8.2's Great Plateau: GPU 22.8 ms a frame at the screen's,
                                 // 18.6 at 1080 lines with a larger scene - the final image's passes over 2.2x the pixels)
+    .out_display = false,       // (the GPU, as before; the display - Note 12 Pro+, Mali-G68, 2026-12-11, medians: 720p 7.7 GPU /
+                                // 7.8 display fps, 540p 8.9 / 9.2, the menus' text visibly rougher - docs/MALI-DICAS-OUTROS-PORTS)
+    .scale_filter = SCALE_FILTER_BILINEAR,  // (the present's bilinear sampling, as it always was)
 #else
     .upscaler = UPSCALE_SHARP,  // (MetalFX on macOS, AMD FSR 1 on Windows)
 #endif
@@ -218,6 +222,8 @@ void settings_reset_defaults(void) {
     g_settings.res_mode = d->res_mode;
     g_settings.upscaler = d->upscaler;
     g_settings.out_lines = d->out_lines;
+    g_settings.out_display = d->out_display;
+    g_settings.scale_filter = d->scale_filter;
     g_settings.antialias = d->antialias;
     g_settings.volume = d->volume;
     g_settings.reverb = d->reverb;
@@ -226,6 +232,7 @@ void settings_reset_defaults(void) {
     g_settings.lsfg = d->lsfg;
     g_settings.lsfg_mult = d->lsfg_mult;
     g_settings.lsfg_flow = d->lsfg_flow;
+    g_settings.fg_engine = d->fg_engine;
     g_settings.motion = d->motion;
     g_settings.rumble = d->rumble;
     g_settings.shadow_res = d->shadow_res;
@@ -241,6 +248,8 @@ void settings_reset_defaults(void) {
     g_settings.overlay_style = d->overlay_style;
     g_settings.overlay_scale = d->overlay_scale;
     g_settings.overlay_opacity = d->overlay_opacity;
+    g_settings.overlay_bg = d->overlay_bg;
+    g_settings.overlay_fps_color = d->overlay_fps_color;
     g_settings.overlay_items = d->overlay_items;
     g_settings.fps_mode = d->fps_mode;
     g_settings.fps60_hysteresis = d->fps60_hysteresis;
@@ -283,6 +292,7 @@ void settings_load(void) {
         else if (!strcmp(key, "reverb")) g_settings.reverb = atoi(val) != 0;
         else if (!strcmp(key, "movie_audio")) g_settings.movie_audio = atoi(val) != 0;
         else if (!strcmp(key, "show_fps")) g_settings.show_fps = atoi(val) != 0;
+        else if (!strcmp(key, "frame_generation_engine")) g_settings.fg_engine = !strcmp(val, "s2nfg") ? FG_S2NFG : FG_LSFG;
         else if (!strcmp(key, "lsfg")) g_settings.lsfg = atoi(val) != 0;
         else if (!strcmp(key, "lsfg_mult")) g_settings.lsfg_mult = atoi(val) < 2 ? 2 : atoi(val) > 4 ? 4 : atoi(val);
         else if (!strcmp(key, "lsfg_flow")) g_settings.lsfg_flow = atoi(val) <= 0 ? 0 : atoi(val) < 25 ? 25 : atoi(val) > 100 ? 100 : atoi(val);
@@ -297,7 +307,9 @@ void settings_load(void) {
         else if (!strcmp(key, "motion_source")) g_settings.motion_source = atoi(val) >= 0 && atoi(val) <= 2 ? atoi(val) : 0;
         else if (!strcmp(key, "motion_flat")) g_settings.motion_flat = atoi(val) != 0;
 #ifdef __ANDROID__
-        else if (!strcmp(key, "overlay")) g_settings.overlay_style = !strcmp(val, "compact");
+        else if (!strcmp(key, "overlay")) g_settings.overlay_style = !strcmp(val, "compact") ? 1 : !strcmp(val, "fps") ? 2 : 0;
+        else if (!strcmp(key, "overlay_bg")) g_settings.overlay_bg = atoi(val);
+        else if (!strcmp(key, "overlay_fps_color")) g_settings.overlay_fps_color = atoi(val) != 0;
         else if (!strcmp(key, "overlay_scale")) g_settings.overlay_scale = atoi(val);
         else if (!strcmp(key, "overlay_opacity")) g_settings.overlay_opacity = atoi(val);
         else if (!strcmp(key, "overlay_items")) g_settings.overlay_items = atoi(val);
@@ -371,13 +383,20 @@ void settings_load(void) {
             g_settings.upscaler = !strcmp(val, "bilinear") ? UPSCALE_BILINEAR
 #ifndef __APPLE__
                                 : !strcmp(val, "sgsr1") ? UPSCALE_SGSR1
+#ifdef __ANDROID__
+                                : !strcmp(val, "s2nsr") ? UPSCALE_S2NSR
+#endif
 #endif
                                 : UPSCALE_SHARP;
         else if (!strcmp(key, "output")) {  // ("auto", "screen", or the final image's lines: 1080 / 900 / 720)
             int n = atoi(val);
-            g_settings.out_lines = !strcmp(val, "auto") ? OUT_AUTO : n == 1080 || n == 900 || n == 720 ? n : 0;
+            g_settings.out_lines = !strcmp(val, "auto") ? OUT_AUTO : n == 1080 || n == 900 || n == 720 || n == 540 ? n : 0;
             output_key = true;
         }
+        else if (!strcmp(key, "output_scaling")) g_settings.out_display = !strcmp(val, "display");  // ("gpu" / "display")
+        else if (!strcmp(key, "scaling_filter"))  // (absent or unknown: bilinear, the present's own before the setting)
+            g_settings.scale_filter = !strcmp(val, "nearest") ? SCALE_FILTER_NEAREST : !strcmp(val, "bicubic") ? SCALE_FILTER_BICUBIC
+                                    : !strcmp(val, "fsr1") ? SCALE_FILTER_FSR1 : SCALE_FILTER_BILINEAR;
         else if (!strcmp(key, "output_resolution") && !output_key) {  // (0.1.11 and before: "screen" was only the default,
             int n = atoi(val);                                         // written by every save - read as Auto now)
             g_settings.out_lines = n == 1080 || n == 900 || n == 720 ? n : g_defaults.out_lines;
@@ -392,6 +411,11 @@ void settings_load(void) {
         else if (!strcmp(key, "autoplay")) g_settings.autoplay = atoi(val) != 0;
         else if (!strcmp(key, "menu_tip_seen")) g_settings.menu_tip_seen = atoi(val) != 0, tip_key = true;
         else if (!strcmp(key, "mods_off")) snprintf(g_settings.mods_off, sizeof g_settings.mods_off, "%s", val);
+        else if (!strcmp(key, "coop_enabled")) g_settings.coop_enabled = atoi(val) != 0;
+        else if (!strcmp(key, "coop_name")) snprintf(g_settings.coop_name, sizeof g_settings.coop_name, "%s", val);
+        else if (!strcmp(key, "coop_addr")) snprintf(g_settings.coop_addr, sizeof g_settings.coop_addr, "%s", val);
+        else if (!strcmp(key, "coop_port")) g_settings.coop_port = atoi(val);
+        else if (!strcmp(key, "coop_room")) snprintf(g_settings.coop_room, sizeof g_settings.coop_room, "%s", val);
         else if (!strcmp(key, "aspect_asked")) g_settings.aspect_asked = atoi(val) != 0, aspect_key = true;
         else bind_settings_load(key, val);  // bind_pad_* / bind_key_*: runtime/hle/bindings.c
     }
@@ -415,6 +439,7 @@ void settings_save(void) {
     fprintf(f, "movie_audio = %d\n", g_settings.movie_audio);
     fprintf(f, "show_fps = %d\n", g_settings.show_fps);
     fprintf(f, "lsfg = %d\nlsfg_mult = %d\nlsfg_flow = %d\n", g_settings.lsfg, g_settings.lsfg_mult, g_settings.lsfg_flow);
+    fprintf(f, "frame_generation_engine = %s\n", g_settings.fg_engine == FG_S2NFG ? "s2nfg" : "lsfg");
     fprintf(f, "rumble = %d\n", g_settings.rumble);
     fprintf(f, "shadow_res = %d\n", g_settings.shadow_res);
     fprintf(f, "game_fxaa = %d\n", g_settings.game_fxaa);
@@ -426,8 +451,9 @@ void settings_save(void) {
             g_settings.motion_flat);
 #ifdef __ANDROID__
     fprintf(f, "overlay = %s\noverlay_scale = %d\noverlay_opacity = %d\noverlay_items = %d\n",
-            g_settings.overlay_style == 1 ? "compact" : "full", g_settings.overlay_scale, g_settings.overlay_opacity,
-            g_settings.overlay_items);
+            g_settings.overlay_style == 1 ? "compact" : g_settings.overlay_style == 2 ? "fps" : "full", g_settings.overlay_scale,
+            g_settings.overlay_opacity, g_settings.overlay_items);
+    fprintf(f, "overlay_bg = %d\noverlay_fps_color = %d\n", g_settings.overlay_bg, g_settings.overlay_fps_color ? 1 : 0);
     fprintf(f, "overlay_pos = %.4f,%.4f\n", g_settings.overlay_pos[0], g_settings.overlay_pos[1]);
 #endif
 #ifdef __ANDROID__
@@ -466,9 +492,16 @@ void settings_save(void) {
     fprintf(f, "\n");
 #endif
     fprintf(f, "upscaler = %s\n", g_settings.upscaler == UPSCALE_METALFX ? "metalfx" : g_settings.upscaler == UPSCALE_FSR1 ? "fsr1" :
-                                   g_settings.upscaler == UPSCALE_SGSR1 ? "sgsr1" : "bilinear");
+                                   g_settings.upscaler == UPSCALE_SGSR1 ? "sgsr1" :
+                                   g_settings.upscaler == UPSCALE_S2NSR ? "s2nsr" : "bilinear");
     if (g_settings.out_lines > 0) fprintf(f, "output = %d\n", g_settings.out_lines);
     else fprintf(f, "output = %s\n", g_settings.out_lines == OUT_AUTO ? "auto" : "screen");
+#ifdef __ANDROID__
+    fprintf(f, "output_scaling = %s\n", g_settings.out_display ? "display" : "gpu");
+    fprintf(f, "scaling_filter = %s\n", g_settings.scale_filter == SCALE_FILTER_NEAREST ? "nearest"
+                                        : g_settings.scale_filter == SCALE_FILTER_BICUBIC ? "bicubic"
+                                        : g_settings.scale_filter == SCALE_FILTER_FSR1 ? "fsr1" : "bilinear");
+#endif
     fprintf(f, "antialias = %s\n", g_settings.antialias == AA_SMAA ? "smaa" : g_settings.antialias == AA_FXAA ? "fxaa" : "off");
     if (g_settings.res_mode == RES_DYNAMIC) fprintf(f, "resolution = dynamic\n");
     else if (g_settings.res_mode == RES_Q75) fprintf(f, "resolution = 75%%\n");
@@ -482,6 +515,11 @@ void settings_save(void) {
     fprintf(f, "menu_tip_seen = %d\n", g_settings.menu_tip_seen);
     fprintf(f, "autoplay = %d\n", g_settings.autoplay);
     fprintf(f, "mods_off = %s\n", g_settings.mods_off);
+    fprintf(f, "coop_enabled = %d\n", g_settings.coop_enabled);
+    fprintf(f, "coop_name = %s\n", g_settings.coop_name);
+    fprintf(f, "coop_addr = %s\n", g_settings.coop_addr);
+    fprintf(f, "coop_port = %d\n", g_settings.coop_port);
+    fprintf(f, "coop_room = %s\n", g_settings.coop_room);
     bind_settings_save(f);
     fclose(f);
 }

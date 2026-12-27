@@ -386,8 +386,9 @@ done:
 }
 
 void vk_memfd_probe(void) {
-    extern bool vk_heap_file_asked(void);  // (and whenever the heap goes through the file: its memory types in the log)
-    if (!getenv("LARECOMP_MEMFD_PROBE") && !vk_heap_file_asked()) return;
+    // (only when asked for: with the setting on it also ran at every start, before the start screen - a driver that fails
+    // in here would leave the player no way to turn the setting off or to export the saves, #217 #219)
+    if (!getenv("LARECOMP_MEMFD_PROBE")) return;
     if (g_vk.mem_ahb) probe_ahb();
     if (!g_vk.mem_fd) { LOG("[memfd] no VK_KHR_external_memory_fd on this driver\n"); return; }
     VkPhysicalDeviceMemoryProperties mp;

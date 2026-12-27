@@ -255,6 +255,11 @@ static void lm_logger(Service *s, IpcReq *req, IpcResp *resp) {
         p += len;
     }
     if (n) LOG("[lm] %s\n", line);
+    // (the game can't find a file of its own data: never seen with a whole copy - a player's damaged files loaded for
+    // ever after a movie, 126 of these in the log and nothing that named the cause, #230)
+    static int told;
+    if (n && strstr(line, "NoFile") && !told++)
+        LOG("[fs] the game can't find some of its own files: check them (start screen, Settings > Files > Check for damaged files)\n");
 }
 
 SERVICE("lm", lm) {

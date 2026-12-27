@@ -9,7 +9,7 @@
     <string name="driver_install">Instalar um driver</string>
     <string name="driver_system">Usar o driver do sistema</string>
     <string name="driver_close">Fechar</string>
-    <string name="driver_error_intro">O driver de vídeo não conseguiu rodar o jogo. Um driver Turnip para a sua GPU (.zip) costuma resolver: toque em Instalar um driver.\n\nDetalhes:</string>
+    <string name="driver_error_intro">O driver de vídeo não conseguiu rodar o jogo. Um driver Turnip para a sua GPU (.zip), ou o MaliSX2 numa GPU Mali, costuma resolver: toque em Instalar um driver.\n\nDetalhes:</string>
     <string name="build_channel">Compilação do código do jogo</string>
     <string name="build_title">Compilando o código do jogo</string>
     <string name="build_text">O BOTWRecompAndroid continua compilando com a tela apagada. Deixe o celular carregando.</string>

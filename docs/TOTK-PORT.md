@@ -377,9 +377,10 @@ cutscene é leve) corria; acreditando em 1 com apresentações a 30, ia devagar.
 apresenta a 30, como no Switch:
 - **Detectar:** `LARECOMP_FNPROF` (agora com `LARECOMP_FNPROF_KEEP=1`: um arquivo por intervalo, as contagens de cada
   trecho por diferença) na abertura de um jogo novo achou ~50 funções que rodam uma vez por quadro só durante a
-  cutscene (nenhuma no título nem em 2 min de gameplay). Quatro, de três cadeias de chamada diferentes (`0x45c700`,
-  `0x2b23c7c`, `0x42c3bc`, `0xa5a188`; `0x44196c` é um `ret`), marcam o quadro na entrada (`rt_cutscene_tick`):
-  cutscene enquanto uma delas rodou nos últimos 200 ms. `LARECOMP_CUTSCENE_FPS30=0` desliga.
+  cutscene (nenhuma no título nem em 2 min de gameplay). Quatro (três desde 2026-12-22, ver abaixo), de três cadeias
+  de chamada diferentes (`0x45c700`, `0x2b23c7c`, `0x42c3bc`, `0xa5a188`; `0x44196c` é um `ret`), marcam o quadro na
+  entrada (`rt_cutscene_tick`): cutscene enquanto uma delas rodou nos últimos 200 ms. `LARECOMP_CUTSCENE_FPS30=0`
+  desliga.
 - **O jogo acredita em 2:** `main+0x2db238` (`mov w8, #0x3c`), onde todo caminho do controlador chega com a escolha em
   `w21` antes de gravá-la e passá-la à janela: `rt_interval_pick` a faz pelo menos 2 durante a cutscene.
 - **Apresenta a 30:** o limitador espera 2 vsyncs, e o 60 forçado não vale durante ela.
@@ -387,6 +388,23 @@ apresenta a 30, como no Switch:
   fps. Só a abertura foi vista; outras cutscenes ainda não.
 - O travamento depois da primeira cutscene (Link parado, a segunda não vem) acontece a 30 também: o jogo espera o
   jogador andar.
+
+**A marca 2 saiu (2026-12-22).** Com Taxa de quadros 60, o mundo aberto ficava preso em 30 (save `seed-100pct-1102`,
+Link parado na grama de Akkala). `LARECOMP_LOG_CUTSCENE=1`, com quem chama cada marca anotado:
+- Só a marca 2 (`0x42c3bc`) rodava ali: uma vez por quadro para cada um de 1 ou 2 objetos comuns, a faixa que o filtro
+  "1 ou 2 vezes por quadro" de 31/10 aceita (na caverna eram ~12). A cadeia de chamadas é a mesma na abertura e no
+  mundo (`0x421068` <- `0x2f175c`): não há como separar os dois casos por ela.
+- A marca 0 também roda sozinha, uma vez, quando um ator aparece (chamada de `0xe29db4`): cada uma segurava 200 ms.
+- Agora são três marcas (0, 1 e 3), e cada uma só vale depois de 3 apresentações seguidas com ela (tolera uma sem).
+- Medido no POCO (Turnip V37, Taxa de quadros 60, o resto no padrão), antes 30,0 nos dois saves:
+  - `seed-100pct-1102`: 60,0 fps, sem nenhuma ativação depois do carregamento. Com o celular quente, 52-58 (e 48-60 com
+    `LARECOMP_CUTSCENE_FPS30=0`: é o clock da CPU).
+  - `seed-100surf-1113` (o "evento" que nunca acabava): 60,0 fps; só a marca 2 rodava, 1 ou 2 vezes por quadro.
+  - A abertura de um jogo novo: 30,0 do começo ao fim do trecho visto (38 s; as marcas 0, 1 e 3 em todo quadro).
+  - A câmera por script do título: 30. Um filme (`Dm_OT_0015_PreRender.webm`, pelo Diário de viagem > Memórias): 30,0,
+    sem marca nenhuma (`rt_movie_frame`).
+  - Não vistas: outras cutscenes em tempo real. Uma em que só a marca 2 rodasse iria a 60.
+- Sobra: ~2 s a 30 quando o save termina de carregar (a marca 0 roda 57 quadros seguidos ali).
 
 `LARECOMP_LOG_FSSEEN=1` (cada fragment shader na primeira vez e quando volta depois de 3 s sem desenhar) achou a cadeia
 de profundidade de campo (`d076cb66...`, `27697787...`, `64d33b60...`, `1a0e22d6...`, `a6a2c498...`, `6c864c34...`)

@@ -23,7 +23,7 @@ try {
         & $adbPath @deviceArgs shell mkdir -p $deviceDir
         if ($LASTEXITCODE -ne 0) { throw 'Could not create the device test directory.' }
     }
-    foreach ($testName in @('test_kernel_affinity', 'test_nvn_lifetime', 'test_writeback_policy', 'test_buffer_copy')) {
+    foreach ($testName in @('test_kernel_affinity', 'test_nvn_lifetime', 'test_writeback_policy', 'test_buffer_copy', 'test_vk_divisor', 'test_texture_trace', 'test_vk_zero_binding', 'test_ubo_marks', 'test_snap_large')) {
         & $compilerPath --target=aarch64-linux-android30 -O1 -g -ffunction-sections -fdata-sections '-Wl,--gc-sections' -Wno-format -Iruntime -Iruntime/nvn -Iandroid/deps/out/include "tools/$testName.c" -o "android/out/$testName"
         if ($LASTEXITCODE -ne 0) { throw "Compilation failed: $testName" }
         if ($CompileOnly) { Write-Host "COMPILED: $testName"; continue }

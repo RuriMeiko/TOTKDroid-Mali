@@ -69,6 +69,7 @@ public class TOTKRecompAndroidActivity extends SDLActivity {
     // the start screen (runtime/ui/launcher.mm)
     private static native int nativeGameVersion(byte[] head);
     private static native void nativeImportLooking();  // (the picked folder is being searched: busy, and said so)
+    private static native void nativeImportListed(int files);  // (romfs/'s files listed so far)
     private static native String nativeImportBegin(String name, int version);
     private static native void nativeImportProgress(long done, long total);
     private static native void nativeImportDone(int result);
@@ -89,6 +90,9 @@ public class TOTKRecompAndroidActivity extends SDLActivity {
             REQ_DRIVER_RECOVER = 0x4c48, REQ_SAVE_IN = 0x4c49, REQ_SAVE_OUT = 0x4c4a, REQ_SAVE_IN_TREE = 0x4c4c, REQ_LSFG = 0x4c4e;
     private static native void nativeLsfgImported(int result, String detail);  // (0 imported, 1 cancelled, 2 failed)
     private static TOTKRecompAndroidActivity self;
+
+    // (vulkan/npu_client.c, by JNI) the NPU helper's process, started when S2NSR or S2NFG is first used
+    public void startNpuHelper() { S2nsr.start(this); }
 
     @Override
     protected String[] getLibraries() {
@@ -112,6 +116,7 @@ public class TOTKRecompAndroidActivity extends SDLActivity {
             if (getIntent() != null && SYSTEM_DRIVER.equals(getIntent().getAction())) dropCustomDriver();
             File driver = customDriver();
             setenv("LARECOMP_VK_DRIVER", driver != null ? driver.getAbsolutePath() : "");
+            S2nsr.setup(this);  // (the NPU helper's socket for S2NSR / S2NFG; nothing in a build without QNN)
             // testing: the runtime's LARECOMP_* switches from the launch intent, separated by commas (adb shell drops
             // the quotes around spaces), e.g. LARECOMP_VK_DRIVER= is the system driver:
             // adb shell am start -n com.totkrecompandroid/com.totkrecompandroid.TOTKRecompAndroidActivity --es env LARECOMP_NO_LAUNCHER=1,LARECOMP_VK_DRIVER=
@@ -944,6 +949,7 @@ public class TOTKRecompAndroidActivity extends SDLActivity {
                     ". Copy the extracted game files to a local folder and select it again.");
             romfsFiles.add(k);
             romfsPaths.add(rel);
+            if (romfsFiles.size() % 256 == 0) nativeImportListed(romfsFiles.size());
         }
     }
 
@@ -1292,6 +1298,59 @@ public class TOTKRecompAndroidActivity extends SDLActivity {
         } catch (Exception e) {
             Log.e(TAG, "driver: " + e);
             return "";
+        }
+    }
+
+    // Co-op room discovery (runtime/coop_net.c coop_net_discover): Wi-Fi drops broadcast / multicast datagrams unless
+    // the app holds a MulticastLock. Taken while the multiplayer menu listens for rooms, released after. (from
+    // BOTWRecomp's co-op)
+    private static android.net.wifi.WifiManager.MulticastLock multicastLock;
+
+    public static synchronized void setMulticastLock(boolean on) {
+        TOTKRecompAndroidActivity a = self;
+        if (a == null) return;
+        try {
+            if (on) {
+                if (multicastLock == null) {
+                    android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager)
+                        a.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                    if (wm == null) return;
+                    multicastLock = wm.createMulticastLock("totkrecomp-coop");
+                    multicastLock.setReferenceCounted(false);
+                }
+                if (!multicastLock.isHeld()) multicastLock.acquire();
+            } else if (multicastLock != null && multicastLock.isHeld()) {
+                multicastLock.release();
+            }
+        } catch (Throwable t) {
+            Log.w("TOTKRecompAndroid", "setMulticastLock: " + t);
+        }
+    }
+
+    // Co-op (runtime/coop_net.c net_thread): Wi-Fi power save adds 100-300 ms spikes to the other players' packets. Held
+    // while a room is on; low-latency mode (API 29) works only with the app in front and the screen on.
+    private static android.net.wifi.WifiManager.WifiLock wifiLock;
+
+    public static synchronized void setWifiLock(boolean on) {
+        TOTKRecompAndroidActivity a = self;
+        if (a == null) return;
+        try {
+            if (on) {
+                if (wifiLock == null) {
+                    android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager)
+                        a.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                    if (wm == null) return;
+                    int mode = android.os.Build.VERSION.SDK_INT >= 29 ? android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                                                                      : android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                    wifiLock = wm.createWifiLock(mode, "totkrecomp-coop");
+                    wifiLock.setReferenceCounted(false);
+                }
+                if (!wifiLock.isHeld()) wifiLock.acquire();
+            } else if (wifiLock != null && wifiLock.isHeld()) {
+                wifiLock.release();
+            }
+        } catch (Throwable t) {
+            Log.w("TOTKRecompAndroid", "setWifiLock: " + t);
         }
     }
 

@@ -46,7 +46,8 @@ static inline const char *vk_missing_backend_feature(const VkPhysicalDeviceVulka
     (void)v11;  // (16-bit storage is optional: no shader declares it, and the Adreno 610 under Turnip lacks it)
     if (!v12->timelineSemaphore) return "timelineSemaphore";
     if (!v12->samplerMirrorClampToEdge) return "samplerMirrorClampToEdge";
-    if (!v12->scalarBlockLayout) return "scalarBlockLayout";
+    // (scalarBlockLayout: not needed - the translated and built-in shaders use std140 / std430 only; required
+    // before as a leftover from LASRecomp, it stopped MaliSX2, which lacks it, 2026-12-05)
     // (dynamicRendering: optional - classic render passes without it, rpcompat.c; synchronization2, demote and
     // terminate optional too: device.c OPT_SYNC2 / OPT_DEMOTE / OPT_TERM)
     if (!v13->maintenance4) return "maintenance4";

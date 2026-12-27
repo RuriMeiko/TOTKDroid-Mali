@@ -17,6 +17,17 @@
   `Lossless.dll` (Lossless Scaling, proprietary, sold on Steam). The DLL is not part of this repository or of any APK.
   The app looks for it in `LSFG/`, `Download/`, `Documents/Emulation/bios/`, `Switch2/` and the root of the phone's
   storage, and in the app's data folder.
+- **Qualcomm's QNN runtime** (AI Engine Direct), for S2NSR and S2NFG on the Snapdragon NPU: only an APK built with
+  `-PtotkQnn` carries it, in `assets/qnn/`: `libQnnHtp.so`, `libQnnHtpPrepare.so` and the Hexagon v73 / v75 / v79 / v81
+  stubs and skeletons of the SDK, unmodified and in object code. It is proprietary, Copyright (c) Qualcomm Technologies,
+  Inc. and/or its subsidiaries, under Qualcomm's AI Stack License, whose text is in the same folder
+  (`assets/qnn/QNN-LICENSE.pdf`): it is distributed as incorporated in this application and may not be passed on apart
+  from it. It is not in this repository.
+  - Only the NPU helper, `libs2nsr.so` (`android/s2nsr`, this repository's own code, MIT), loads it, in a process of its
+    own (`:npu`, `S2nsrService`). The game's process, which has the GPL folder above, never does: the two are separate
+    programs that exchange messages and buffer descriptors over a Unix socket (`runtime/nvn/vulkan/s2nsr_proto.h`).
+  - The trained weights in `assets/npu/` (with `-PtotkNpuWeights`) are networks this project trained on frames of the
+    game. They are not in this repository either.
 - **Third-party code** keeps its own license, listed in [README.md](README.md#credits).
 - **Ideas and layouts from [totk-android](https://github.com/AurelioB/totk-android)** (AurelioB, MIT): the HD rumble
   mixing in `runtime/hle/input.c` (two bands to one strength, the silence threshold, the 250 ms stale value) follows its

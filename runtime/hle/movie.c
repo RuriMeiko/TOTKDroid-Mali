@@ -29,7 +29,7 @@
 
 // ------------------------------------------------------------------ MediaData (8-byte handle)
 typedef struct { char *key; char *sval; int64_t ival; bool is_str; } MdEntry;
-typedef struct { MdEntry e[32]; int n; void *codecpar; } MediaData;
+typedef struct { MdEntry e[32]; int n; void *codecpar; bool opening; } MediaData;
 
 static MediaData *md(uint64_t guest) {
     MediaData **p = (MediaData **)(uintptr_t)guest;
@@ -40,6 +40,7 @@ static void md_clear(MediaData *m) {
     for (int i = 0; i < m->n; i++) { free(m->e[i].key); free(m->e[i].sval); }
     m->n = 0;
     m->codecpar = NULL;
+    m->opening = false;
 }
 static MdEntry *md_slot(MediaData *m, const char *k) {
     for (int i = 0; i < m->n; i++) if (!strcmp(m->e[i].key, k)) return &m->e[i];
@@ -66,6 +67,7 @@ HLE_FUNC("_ZN5movie9MediaDataC1ERKS0_", md_copy) {
     }
     dst->n = src->n;
     dst->codecpar = src->codecpar;
+    dst->opening = src->opening;
     *(uint64_t *)(uintptr_t)c->x[0] = (uint64_t)(uintptr_t)dst;
 }
 HLE_FUNC("_ZN5movie9MediaDataD1Ev", md_dtor) {
@@ -365,6 +367,8 @@ static void ex_get_track_config(Cpu *c) {
     AVStream *s = e->fmt->streams[e->map[i]];
     AVCodecParameters *p = s->codecpar;
     m->codecpar = p;
+    const char *name = e->fmt->url ? strrchr(e->fmt->url, '/') : NULL;
+    m->opening = name && !strcmp(name + 1, "DmT_OP_GanonWakeUp_PreRender.webm");
     if (p->codec_type == AVMEDIA_TYPE_VIDEO) {
         md_set_str(m, "mime", p->codec_id == AV_CODEC_ID_VP9 ? "video/x-vnd.on2.vp9" :
                               p->codec_id == AV_CODEC_ID_VP8 ? "video/x-vnd.on2.vp8" : "video/avc");
@@ -518,6 +522,7 @@ typedef struct {
     AVFrame *frame;
     AVPacket *pkt;
     bool video;
+    bool opening, showing_opening;
     uint64_t events[4];  // input available, output available, format changed, error
     uint8_t *in_mem[NIN];
     uint32_t in_cap;
@@ -600,6 +605,7 @@ static void dec_configure(Cpu *c) {
     d->frame = av_frame_alloc();
     d->pkt = av_packet_alloc();
     d->video = p->codec_type == AVMEDIA_TYPE_VIDEO;
+    d->opening = d->video && m->opening;
     d->width = p->width;
     d->height = p->height;
     d->stride = (p->width + 255) & ~255;
@@ -642,6 +648,11 @@ static void dec_get_output_buffer_format(Cpu *c) { dec_output_format(self_state(
 // Video decoders started and not stopped: a movie is playing. The game shows one of its pictures per frame, so the
 // frame rate is held at 30 meanwhile (runtime/hle/framepace.c; from SavageWindRecomp, MIT).
 volatile int g_movie_playing;
+static int opening_outputs;
+
+bool movie_showing_opening(void) {
+    return __atomic_load_n(&opening_outputs, __ATOMIC_RELAXED) > 0;
+}
 
 static void dec_start(Cpu *c) {
     Decoder *d = self_state(c);
@@ -665,6 +676,10 @@ static void dec_stop(Cpu *c) {
     if (!clear_event) clear_event = guest_sym("_ZN2nn2os10ClearEventEPNS0_9EventTypeE");
     pthread_mutex_lock(&d->lock);
     if (d->playing) d->playing = false, __atomic_sub_fetch(&g_movie_playing, 1, __ATOMIC_RELAXED);
+    if (d->showing_opening) {
+        d->showing_opening = false;
+        __atomic_sub_fetch(&opening_outputs, 1, __ATOMIC_RELAXED);
+    }
     if (!d->stopped) {
         d->stopped = true;
         LOG("[movie] decoder %s stopped\n", d->video ? "video" : "audio");
@@ -837,6 +852,10 @@ static void dec_acquire_output(Cpu *c) {
     OutReady r = d->ready[0];
     memmove(d->ready, d->ready + 1, --d->nready * sizeof *d->ready);
     int remaining = d->nready;
+    if (d->opening && !d->stopped && !d->showing_opening && !(r.flags & MOVIE_EOS)) {
+        d->showing_opening = true;
+        __atomic_add_fetch(&opening_outputs, 1, __ATOMIC_RELAXED);
+    }
     pthread_mutex_unlock(&d->lock);
     MILESTONE(d, MS_ACQ_OUT, "first output to the game\n", d->video ? "video" : "audio");
     if (d->video) {  // (a pre-rendered movie plays at 30 fps like a cutscene: at 60 TOTK's opening movie ran ahead of its sound)
@@ -955,6 +974,7 @@ RT_ON_RESET(movie_reset) {
     }
     g_ex_vt = g_dec_vt = 0;
     g_movie_playing = 0;
+    __atomic_store_n(&opening_outputs, 0, __ATOMIC_RELAXED);
     g_nbuf_pool = 0;  // (the HLE heap starts over)
     g_skip_held = false, g_skip_pressed_at = 0;
 }

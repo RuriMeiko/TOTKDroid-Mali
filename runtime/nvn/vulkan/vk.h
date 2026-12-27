@@ -22,13 +22,15 @@
 
 #include "../nvn.h"
 #include "../maxwell/shader.h"
+#include "vk_divisor.h"
 
 void vk_device_fault_report(void);
 #include "watchdog.h"
 #ifdef __ANDROID__
 void vk_android_load(void);  // android_driver.c: the Vulkan driver (adrenotools / system) into volk
 const char *vk_driver_rejected(void);  // (the chosen driver package the system's stood in for; "" none)
-void vk_wait_ready(void);    // device.c: until the device exists (the window's thread makes it)
+bool vk_driver_custom(void);           // (the user's driver, not the system's, is in use)
+void vk_wait_ready(void);   // device.c: until the device exists (the window's thread makes it)
 void vk_vamm_before_map(uint64_t addr, uint64_t size);
 bool vk_vamm_buffer(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off);
 void vk_vamm_reset(void);
@@ -51,7 +53,8 @@ typedef struct {
     VkPipelineCache pcache;
     VkSemaphore timeline;      // value = last completed submission number
     VkCommandPool pool;        // render thread only
-    bool custom_border, divisor, host_import, shader_int64;
+    bool custom_border, divisor, host_import, shader_int64;  // (divisor: divisor_caps.path != VK_DIVISOR_NONE)
+    VkDivisorCaps divisor_caps;  // instance divisors above 1: which extension, its limits (vk_divisor.h, device.c)
     unsigned subgroup_stages;  // (1 << STAGE_*) the stages whose shaders may use subgroup operations (device.c)
     bool null_desc, shader_float16;  // (TOTK_LSFG) VK_EXT_robustness2's null descriptors and 16-bit floats on (framegen.c)
     bool dyn_render;              // VK_KHR_dynamic_rendering in use; without it, classic render passes (rpcompat.c)
@@ -70,6 +73,7 @@ typedef struct {
     uint64_t placed_align;
     bool bda;                     // bufferDeviceAddress on: the placed heap can be reached by pointer (exec.c gmem_bda)
     bool exec_stats;              // (Android, LARECOMP_SHADER_STATS=1) the compiler's statistics of each pipeline, logged
+    bool is_turnip;               // Mesa Turnip driver (VK_DRIVER_ID_MESA_TURNIP, device.c)
     uint32_t api;                 // the device's Vulkan version as used: 1.3, or 1.1 / 1.2 with extensions (device.c)
 #endif
     // window
@@ -87,9 +91,14 @@ extern VkG g_vk;
 // colors / ds_format: the attachments' view formats (VK_FORMAT_UNDEFINED: an unused slot), as the pipelines get them
 void vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkFormat *colors, VkFormat ds_format,
                         VkSampleCountFlagBits samples);
+void vk_begin_rendering_ex(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkFormat *colors, VkFormat ds_format,
+                           VkSampleCountFlagBits samples, bool inputs);
 void vk_end_rendering(VkCommandBuffer cb);
 // A render pass a pipeline is made against (VK_NULL_HANDLE with dynamic rendering: VkPipelineRenderingCreateInfo then)
 VkRenderPass vk_rp_compat(uint32_t ncolor, const VkFormat *colors, VkFormat depth, VkFormat stencil, VkSampleCountFlagBits samples);
+VkRenderPass vk_rp_compat_ex(uint32_t ncolor, const VkFormat *colors, VkFormat depth, VkFormat stencil, VkSampleCountFlagBits samples,
+                             bool inputs);  // (inputs: the game's passes - LARECOMP_FEEDBACK_INPUT_ATT)
+bool vk_feedback_input_att(void);  // (LARECOMP_FEEDBACK_INPUT_ATT=1, classic render passes only: rpcompat.c)
 void vk_rp_forget_view(VkImageView v);  // (a view destroyed: the framebuffers holding it go)
 void vk_rp_collect(uint64_t done_seq);
 
@@ -98,6 +107,8 @@ void vk_rp_collect(uint64_t done_seq);
 VkCommandBuffer vk_cmd(void);         // current command buffer (outside any rendering unless exec.c began one)
 VkCommandBuffer vk_upload_cmd(void);  // upload command buffer of the pending submission
 uint64_t vk_pending_seq(void);        // number the pending submission will get
+bool vk_seq_wait_helper(uint64_t seq); // from any thread, 0.2 s at most: whether the GPU has finished that submission
+void vk_queue_lock(bool lock);        // around each use of g_vk.queue: S2NFG's present thread uses it too (device.c)
 uint64_t vk_completed_seq(void);
 void vk_wait_seq(uint64_t seq);
 void vk_full_barrier(VkCommandBuffer cb);
@@ -144,7 +155,7 @@ typedef struct TexBackend {
     uint8_t astc_bw, astc_bh;  // ASTC without GPU support: decoded to RGBA8 on upload (runtime/nvn/astc.c)
     bool astc_srgb;
     VkFormat bc_vf;  // (Android) a BC format the GPU lacks (Mali): decoded on upload into b->format (textures.c)
-    struct BcShadow *bc_shadow;  // (bc_vf) drawn into through a view of the block's size: the blocks (textures.c)
+    struct BcShadow *bc_shadow;  // (a BC texture) drawn into through a view of the block's size: the blocks (textures.c)
     int tp;             // runtime/nvn/texpatch.c: 0 not checked yet, -1 none, else known UI texture + 1
     uint32_t tp_gen;     // texpatch_generation() it was last uploaded with
     int reg;  // slot in textures.c's live list + 1 (a reboot destroys them all)
@@ -199,3 +210,24 @@ VkShaderModule vk_builtin_shader(const char *name);  // internal shaders (clear,
 
 // ---- device / window (device.c)
 void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h);
+
+// The game's 16-bit depth (NVN D16, format 0x32) kept as D32 or X8_D24 (textures.c depth16; Maleoon #188): 4 bytes a
+// texel here, 2 in guest memory - converted on uploads and buffer/texture copies (from BOTWRecomp 15d97e0c).
+static inline bool vk_depth16_wide(uint32_t nvn_format, VkFormat f) {
+    return nvn_format == 0x32 && (f == VK_FORMAT_D32_SFLOAT || f == VK_FORMAT_X8_D24_UNORM_PACK32);
+}
+static inline uint32_t vk_depth16_out(uint16_t v, VkFormat f) {
+    if (f == VK_FORMAT_X8_D24_UNORM_PACK32) return (uint32_t)(((uint64_t)v * 0xFFFFFFu + 0x7FFFu) / 0xFFFFu);
+    float d = (float)v / 65535.0f;
+    uint32_t u;
+    __builtin_memcpy(&u, &d, 4);
+    return u;
+}
+static inline uint16_t vk_depth16_in(uint32_t u, VkFormat f) {
+    if (f == VK_FORMAT_X8_D24_UNORM_PACK32) return (uint16_t)(((uint64_t)(u & 0xFFFFFFu) * 0xFFFFu + 0x7FFFFFu) / 0xFFFFFFu);
+    float d;
+    __builtin_memcpy(&d, &u, 4);
+    if (!(d >= 0.0f)) d = 0.0f;
+    if (d > 1.0f) d = 1.0f;
+    return (uint16_t)(d * 65535.0f + 0.5f);
+}

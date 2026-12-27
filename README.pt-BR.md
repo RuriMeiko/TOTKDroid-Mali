@@ -44,6 +44,11 @@ Android.
   água, o mar de nuvens, a grama e a iluminação (sem os quadrados pretos) ficam como no Switch. O mundo anda pelo
   tempo real, então quadros acima de 16,7 ms não deixam o jogo em câmera lenta. As vozes, a música e o ambiente chegam
   à mixagem. Com o driver da própria Qualcomm também roda, mais devagar.
+- Numa GPU Mali, use o [MaliSX2 0.7.0](https://github.com/bmdhacks/malisx2/releases/tag/v0.7.0): baixe o
+  `malisx2-0.7.0-7ff78affed.zip` e escolha-o em Instalar um driver (sem descompactar). Num Mali-G68 (Redmi Note 12 Pro+)
+  ele rodou a Grande Ilha do Céu 13% mais rápido que o driver do próprio celular e que o MaliSX2 0.6.2, com a imagem
+  certa. Ele funciona nos Mali-G31/G51/G52/G76, G57/G68/G77/G78, G310/G510/G610/G710, G615/G715 e G620/G720; só o G68 foi
+  testado com o TOTKDroid.
 - Taxa de quadros: Vídeo > Taxa de quadros tem 30, Auto (prefere 60, cutscenes em 30) e 60. A resolução dinâmica do
   jogo fica desligada; a cena é 1600x896, escalada para a saída (FSR 1, GSR, SMAA / FXAA).
 - Vídeo > Proporção > Desbloqueado: o mundo e os menus ocupam a tela larga (o HUD fica nos 16:9 do meio).

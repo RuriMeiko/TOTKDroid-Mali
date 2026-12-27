@@ -19,6 +19,7 @@
 #include "ui_theme.h"
 #include "imgui_internal.h"  // (NavCursorVisible)
 #include "osk.h"
+#include "coop_menu.h"
 #ifdef __APPLE__
 #include "imgui_impl_metal.h"
 #else
@@ -69,6 +70,9 @@ bool menu_is_open(void) { return g_open.load(); }
 extern "C" bool touch_controls_visible(void);  // ui/touch_controls.mm
 extern "C" const char *vk_fg_status(void);      // nvn/vulkan/framegen.c
 extern "C" bool vk_fg_built(void);
+extern "C" int vk_framegen_status(const char **why);  // nvn/vulkan/s2nfg.c: LSFG or S2NFG
+extern "C" bool vk_nsr_offered(const char **why);      // nvn/vulkan/s2nsr.c: the NPU upscaler
+extern "C" int vk_nsr_status(const char **why);
 // Frame generation's state (framegen.c, in English) in the menu's language; nothing while it's off (not in the game yet)
 static std::string fg_status_text(const char *s) {
     if (!strcmp(s, "off")) return "";
@@ -113,7 +117,7 @@ static void set_open(bool open) {
         extern int g_tab_request_ext;
         if (nfp_reader_state() == 1) g_tab_request_ext = 8;  // (the game looks for an amiibo: Controls, amiibo on top)
     }
-    else { settings_save(); osk_cancel(); g_text_busy = false; }
+    else { settings_save(); osk_cancel(); g_text_busy = false; coop_menu_leave(); }
 }
 
 static ImGuiKey key_from_scancode(SDL_Scancode sc) {
@@ -434,6 +438,7 @@ static void init(void) {
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
     io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
     io.IniFilename = NULL;
+    io.ConfigDebugHighlightIdConflicts = false;  // (a message for programmers: not over a player's menu)
     ImFontConfig cfg;
     cfg.OversampleH = 2;
     const char *paths[] = {"/System/Library/Fonts/Avenir Next.ttc", "/System/Library/Fonts/Helvetica.ttc",
@@ -464,6 +469,9 @@ static void init(void) {
         break;
     }
 #endif
+    // (Android has none of the files above: the touch controls' letters came out of ImGui's 13 px bitmap font, enlarged
+    // to a button's size - blurred, #167. The menu's own faces instead, with the menu language's letters)
+    if (!g_font && g_menu_font && g_menu_font_big) g_font = g_menu_font, g_font_big = g_menu_font_big;
     if (!g_font) g_font = io.Fonts->AddFontDefault();
     if (!g_font_big) g_font_big = g_font;
     if (!g_menu_font || !g_menu_font_big) g_menu_font = g_font, g_menu_font_big = g_font_big;
@@ -492,10 +500,14 @@ static void drain_events(ImGuiIO &io) {
         case QEvent::ANALOG: io.AddKeyAnalogEvent(q.key, q.value > 0.1f, q.value); break;
         // (a finger: ImGui's touch source - it gives the item a frame under the pointer before the press; a tab,
         // which needs to have been hovered the frame before (overlap), ignored quick taps as a mouse's clicks)
-        case QEvent::MOUSE_POS:
+        case QEvent::MOUSE_POS: {
+            // (the window's pixels; the menus are drawn at the window images' size, smaller with Output resolution's
+            // "Scaling to the screen: Display" - nvn/vulkan/device.c swap_size)
+            float k = g_screen_h_px > 0 && io.DisplaySize.y > 0 ? io.DisplaySize.y / (float)g_screen_h_px : 1.0f;
             io.AddMouseSourceEvent(q.touch ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
-            io.AddMousePosEvent(q.x, q.y);
+            io.AddMousePosEvent(q.x * k, q.y * k);
             break;
+        }
         case QEvent::MOUSE_BUTTON:
             io.AddMouseSourceEvent(q.touch ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
             io.AddMouseButtonEvent(q.button, q.down);
@@ -573,6 +585,7 @@ extern "C" void renderer_get_scene_scale(float *sx, float *sy);  // (vulkan/text
 extern "C" void renderer_get_scale(float *sx, float *sy);        // (the final image's)
 extern "C" int input_pad_family(void);  // runtime/hle/input.c
 extern "C" double output_scale_dynamic_factor(void);
+extern "C" bool vk_present_scaled(void);  // (vulkan/exec.c: the last present scaled the final image up - Scaling filter)
 
 static void tab_display(void) {
     float scale = ImGui::GetFontSize() / 34;
@@ -581,9 +594,10 @@ static void tab_display(void) {
     opt_section("Display");
     const char *aspects[] = {"Unlocked", "Original 16:9", "Stretched"};
     opt_choice("Aspect ratio", &g_settings.aspect, aspects, 3, ASPECT_UNLOCKED,
-               "Unlocked: on screens wider than 16:9 the view widens to fill them. Original 16:9: the game's own "
-               "framing, with bars. Stretched: the 16:9 image stretched to fill the screen, for 4:3 and other narrower "
-               "screens. Applies when the game starts again.");
+               "Unlocked: the view widens to fill screens wider than 16:9, and with game version 1.4.3 it also fills "
+               "taller ones (16:10, 4:3), showing more above and below. Original 16:9: the game's own framing, with "
+               "bars. Stretched: the 16:9 image stretched to fill the screen, for 4:3 and other narrower screens. "
+               "Applies when the game starts again.");
 #ifndef __ANDROID__  // (Android: always the whole screen)
     bool fs = g_settings.fullscreen;
     if (opt_toggle("Fullscreen", &fs, false, "Fills the screen. Also: F11, Alt+Enter or Cmd+Ctrl+F.")) {
@@ -594,27 +608,36 @@ static void tab_display(void) {
 #ifdef __ANDROID__
     opt_toggle("Show FPS", &g_settings.show_fps, false,
                "Shows the performance overlay: the frame rate and how the phone is doing. Drag it with a finger to move it; "
-               "double-tap it to switch compact / detailed.");
-    // (folded by default: nine rows under Show FPS crowded the page. The what-it-shows rows only for the detailed
-    // style - the compact line always shows the same five readings)
+               "double-tap it to switch detailed / compact / frame rate only.");
+    // (folded by default: nine rows under Show FPS crowded the page. The what-it-shows rows: the detailed style's six,
+    // the compact line's three - frame rate, memory, temperatures; the frame rate alone has none)
     static bool overlay_open;
     if (g_settings.show_fps) {  // (ui/perf_overlay.mm; LASRecompAndroid's, with Swap2-Native's overlay's settings - BOTW's)
         opt_indent(1);
         if (opt_action("Overlay settings", overlay_open ? "Hide" : "Show",
-                       "The overlay's style, size and opacity, and what the detailed style shows."))
+                       "The overlay's style, size, opacity and background, and what it shows."))
             overlay_open = !overlay_open;
     }
     if (g_settings.show_fps && overlay_open) {
-        static const char *styles[] = {"Detailed", "Compact"};
-        opt_choice("Overlay style", &g_settings.overlay_style, styles, 2, 0,
+        static const char *styles[] = {"Detailed", "Compact", "Frame rate only"};
+        if (g_settings.overlay_style < 0 || g_settings.overlay_style > 2) g_settings.overlay_style = 0;
+        opt_choice("Overlay style", &g_settings.overlay_style, styles, 3, 0,
                    "Detailed: the GPU, frame rate and frame time with 48 s charts, CPU clock caps, temperatures, battery, "
-                   "free memory and thermal state. Compact: one line - frame rate, frame time, RAM and temperatures. "
-                   "Double-tap the overlay to switch; drag it to move it.");
+                   "free memory and thermal state. Compact: one line - frame rate, frame time, RAM and temperatures, each "
+                   "of them can be hidden below. Frame rate only: just the number. Double-tap the overlay to switch; drag "
+                   "it to move it.");
         if (g_settings.overlay_scale < 40 || g_settings.overlay_scale > 150) g_settings.overlay_scale = 75;
         if (g_settings.overlay_opacity < 20 || g_settings.overlay_opacity > 100) g_settings.overlay_opacity = 100;
+        if (g_settings.overlay_bg < 0 || g_settings.overlay_bg > 100) g_settings.overlay_bg = 100;
         opt_int("Overlay size", &g_settings.overlay_scale, 40, 150, 5, 75, "%d%%", "How big the overlay's text is.");
         opt_int("Overlay opacity", &g_settings.overlay_opacity, 20, 100, 5, 100, "%d%%",
                 "How see-through the overlay is: lower lets more of the game show through.");
+        opt_int("Overlay background", &g_settings.overlay_bg, 0, 100, 10, 100, "%d%%",
+                "The panel behind the text: 0% leaves the text alone over the game, with a dark outline to keep it "
+                "readable. The opacity above still applies to all of it.");
+        opt_toggle("Color the frame rate", &g_settings.overlay_fps_color, false,
+                   "The frame rate in green while it holds the rate chosen in Frame rate, yellow a little below it, red "
+                   "well below it.");
         static const struct { int bit; const char *label, *desc; } items[] = {
             {OVERLAY_FPS, "Frame rate and frame time", "The game's frames a second and the time of one; with frame "
                                                        "generation, the game's > the shown rate."},
@@ -625,12 +648,24 @@ static void tab_display(void) {
             {OVERLAY_BATTERY, "Battery and temperatures", "The SoC's and the battery's temperature, and the battery's level."},
             {OVERLAY_MEMORY, "Memory", "The game's memory (and its chart) and the phone's free memory."},
         };
-        if (g_settings.overlay_style == 0)
+        if (g_settings.overlay_style != 2)
             for (const auto &it : items) {
+                if (g_settings.overlay_style == 1 && !(it.bit & (OVERLAY_FPS | OVERLAY_BATTERY | OVERLAY_MEMORY)))
+                    continue;  // (not on the compact line)
                 bool on = (g_settings.overlay_items & it.bit) != 0;
                 if (opt_toggle(it.label, &on, true, it.desc))
                     g_settings.overlay_items = on ? g_settings.overlay_items | it.bit : g_settings.overlay_items & ~it.bit;
             }
+        // (detailed and compact - the line shows it after the frame time - and off by default: settings.h; Frame rate
+        // only stays the number alone)
+        if (g_settings.overlay_style != 2) {
+            bool on = (g_settings.overlay_items & OVERLAY_LOW1) != 0;
+            if (opt_toggle("1% Low", &on, false,
+                           "The frame rate of the slowest 1% of the game's frames over the last 10 s: it drops with the "
+                           "stutters a steady average hides. Shows -- until 100 frames; starts over after the menu, the "
+                           "background or a restart."))
+                g_settings.overlay_items = on ? g_settings.overlay_items | OVERLAY_LOW1 : g_settings.overlay_items & ~OVERLAY_LOW1;
+        }
     }
     if (g_settings.show_fps) opt_indent(-1);
 #else
@@ -670,17 +705,34 @@ static void tab_display(void) {
     if (g_settings.fps_mode == 5)
         ImGui::TextWrapped("%s", tr("As fast as your device draws, up to the screen's fastest refresh (at most 120 fps). The game's clock "
                                     "stays right. Cutscenes stay at 30. The phone works harder and heats more."));
+    {   // S2NFG (nvn/vulkan/s2nfg.c): frames from the game's own depth and camera, in LSFG's place
+        bool on = g_settings.lsfg && g_settings.fg_engine == FG_S2NFG;
+        const char *why = "";
+        int st = vk_framegen_status(&why);
+        char d[1536];
+        snprintf(d, sizeof d, "%s\n\n%s: %s", tr("Experimental. Shows one frame made between the game's own, from the game's own depth and "
+                 "camera, for smoother motion as the camera moves. Needs no file and doesn't hold the game's frame back; what moves by "
+                 "itself (characters, animals) stays at the game's frame rate. It takes LSFG's place."), tr("State"),
+                 !on || !st ? tr("off") : st == 1 ? tr("generating") : st == 2 ? tr("on, waiting for the game's 3D world")
+                 : st == 3 ? tr("on: the display has no refresh left for a generated frame") : why);
+        if (opt_toggle("Neural frame generation (S2NFG)", &on, false, d)) {
+            g_settings.lsfg = on;
+            g_settings.fg_engine = on ? FG_S2NFG : FG_LSFG;
+        }
+    }
     {   // Frame generation (Lossless Scaling's LSFG with the player's own Lossless.dll: nvn/vulkan/framegen.c)
         static const char *fg[] = {"Off", "2x", "3x", "4x"};
-        int v = g_settings.lsfg ? g_settings.lsfg_mult - 1 : 0;
+        bool lsfg = g_settings.lsfg && g_settings.fg_engine == FG_LSFG;
+        int v = lsfg ? g_settings.lsfg_mult - 1 : 0;
         if (opt_choice("Frame generation (LSFG)", &v, fg, 4, 0,
                        "Shows frames made between the game's own, for smoother motion (Lossless Scaling's frame "
                        "generation). Needs your own Lossless.dll from Lossless Scaling: put it in the LSFG or Download folder "
                        "of the phone's storage. Adds a little delay and needs a spare GPU; 2x on 30 fps shows 60.")) {
-            g_settings.lsfg = v > 0;
+            g_settings.lsfg = lsfg = v > 0;
+            g_settings.fg_engine = FG_LSFG;
             if (v > 0) g_settings.lsfg_mult = v + 1;
         }
-        if (g_settings.lsfg) {
+        if (lsfg) {
             static const char *fl[] = {"Auto", "25%", "50%", "75%", "100%"};
             static const int flv[] = {0, 25, 50, 75, 100};
             int k = 0;
@@ -740,19 +792,44 @@ static void tab_display(void) {
         const char *ud = "How the image is scaled up to the window when it renders at a lower resolution. MetalFX: Apple's "
                          "upscaler, sharper. Bilinear: plain and soft.";
 #else
+#ifdef __ANDROID__
+        static const char *ups[] = {"Bilinear", "AMD FSR 1", "Snapdragon GSR 1", "S2NSR"};
+        static const int up_mode[] = {UPSCALE_BILINEAR, UPSCALE_FSR1, UPSCALE_SGSR1, UPSCALE_S2NSR};
+#else
         static const char *ups[] = {"Bilinear", "AMD FSR 1", "Snapdragon GSR 1"};
         static const int up_mode[] = {UPSCALE_BILINEAR, UPSCALE_FSR1, UPSCALE_SGSR1};
+#endif
         const char *ud = "How the 3D image is scaled up to the screen when it renders at a lower resolution. AMD FSR 1: "
                          "edge-aware upscaling and sharpening, the sharpest, two passes. Snapdragon GSR 1: one light pass, "
                          "softer and more natural, the faster (made for phones, works on any GPU). Bilinear: plain and soft.";
 #endif
-        enum { NUP = sizeof up_mode / sizeof up_mode[0] };
+        int NUP = sizeof up_mode / sizeof up_mode[0];
         int ui = 1;
+        char udm[2048];
+#ifdef __ANDROID__
+        {   // (S2NSR last: only with the NPU's helper in this APK and an NPU it knows; chosen without them, SGSR 1 is used)
+            const char *no = "";
+            if (!vk_nsr_offered(NULL)) {
+                NUP--;
+                if (g_settings.upscaler == UPSCALE_S2NSR) ui = 2;
+            } else {
+                int n = snprintf(udm, sizeof udm, "%s\n\n%s", tr(ud),
+                                 tr("S2NSR (experimental): Swap2 Neural Super Resolution, the upscale corrected by a "
+                                    "small network on the Snapdragon's NPU, trained on this game. Without its weights "
+                                    "file it only sharpens."));
+                if (g_settings.upscaler == UPSCALE_S2NSR && vk_nsr_status(&no) < 0 && n > 0 && n < (int)sizeof udm - 2) {
+                    n += snprintf(udm + n, sizeof udm - n, "\n\n");
+                    snprintf(udm + n, sizeof udm - n, tr("S2NSR isn't working (Snapdragon GSR 1 is used instead): %s"), no);
+                }
+                ud = udm;
+            }
+        }
+#endif
         for (int i = 0; i < NUP; i++) if (up_mode[i] == g_settings.upscaler) ui = i;
-        char udm[768];
+        char udm2[2560];
         if (g_settings.res_mode == RES_MATCH) {  // (renders at the window's size: nothing to scale up)
-            snprintf(udm, sizeof udm, tr("%s\n\nNot used at Match display: the game already renders at your display's resolution."), tr(ud));
-            ud = udm;
+            snprintf(udm2, sizeof udm2, tr("%s\n\nNot used at Match display: the game already renders at your display's resolution."), tr(ud));
+            ud = udm2;
             opt_disable_next();
         }
 #ifdef __ANDROID__
@@ -763,10 +840,10 @@ static void tab_display(void) {
         if (opt_choice("Upscaler", &ui, ups, NUP, UP_DEFAULT, ud)) g_settings.upscaler = up_mode[ui];
     }
     {   // the final image's lines (nvn/output_scale.c): the screen's, or fewer, scaled up to it when presented
-        static const char *outs[] = {"Auto", "Screen", "1080p", "900p", "720p"};
-        static const int out_lines[] = {OUT_AUTO, 0, 1080, 900, 720};
+        static const char *outs[] = {"Auto", "Screen", "1080p", "900p", "720p", "540p"};
+        static const int out_lines[] = {OUT_AUTO, 0, 1080, 900, 720, 540};
         int oi = 1;
-        for (int i = 0; i < 5; i++) if (out_lines[i] == g_settings.out_lines) oi = i;
+        for (int i = 0; i < 6; i++) if (out_lines[i] == g_settings.out_lines) oi = i;
         float ox, oy;
         renderer_get_scale(&ox, &oy);
         char od[2048];
@@ -787,7 +864,49 @@ static void tab_display(void) {
 #else
         enum { OUT_DEFAULT = 1 };
 #endif
-        if (opt_choice("Output resolution", &oi, outs, 5, OUT_DEFAULT, od, false)) g_settings.out_lines = out_lines[oi];
+        if (opt_choice("Output resolution", &oi, outs, 6, OUT_DEFAULT, od, false)) g_settings.out_lines = out_lines[oi];
+#ifdef __ANDROID__
+        {   // who scales that image up to the screen (nvn/vulkan/device.c swap_size): the GPU's last pass, or the display
+            static const char *scalers[] = {"GPU", "Display"};
+            int si = g_settings.out_display ? 1 : 0;
+            if (g_settings.out_lines == 0) opt_disable_next();  // (Screen: nothing to scale)
+            if (opt_choice("Scaling to the screen", &si, scalers, 2, 0,
+                           "How Output resolution's image is scaled up to the screen. GPU: in the game's last pass, at "
+                           "the screen's resolution. Display: the screen's own hardware scales it, so the last pass and "
+                           "the menus are drawn with fewer pixels and the GPU has a little more room (about 3% on a "
+                           "Mali-G68 at 540p). The menus and touch controls look a little softer. Only applies when "
+                           "Output resolution has fewer lines than the screen.", false))
+                g_settings.out_display = si == 1;
+        }
+        {   // the GPU's resize of that image to the screen (nvn/vulkan/exec.c vk_present_draw): the present's own filter
+            static const char *filters[] = {"Nearest neighbor", "Bilinear", "Bicubic", "AMD FSR 1"};
+            static const int filter_id[] = {SCALE_FILTER_NEAREST, SCALE_FILTER_BILINEAR, SCALE_FILTER_BICUBIC, SCALE_FILTER_FSR1};
+            enum { NFILTER = sizeof filter_id / sizeof filter_id[0], FILTER_DEFAULT = 1 };  // (Bilinear: settings.c)
+            int fi = FILTER_DEFAULT;
+            for (int i = 0; i < NFILTER; i++) if (filter_id[i] == g_settings.scale_filter) fi = i;
+            const char *fd = "How the GPU resizes the final image - the 3D scene and the HUD - to the screen when Output "
+                             "resolution has fewer lines than it. Bilinear: smooth, the default. Bicubic: sharper edges and "
+                             "text, more GPU work: about 6 ms on a Mali-G68 at 1920 x 1080 (9.3 to 8.8 fps). Nearest "
+                             "neighbor: no smoothing, hard pixels, uneven at most "
+                             "sizes. AMD FSR 1: AMD FidelityFX's edge-aware upscaling and sharpening, the sharpest, two more "
+                             "passes over the whole screen: about 1 ms of a Snapdragon 8 Elite's frame at 2560 x 1440, but "
+                             "about 18 ms on a Mali-G68 at 1920 x 1080, where it lowers the frame rate (9.5 to 8.1 fps). The "
+                             "3D scene's own upscale is the Upscaler's.";  // (Mali: docs/FILTROS-ESCALA-2026-12-13.md)
+            char fdm[2048];
+            // (Display at work: the menus' - the window images' - lines below the screen's, device.c swap_size)
+            bool by_display = g_screen_h_px > 0 && ImGui::GetIO().DisplaySize.y + 1 < (float)g_screen_h_px;
+            if (by_display || !vk_present_scaled()) {  // (drawn 1:1: the present's bilinear, the choice kept)
+                snprintf(fdm, sizeof fdm, "%s\n\n%s", tr(fd),
+                         by_display ? tr("Not used with Scaling to the screen: Display - the screen's hardware scales the "
+                                         "image with its own filter.")
+                                    : tr("Not used now: the final image already has your screen's resolution."));
+                fd = fdm;
+                opt_disable_next();
+            }
+            if (opt_choice("Scaling filter", &fi, filters, NFILTER, FILTER_DEFAULT, fd, false))
+                g_settings.scale_filter = filter_id[fi];
+        }
+#endif
     }
     static const char *aa[] = {"Off", "SMAA", "FXAA"};
     opt_choice("Anti-aliasing", &g_settings.antialias, aa, 3, AA_OFF,
@@ -1149,6 +1268,7 @@ static void settings_page(int id, float scale, bool in_game, void (*prelaunch)(f
 #ifdef __ANDROID__
     case 10: mods_tab_draw(scale); break;  // (ui/mods_tab.mm)
 #endif
+    case 11: coop_menu_draw(scale, in_game); break;  // (ui/coop_menu.mm: co-op, 1.4.3)
     }
 }
 
@@ -1164,14 +1284,14 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
     int ntabs = 0;
     if (prelaunch) tabs[ntabs++] = {"Prelaunch", -1, true};
     // ids (test hooks: LARECOMP_MENU_TAB) as in LAS Recomp, whose game-specific tabs (2-7) are gone
-    static const char *names[] = {"Video", "Audio", "", "", "", "", "", "", "Controls", "Quit", "Mods"};
+    static const char *names[] = {"Video", "Audio", "", "", "", "", "", "", "Controls", "Quit", "Mods", "Multiplayer"};
 #ifdef __ANDROID__
-    static const int order[] = {0, 1, 8, 10, 9};  // Video, Audio, Controls, Mods (runtime/mods.c), Quit
+    static const int order[] = {0, 1, 8, 10, 11, 9};  // Video, Audio, Controls, Mods (runtime/mods.c), Multiplayer, Quit
 #else
-    static const int order[] = {8, 0, 1, 9};  // Controls, Video, Audio, Quit
+    static const int order[] = {8, 0, 1, 11, 9};  // Controls, Video, Audio, Multiplayer, Quit
 #endif
-    for (int i : order)  // (Quit: in game only - the start screen has its own QUIT)
-        if (i != 9 || !prelaunch) tabs[ntabs++] = {names[i], i, true};
+    for (int i : order)  // (Quit: in game only - the start screen has its own QUIT; Multiplayer: 1.4.3 only)
+        if ((i != 9 || !prelaunch) && (i != 11 || coop_menu_available())) tabs[ntabs++] = {names[i], i, true};
 #ifdef __ANDROID__
     // The TOTKDroid Zonai Mobile UI frame (design/mobile-menu-v2, ui/ui_theme.h; BOTWRecomp's v2.1 layout): the Hyrule
     // sky islands art under its gradient over the whole screen; in the safe area a header (the Zonai crest, the app's
@@ -1219,11 +1339,19 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
         float tx = c0.x + crest + 17 * k, ty = A.y + ht + (inner - id_h) * 0.5f;
         text(wdl, F_APP, ImVec2(tx, ty), col::app_label, "TOTKDroid", 0, 0, 1.2f);
         text(wdl, F_HEADER, ImVec2(tx, ty + lab_h + 2 * k), col::text_primary, tr("Settings"), 0, 0, -0.7f);
+        // the ports' Discord server at the right end, the session before it
+        float right_x = B.x - hx, sy = A.y + ht + inner * 0.5f;
+        {
+            float dh = fminf(40 * k, inner);
+            ImVec2 dsz = discord_size(dh);
+            if (discord_button(ImVec2(right_x - dsz.x, sy - dh * 0.5f), dh)) SDL_OpenURL(DISCORD_INVITE);
+            right_x -= dsz.x + 20 * k;
+        }
         if (!nar) {
             const char *sess = tr(in_game ? "Game in progress" : "Before playing");
-            float sw = text_size(F_SESSION, sess).x, sy = A.y + ht + inner * 0.5f;
-            text(wdl, F_SESSION, ImVec2(B.x - hx - sw, sy - size(F_SESSION) * 0.5f), col::session_text, sess);
-            wdl->AddCircleFilled(ImVec2(B.x - hx - sw - 8 * k - 3.5f * k, sy), 3.5f * k, col::status_online, 12);
+            float sw = text_size(F_SESSION, sess).x;
+            text(wdl, F_SESSION, ImVec2(right_x - sw, sy - size(F_SESSION) * 0.5f), col::session_text, sess);
+            wdl->AddCircleFilled(ImVec2(right_x - sw - 8 * k - 3.5f * k, sy), 3.5f * k, col::status_online, 12);
         }
         wdl->AddLine(ImVec2(wp.x, A.y + head_h), ImVec2(wp.x + ws.x, A.y + head_h), col::header_border, fmaxf(1, k));
     }
@@ -1528,8 +1656,8 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
 
 #ifdef __ANDROID__
     if (g_settings.show_fps) {  // (the full performance overlay: ui/perf_overlay.mm)
-        extern void perf_overlay_draw(ImVec2 display, float scale);
-        perf_overlay_draw(io.DisplaySize, scale);
+        extern void perf_overlay_draw(ImVec2 display, float scale, bool menu_open);
+        perf_overlay_draw(io.DisplaySize, scale, open);
     }
 #else
     if (g_settings.show_fps) {
